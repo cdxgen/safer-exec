@@ -1,0 +1,21 @@
+README.md
+  s_7fbe5d854ea023::t_e4b9ea073f4141 1237,1482-1487
+THREAT-MODEL.md
+  s_7fbe5d854ea023::t_aca9fc4a5d8d2f 586-601
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d1fedcf31c7cb6b29e719a16457d12c5c4ad2c46",
+  "prompts": {},
+  "sessions": {
+    "s_7fbe5d854ea023": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "sess_3e1cc981-f4b7-4fd5-b8d0-7b9b56d51484",
+        "model": "GLM-5.3"
+      },
+      "human_author": "Prabhu Subramanian <prabhu@appthreat.com>"
+    }
+  }
+}
