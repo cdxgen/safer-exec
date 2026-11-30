@@ -1,0 +1,25 @@
+go/internal/tlsobserve/names.go
+  s_69c87b02cf69b2::t_be62ff3038610c 101-105,107,110-111,113-115
+go/internal/tlsobserve/tlsobserve_test.go
+  s_69c87b02cf69b2::t_8d267634f33c7f 949-952
+README.md
+  s_69c87b02cf69b2::t_88275640d5a2bc 1485,1487
+THREAT-MODEL.md
+  s_69c87b02cf69b2::t_087a131270336c 586-588
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2f871e01b9c73e089c1d0207c42e0ab278b91897",
+  "prompts": {},
+  "sessions": {
+    "s_69c87b02cf69b2": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "55ea4b70-6274-4c0d-8b9e-3b7e02e70413",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Prabhu Subramanian <prabhu@appthreat.com>"
+    }
+  }
+}
