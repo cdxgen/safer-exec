@@ -943,6 +943,8 @@ func TestPQOutcome(t *testing.T) {
 		{"negotiated", Handshake{Group: 0x11EC, OfferedGroups: []uint16{0x11EC, 0x001D}}, "negotiated"},
 		{"negotiated draft", Handshake{Group: 0x6399, OfferedGroups: []uint16{0x6399}}, "negotiated"},
 		{"negotiated pure ML-KEM", Handshake{Group: 0x0201, OfferedGroups: []uint16{0x0201}}, "negotiated"},
+		{"negotiated SM2 hybrid", Handshake{Group: 0x11EE, OfferedGroups: []uint16{0x11EE, 0x0029}}, "negotiated"},
+		{"SM2 hybrid offered, curveSM2 chosen", Handshake{Group: 0x0029, OfferedGroups: []uint16{0x11EE, 0x0029}}, "server-declined"},
 		{"server-declined", Handshake{Group: 0x001D, OfferedGroups: []uint16{0x11EC, 0x001D}}, "server-declined"},
 		{"not-offered", Handshake{Group: 0x001D, OfferedGroups: []uint16{0x001D, 0x0017}}, "not-offered"},
 		{"no server hello", Handshake{Group: 0, OfferedGroups: []uint16{0x11EC}}, ""},

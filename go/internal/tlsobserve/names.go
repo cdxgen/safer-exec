@@ -38,6 +38,7 @@ var groups = map[uint16]string{
 	0x001F: "brainpoolP256r1tls13",
 	0x0020: "brainpoolP384r1tls13",
 	0x0021: "brainpoolP512r1tls13",
+	0x0029: "curveSM2",
 	0x0100: "ffdhe2048",
 	0x0101: "ffdhe3072",
 	0x0102: "ffdhe4096",
@@ -49,6 +50,7 @@ var groups = map[uint16]string{
 	0x11EB: "SecP256r1MLKEM768",
 	0x11EC: "X25519MLKEM768",
 	0x11ED: "SecP384r1MLKEM1024",
+	0x11EE: "curveSM2MLKEM768",
 	0x6399: "X25519Kyber768Draft00",
 }
 
