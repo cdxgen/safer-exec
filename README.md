@@ -1482,9 +1482,9 @@ When `--cbom-output` / `.cbom(path)` is set, the engine writes a [CycloneDX](htt
 | `offeredGroups`  | `string[]`         | Groups the client offered in the first ClientHello (`supported_groups`), IANA names in offer order, GREASE removed; proxy-observed only |
 | `keyShareGroups` | `string[]`         | Group of each `key_share` entry of the first ClientHello, in order; the key bytes are not kept |
 | `retryKeyShareGroups` | `string[]`    | `key_share` groups of the second ClientHello a HelloRetryRequest produced |
-| `clientHelloBytes` | `number`         | Length of the first ClientHello handshake message, header included. A hybrid key share makes this larger than one 1,500-byte packet; Go's default client sends 1501 |
+| `clientHelloBytes` | `number`         | Length of the first ClientHello handshake message, header included. A hybrid key share makes it larger than one 1,500-byte packet |
 | `helloRetry`     | `boolean`          | The server answered with a HelloRetryRequest                        |
-| `pqOutcome`      | `string`           | Post-quantum key-exchange outcome of the handshake: `negotiated`, `server-declined` or `not-offered`; absent when a hello was not seen. A draft-Kyber negotiation counts as `negotiated` and is marked pre-standard (`preStandardHybrid` in the audit entry and the CBOM) |
+| `pqOutcome`      | `string`           | Post-quantum key-exchange outcome of the handshake: `negotiated`, `server-declined` or `not-offered`; absent when a hello was not seen. A TLS 1.2 or earlier connection always counts as classical. A draft-Kyber negotiation counts as `negotiated` and is marked pre-standard (`preStandardHybrid` in the audit entry and the CBOM) |
 | `source`         | `string`           | `"proxy"` for handshakes the egress proxy read                      |
 
 **`CertChainEntry` fields** (one certificate of a presented chain):

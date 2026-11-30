@@ -946,6 +946,10 @@ func TestPQOutcome(t *testing.T) {
 		{"server-declined", Handshake{Group: 0x001D, OfferedGroups: []uint16{0x11EC, 0x001D}}, "server-declined"},
 		{"not-offered", Handshake{Group: 0x001D, OfferedGroups: []uint16{0x001D, 0x0017}}, "not-offered"},
 		{"no server hello", Handshake{Group: 0, OfferedGroups: []uint16{0x11EC}}, ""},
+		{"TLS 1.2 RSA key exchange, hybrid offered", Handshake{Version: 0x0303, OfferedGroups: []uint16{0x11EC, 0x001D}}, "server-declined"},
+		{"TLS 1.2 finite-field DHE", Handshake{Version: 0x0303, DHBits: 2048, OfferedGroups: []uint16{0x001D}}, "not-offered"},
+		{"TLS 1.2 resumed", Handshake{Version: 0x0303, Resumed: true, OfferedGroups: []uint16{0x001D}}, "not-offered"},
+		{"TLS 1.3 without a group", Handshake{Version: 0x0304, OfferedGroups: []uint16{0x11EC}}, ""},
 		{"no client hello", Handshake{Group: 0x11EC}, ""},
 	}
 	for _, c := range cases {
