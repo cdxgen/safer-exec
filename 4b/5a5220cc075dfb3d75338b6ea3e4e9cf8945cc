@@ -1,0 +1,54 @@
+go/cmd/safer-exec/cbom_test.go
+  s_7fbe5d854ea023::t_fc2e2ffadfa689 283-311
+go/internal/tlsobserve/tlsobserve.go
+  s_7fbe5d854ea023::t_0a359bebd40d2a 536-537,542-543
+  s_7fbe5d854ea023::t_8f7efedf28927b 628-630
+  s_7fbe5d854ea023::t_2a4743a5086945 60-76
+  s_7fbe5d854ea023::t_e11397a9a90ab8 342-348
+  s_7fbe5d854ea023::t_58e0310786d87c 134,148-151
+  s_7fbe5d854ea023::t_ed83f8a8327739 532,538,550-563,569-613
+  s_7fbe5d854ea023::t_071b29b990d3ba 565-566
+  s_7fbe5d854ea023::t_450dc2cbee4fda 311-324
+  s_7fbe5d854ea023::t_a67b67495fb0a4 567-568
+  s_7fbe5d854ea023::t_aae2ab7d3b49dc 533,539,564
+  s_7fbe5d854ea023::t_1d6a7038d379a5 534-535,540-541
+  s_7fbe5d854ea023::t_dc04b55f4da550 614
+go/cmd/safer-exec/proxy_test.go
+  s_7fbe5d854ea023::t_dc2f70d5634bd4 16
+  s_7fbe5d854ea023::t_ccb1a43994dda4 633-684,696-701
+  s_7fbe5d854ea023::t_62934557e7d219 685-695
+go/cmd/safer-exec/proxy.go
+  s_7fbe5d854ea023::t_4b45b6b24558dc 339-342,378-389
+go/internal/config/config.go
+  s_7fbe5d854ea023::t_9aa723a40f7bf1 632-653
+go/internal/tlsobserve/names.go
+  s_7fbe5d854ea023::t_e3e689ce42dd5a 88-118
+go/internal/tlsobserve/tlsobserve_test.go
+  s_7fbe5d854ea023::t_7f8d038054eebb 788-790,797-799,802
+  s_7fbe5d854ea023::t_79eb4e1ac4c8d7 897-898,900,903-904,908,913-920
+  s_7fbe5d854ea023::t_cec117a26f5b5e 837
+  s_7fbe5d854ea023::t_6a5cfd1d453565 164-256
+  s_7fbe5d854ea023::t_3db2123adcd3d0 855
+  s_7fbe5d854ea023::t_83094e49eb2cec 762-787,791-796,800-801,803-836,838-854,856-896,899,901-902,905-907,909-912,921-957
+go/cmd/safer-exec/cbom.go
+  s_7fbe5d854ea023::t_4f3d2ec5cceede 419-423,469-471
+  s_7fbe5d854ea023::t_1bcc5d29517ac6 546-551
+go/cmd/safer-exec/crypto_report.go
+  s_7fbe5d854ea023::t_44881d8bdf4210 99,105-116,120-128
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4b5a5220cc075dfb3d75338b6ea3e4e9cf8945cc",
+  "prompts": {},
+  "sessions": {
+    "s_7fbe5d854ea023": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "sess_3e1cc981-f4b7-4fd5-b8d0-7b9b56d51484",
+        "model": "GLM-5.3"
+      },
+      "human_author": "Prabhu Subramanian <prabhu@appthreat.com>"
+    }
+  }
+}
