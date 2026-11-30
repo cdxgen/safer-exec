@@ -85,6 +85,37 @@ func GroupKeyExchange(g uint16) string {
 	return "ECDHE"
 }
 
+// GroupPreStandard reports whether g is a pre-standardisation hybrid: the
+// draft X25519Kyber768 hybrid that standardized as X25519MLKEM768.
+func GroupPreStandard(g uint16) bool {
+	return groups[g] == "X25519Kyber768Draft00"
+}
+
+// PQOutcome names the result of the post-quantum key-exchange negotiation a
+// complete pair of hellos shows:
+//
+//	"negotiated"      the negotiated group includes a post-quantum KEM
+//	"server-declined" the client offered one and the server chose classical
+//	"not-offered"     the client offered none
+//
+// The offer is the supported_groups list of the first ClientHello; an empty
+// outcome means the observer did not see both hellos (no negotiated group, or
+// no parsed ClientHello), so nothing can be said.
+func PQOutcome(h Handshake) string {
+	if h.Group == 0 || len(h.OfferedGroups) == 0 {
+		return ""
+	}
+	if GroupPostQuantum(h.Group) {
+		return "negotiated"
+	}
+	for _, g := range h.OfferedGroups {
+		if GroupPostQuantum(g) {
+			return "server-declined"
+		}
+	}
+	return "not-offered"
+}
+
 // PQAlgorithm is a post-quantum algorithm as certificates identify it: ML-DSA
 // (FIPS 204, RFC 9881), SLH-DSA (FIPS 205, RFC 9909) and ML-KEM (FIPS 203,
 // RFC 9935). The same OID names an ML-DSA or SLH-DSA key and its signature.

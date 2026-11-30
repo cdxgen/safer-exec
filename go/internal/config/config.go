@@ -629,6 +629,28 @@ type CipherInfo struct {
 	ServerName string `json:"serverName,omitempty"`
 	// ECH is set when the client offered Encrypted Client Hello.
 	ECH bool `json:"ech,omitempty"`
+	// OfferedGroups lists the groups the client offered in the first
+	// ClientHello's supported_groups extension, IANA names in offer order,
+	// GREASE values removed; a group the registry does not name stays as its
+	// hex code point.
+	OfferedGroups []string `json:"offeredGroups,omitempty"`
+	// KeyShareGroups lists the group of each entry of the first ClientHello's
+	// key_share extension, IANA names in order; the key bytes are not kept.
+	KeyShareGroups []string `json:"keyShareGroups,omitempty"`
+	// RetryKeyShareGroups lists the key_share groups of the second
+	// ClientHello a HelloRetryRequest produced.
+	RetryKeyShareGroups []string `json:"retryKeyShareGroups,omitempty"`
+	// ClientHelloBytes is the length of the first ClientHello handshake
+	// message, header included, as the proxy saw it on the stream.
+	ClientHelloBytes int `json:"clientHelloBytes,omitempty"`
+	// HelloRetry is set when the server answered with a HelloRetryRequest.
+	HelloRetry bool `json:"helloRetry,omitempty"`
+	// PQOutcome names the post-quantum key-exchange outcome of the
+	// handshake: "negotiated" (the negotiated group includes a post-quantum
+	// KEM), "server-declined" (the client offered one, the server chose
+	// classical) or "not-offered" (the client offered none). Empty when the
+	// proxy did not see both hellos.
+	PQOutcome string `json:"pqOutcome,omitempty"`
 	// ServerKey is the server certificate's public key ("RSA-2048"), visible
 	// only up to TLS 1.2.
 	ServerKey string `json:"serverKey,omitempty"`

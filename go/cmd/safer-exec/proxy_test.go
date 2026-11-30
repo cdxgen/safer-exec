@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -626,6 +627,75 @@ func TestEgressProxyChainDistinguishesEqualHandshakes(t *testing.T) {
 	}
 	if got[0].Chain[0].Name == got[1].Chain[0].Name {
 		t.Fatalf("entries were not distinguished by chain: %+v", got)
+	}
+}
+
+// The recorded offer is part of the dedup key: two connections to one target
+// that negotiated the same suite but offered different groups stay separate
+// entries, and the offer, the retry facts and the outcome reach the record as
+// IANA names.
+func TestEgressProxyRecordsOfferedGroups(t *testing.T) {
+	p, err := startEgressProxy(config.ExecConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	pq := tlsobserve.Handshake{
+		Version:          0x0304,
+		CipherSuite:      0x1301,
+		Group:            0x11EC,
+		OfferedGroups:    []uint16{0x11EC, 0x001D},
+		KeyShareGroups:   []uint16{0x11EC, 0x001D},
+		ClientHelloBytes: 1800,
+	}
+	classical := tlsobserve.Handshake{
+		Version:          0x0304,
+		CipherSuite:      0x1301,
+		Group:            0x001D,
+		OfferedGroups:    []uint16{0x001D, 0x0017},
+		KeyShareGroups:   []uint16{0x001D},
+		ClientHelloBytes: 320,
+	}
+	retried := classical
+	retried.HelloRetry = true
+	retried.RetryKeyShareGroups = []uint16{0x0018}
+	p.recordTLS("offer.host:443", pq)
+	p.recordTLS("offer.host:443", classical)
+	p.recordTLS("offer.host:443", retried)
+	p.recordTLS("offer.host:443", pq) // identical offer: deduplicated
+	got := p.cipherSnapshot()
+	if len(got) != 3 {
+		t.Fatalf("recorded %d entries, want 3 (equal offers deduplicated): %+v", len(got), got)
+	}
+	byOutcome := map[string]config.CipherInfo{}
+	for _, c := range got {
+		byOutcome[c.PQOutcome] = c
+	}
+	negotiated := byOutcome["negotiated"]
+	if !slices.Equal(negotiated.OfferedGroups, []string{"X25519MLKEM768", "x25519"}) ||
+		!slices.Equal(negotiated.KeyShareGroups, []string{"X25519MLKEM768", "x25519"}) ||
+		negotiated.ClientHelloBytes != 1800 || negotiated.HelloRetry || negotiated.Group != "X25519MLKEM768" {
+		t.Errorf("negotiated entry = %+v", negotiated)
+	}
+	declined := byOutcome["not-offered"]
+	if !slices.Equal(declined.OfferedGroups, []string{"x25519", "secp256r1"}) ||
+		declined.ClientHelloBytes != 320 || declined.Group != "x25519" {
+		t.Errorf("not-offered entry = %+v", declined)
+	}
+	var retriedEntry bool
+	for _, c := range got {
+		if c.HelloRetry {
+			retriedEntry = true
+			if !slices.Equal(c.RetryKeyShareGroups, []string{"secp384r1"}) {
+				t.Errorf("retry key share groups = %+v", c.RetryKeyShareGroups)
+			}
+		}
+	}
+	if !retriedEntry {
+		t.Errorf("the retried handshake lost its HelloRetry flag: %+v", got)
+	}
+	if slices.ContainsFunc(got, func(c config.CipherInfo) bool { return c.PQOutcome == "" }) {
+		t.Errorf("an entry says nothing about its outcome: %+v", got)
 	}
 }
 

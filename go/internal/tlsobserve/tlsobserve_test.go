@@ -161,6 +161,99 @@ func TestTLS13HelloRetryRequest(t *testing.T) {
 	if !ok || hs.Version != 0x0304 || hs.Group != 0x0018 {
 		t.Fatalf("handshake = %+v (reported %v)", hs, ok)
 	}
+	if !hs.HelloRetry {
+		t.Errorf("HelloRetryRequest not kept on the result: %+v", hs)
+	}
+	if want := []uint16{0x001D, 0x0018}; !equalGroups(hs.OfferedGroups, want) {
+		t.Errorf("first hello offer = %v, want %v", hs.OfferedGroups, want)
+	}
+	// The second hello carries the key share the server asked for.
+	if want := []uint16{0x0018}; !equalGroups(hs.RetryKeyShareGroups, want) {
+		t.Errorf("retry key share = %v, want %v", hs.RetryKeyShareGroups, want)
+	}
+	if hs.ClientHelloBytes <= 0 || hs.ClientHelloBytes > clientLimit {
+		t.Errorf("ClientHelloBytes = %d", hs.ClientHelloBytes)
+	}
+	if got := PQOutcome(hs); got != "not-offered" {
+		t.Errorf("PQOutcome = %q, want not-offered", got)
+	}
+}
+
+// The default crypto/tls client (CurvePreferences nil) offers X25519MLKEM768
+// first on releases that default it, and PQOutcome says negotiated. The exact
+// list depends on the Go release building the test, so the assertions stay
+// relative to what the client itself offered.
+func TestTLS13DefaultClientOffer(t *testing.T) {
+	certs(t)
+	hs, ok := handshake(t,
+		&tls.Config{InsecureSkipVerify: true, ServerName: "observe.test"},
+		&tls.Config{Certificates: []tls.Certificate{ecCert}}, 0)
+	if !ok {
+		t.Fatal("no handshake reported")
+	}
+	if hs.ClientHelloBytes <= 0 || hs.ClientHelloBytes > clientLimit {
+		t.Errorf("ClientHelloBytes = %d", hs.ClientHelloBytes)
+	}
+	if len(hs.OfferedGroups) == 0 || len(hs.KeyShareGroups) == 0 {
+		t.Fatalf("group lists missing: offered %v key shares %v", hs.OfferedGroups, hs.KeyShareGroups)
+	}
+	for _, g := range append(append([]uint16{}, hs.OfferedGroups...), hs.KeyShareGroups...) {
+		if greaseGroup(g) {
+			t.Errorf("GREASE value %#04x kept", g)
+		}
+	}
+	// The server (the same crypto/tls) accepts the client's most preferred
+	// group, and the client sent a key share for it.
+	if hs.Group != hs.OfferedGroups[0] {
+		t.Errorf("negotiated %#04x, most preferred offer %#04x", hs.Group, hs.OfferedGroups[0])
+	}
+	if !equalGroups(hs.KeyShareGroups, []uint16{hs.OfferedGroups[0], 0x001D}) &&
+		!equalGroups(hs.KeyShareGroups, []uint16{hs.OfferedGroups[0]}) {
+		t.Errorf("key shares %v for offer %v", hs.KeyShareGroups, hs.OfferedGroups[0])
+	}
+	if got := PQOutcome(hs); got != "negotiated" {
+		t.Errorf("PQOutcome = %q, want negotiated (offered %v, negotiated %s)",
+			got, hs.OfferedGroups, GroupName(hs.Group))
+	}
+}
+
+// A client limited to classical curves offers no post-quantum group, so
+// PQOutcome says not-offered.
+func TestTLS13ClassicalClientOffer(t *testing.T) {
+	certs(t)
+	hs, ok := handshake(t,
+		&tls.Config{InsecureSkipVerify: true, CurvePreferences: []tls.CurveID{tls.CurveP256, tls.CurveP384}},
+		&tls.Config{Certificates: []tls.Certificate{ecCert}}, 0)
+	if !ok {
+		t.Fatal("no handshake reported")
+	}
+	// P-256 and P-384, in this order in every release: the order of
+	// CurvePreferences is the default order filtered to the enabled set, and
+	// both put secp256r1 first.
+	if want := []uint16{0x0017, 0x0018}; !equalGroups(hs.OfferedGroups, want) {
+		t.Errorf("offer = %v, want %v", hs.OfferedGroups, want)
+	}
+	if want := []uint16{0x0017}; !equalGroups(hs.KeyShareGroups, want) {
+		t.Errorf("key shares = %v, want %v", hs.KeyShareGroups, want)
+	}
+	if hs.Group != 0x0017 {
+		t.Errorf("negotiated %#04x, want 0x0017", hs.Group)
+	}
+	if got := PQOutcome(hs); got != "not-offered" {
+		t.Errorf("PQOutcome = %q, want not-offered", got)
+	}
+}
+
+func equalGroups(got, want []uint16) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func TestTLS12CertificateAndKeyExchange(t *testing.T) {
@@ -663,6 +756,202 @@ func TestClientHelloSNIAndECH(t *testing.T) {
 	_, _ = obs.Client().Write(clientHello(extension(extServerName, sni), extension(extECH, []byte{0})))
 	if obs.hs.ServerName != "outer.example" || !obs.hs.ECH {
 		t.Fatalf("client hello = %+v", obs.hs)
+	}
+}
+
+// groupsExtData is the supported_groups extension data listing groups.
+func groupsExtData(groups ...uint16) []byte {
+	var list []byte
+	for _, g := range groups {
+		list = binary.BigEndian.AppendUint16(list, g)
+	}
+	return append(binary.BigEndian.AppendUint16(nil, uint16(len(list))), list...)
+}
+
+// keyShareEntry is one ClientHello key_share entry; the key is filler bytes
+// the observer must not keep.
+func keyShareEntry(group uint16, keyLen int) []byte {
+	e := binary.BigEndian.AppendUint16(nil, group)
+	e = binary.BigEndian.AppendUint16(e, uint16(keyLen))
+	return append(e, make([]byte, keyLen)...)
+}
+
+// keyShareExtData is the key_share extension data over the given entries.
+func keyShareExtData(entries ...[]byte) []byte {
+	var list []byte
+	for _, e := range entries {
+		list = append(list, e...)
+	}
+	return append(binary.BigEndian.AppendUint16(nil, uint16(len(list))), list...)
+}
+
+// serverHello13Record builds a minimal TLS 1.3 ServerHello record with the
+// given extensions (its random is not the HelloRetryRequest one).
+func serverHello13Record(exts ...[]byte) []byte {
+	var ext []byte
+	for _, e := range exts {
+		ext = append(ext, e...)
+	}
+	body := []byte{3, 3}
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 0)          // session id
+	body = append(body, 0x13, 0x01) // one suite
+	body = append(body, 0)          // null compression
+	body = binary.BigEndian.AppendUint16(body, uint16(len(ext)))
+	body = append(body, ext...)
+	return handshakeRecords(msgServerHello, body)
+}
+
+// GREASE values (RFC 8701) are dropped from both lists, and a value whose
+// bytes differ (0x1A2A) is kept: it is a real code point, not GREASE.
+func TestClientHelloGroupListsWithGrease(t *testing.T) {
+	obs := New(nil)
+	hello := clientHello(
+		extension(extSupportedGroups, groupsExtData(0x1A1A, 0x11EC, 0x1A2A, 0x0A0A, 0x001D)),
+		extension(extKeyShare, keyShareExtData(
+			keyShareEntry(0x1A1A, 1), keyShareEntry(0x1A2A, 32), keyShareEntry(0x001D, 32),
+		)),
+	)
+	_, _ = obs.Client().Write(hello)
+	if want := []uint16{0x11EC, 0x1A2A, 0x001D}; !equalGroups(obs.hs.OfferedGroups, want) {
+		t.Errorf("offered groups = %#04x, want %#04x", obs.hs.OfferedGroups, want)
+	}
+	if want := []uint16{0x1A2A, 0x001D}; !equalGroups(obs.hs.KeyShareGroups, want) {
+		t.Errorf("key share groups = %#04x, want %#04x", obs.hs.KeyShareGroups, want)
+	}
+	if obs.hs.ClientHelloBytes != len(hello)-5 {
+		t.Errorf("ClientHelloBytes = %d, want %d (message length, header included)",
+			obs.hs.ClientHelloBytes, len(hello)-5)
+	}
+}
+
+// A hand-built draft-Kyber handshake: the draft hybrid is the offer and the
+// negotiated group, PQOutcome says negotiated and the group is marked
+// pre-standard.
+func TestClientHelloDraftKyberHandshake(t *testing.T) {
+	obs := New(nil)
+	_, _ = obs.Client().Write(clientHello(
+		extension(extSupportedGroups, groupsExtData(0x6399, 0x001D)),
+		extension(extKeyShare, keyShareExtData(keyShareEntry(0x6399, 32), keyShareEntry(0x001D, 32))),
+	))
+	_, _ = obs.Server().Write(serverHello13Record(
+		extension(extSupportedVersions, []byte{3, 4}),
+		extension(extKeyShare, append(binary.BigEndian.AppendUint16(nil, 0x6399),
+			append(binary.BigEndian.AppendUint16(nil, 32), make([]byte, 32)...)...)),
+	))
+	hs, ok := obs.Result()
+	if !ok {
+		t.Fatal("no handshake reported")
+	}
+	if hs.Group != 0x6399 || hs.Version != 0x0304 {
+		t.Fatalf("handshake = %+v", hs)
+	}
+	if want := []uint16{0x6399, 0x001D}; !equalGroups(hs.OfferedGroups, want) {
+		t.Errorf("offered groups = %#04x, want %#04x", hs.OfferedGroups, want)
+	}
+	if want := []uint16{0x6399, 0x001D}; !equalGroups(hs.KeyShareGroups, want) {
+		t.Errorf("key share groups = %#04x, want %#04x", hs.KeyShareGroups, want)
+	}
+	if hs.HelloRetry || hs.RetryKeyShareGroups != nil {
+		t.Errorf("a plain ServerHello is not a retry: %+v", hs)
+	}
+	if got := PQOutcome(hs); got != "negotiated" || !GroupPostQuantum(hs.Group) || !GroupPreStandard(hs.Group) {
+		t.Errorf("outcome %q, post-quantum %v, pre-standard %v", got, GroupPostQuantum(hs.Group), GroupPreStandard(hs.Group))
+	}
+}
+
+// A list that announces more groups than any client sends stops at the cap.
+func TestClientHelloOverLongLists(t *testing.T) {
+	many := make([]uint16, 100)
+	for i := range many {
+		many[i] = uint16(0x1000 + i)
+	}
+	exts := []byte(extension(extSupportedGroups, groupsExtData(many...)))
+	var shares []byte
+	for i := 0; i < 100; i++ {
+		shares = append(shares, keyShareEntry(uint16(0x1000+i), 2)...)
+	}
+	exts = append(exts, extension(extKeyShare, keyShareExtData(shares))...)
+	obs := New(nil)
+	_, _ = obs.Client().Write(clientHello(exts))
+	if len(obs.hs.OfferedGroups) != maxGroupList || len(obs.hs.KeyShareGroups) != maxGroupList {
+		t.Errorf("lists not capped at %d: offered %d, key shares %d",
+			maxGroupList, len(obs.hs.OfferedGroups), len(obs.hs.KeyShareGroups))
+	}
+}
+
+// Truncated and over-long entries keep what parsed before them and never
+// panic.
+func TestClientHelloTruncatedLists(t *testing.T) {
+	t.Run("key share length runs past the vector", func(t *testing.T) {
+		// Second entry announces a 0xFFFF-byte key it does not carry.
+		truncated := keyShareEntry(0x0017, 2)
+		truncated = append(truncated, 0xFF, 0xFF, 0x00, 0x1D)
+		obs := New(nil)
+		_, _ = obs.Client().Write(clientHello(extension(extKeyShare, keyShareExtData(truncated))))
+		if want := []uint16{0x0017}; !equalGroups(obs.hs.KeyShareGroups, want) {
+			t.Errorf("key share groups = %#04x, want %#04x", obs.hs.KeyShareGroups, want)
+		}
+	})
+	t.Run("key share entry cut after its group", func(t *testing.T) {
+		// The entry announces a 32-byte key and carries two: the list ran
+		// past its declared length, so the cut entry is not recorded.
+		full := keyShareEntry(0x001D, 32)
+		cut := append([]byte{}, full[:len(full)-30]...)
+		obs := New(nil)
+		_, _ = obs.Client().Write(clientHello(extension(extKeyShare, keyShareExtData(cut))))
+		if obs.hs.KeyShareGroups != nil {
+			t.Errorf("key share groups = %#04x, want none (truncated entry)", obs.hs.KeyShareGroups)
+		}
+	})
+	t.Run("odd trailing byte in the groups vector", func(t *testing.T) {
+		list := append(binary.BigEndian.AppendUint16(nil, 3), 0x00, 0x1D, 0x11)
+		obs := New(nil)
+		_, _ = obs.Client().Write(clientHello(extension(extSupportedGroups, list)))
+		if want := []uint16{0x001D}; !equalGroups(obs.hs.OfferedGroups, want) {
+			t.Errorf("offered groups = %#04x, want %#04x", obs.hs.OfferedGroups, want)
+		}
+	})
+	t.Run("declared length runs past the message", func(t *testing.T) {
+		list := append(binary.BigEndian.AppendUint16(nil, 5), 0x00, 0x1D, 0x11)
+		obs := New(nil)
+		_, _ = obs.Client().Write(clientHello(extension(extSupportedGroups, list)))
+		if obs.hs.OfferedGroups != nil {
+			t.Errorf("offered groups = %#04x, want none (vector past its length)", obs.hs.OfferedGroups)
+		}
+	})
+	t.Run("empty vectors", func(t *testing.T) {
+		obs := New(nil)
+		_, _ = obs.Client().Write(clientHello(
+			extension(extSupportedGroups, groupsExtData()),
+			extension(extKeyShare, keyShareExtData()),
+		))
+		if obs.hs.OfferedGroups != nil || obs.hs.KeyShareGroups != nil {
+			t.Errorf("empty vectors produced lists: %+v", obs.hs)
+		}
+	})
+}
+
+// PQOutcome classifies the negotiation from the two hellos, and says nothing
+// when a hello is missing.
+func TestPQOutcome(t *testing.T) {
+	cases := []struct {
+		name string
+		hs   Handshake
+		want string
+	}{
+		{"negotiated", Handshake{Group: 0x11EC, OfferedGroups: []uint16{0x11EC, 0x001D}}, "negotiated"},
+		{"negotiated draft", Handshake{Group: 0x6399, OfferedGroups: []uint16{0x6399}}, "negotiated"},
+		{"negotiated pure ML-KEM", Handshake{Group: 0x0201, OfferedGroups: []uint16{0x0201}}, "negotiated"},
+		{"server-declined", Handshake{Group: 0x001D, OfferedGroups: []uint16{0x11EC, 0x001D}}, "server-declined"},
+		{"not-offered", Handshake{Group: 0x001D, OfferedGroups: []uint16{0x001D, 0x0017}}, "not-offered"},
+		{"no server hello", Handshake{Group: 0, OfferedGroups: []uint16{0x11EC}}, ""},
+		{"no client hello", Handshake{Group: 0x11EC}, ""},
+	}
+	for _, c := range cases {
+		if got := PQOutcome(c.hs); got != c.want {
+			t.Errorf("%s: PQOutcome(%+v) = %q, want %q", c.name, c.hs, got, c.want)
+		}
 	}
 }
 
