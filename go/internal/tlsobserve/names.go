@@ -38,6 +38,7 @@ var groups = map[uint16]string{
 	0x001F: "brainpoolP256r1tls13",
 	0x0020: "brainpoolP384r1tls13",
 	0x0021: "brainpoolP512r1tls13",
+	0x0029: "curveSM2",
 	0x0100: "ffdhe2048",
 	0x0101: "ffdhe3072",
 	0x0102: "ffdhe4096",
@@ -49,6 +50,7 @@ var groups = map[uint16]string{
 	0x11EB: "SecP256r1MLKEM768",
 	0x11EC: "X25519MLKEM768",
 	0x11ED: "SecP384r1MLKEM1024",
+	0x11EE: "curveSM2MLKEM768",
 	0x6399: "X25519Kyber768Draft00",
 }
 
@@ -83,6 +85,43 @@ func GroupKeyExchange(g uint16) string {
 		return "DHE"
 	}
 	return "ECDHE"
+}
+
+// GroupPreStandard reports whether g is a pre-standardisation hybrid: the
+// draft X25519Kyber768 hybrid that standardized as X25519MLKEM768.
+func GroupPreStandard(g uint16) bool {
+	return groups[g] == "X25519Kyber768Draft00"
+}
+
+// PQOutcome names the result of the post-quantum key-exchange negotiation a
+// complete pair of hellos shows:
+//
+//	"negotiated"      the negotiated group includes a post-quantum KEM
+//	"server-declined" the client offered one and the server chose classical
+//	"not-offered"     the client offered none
+//
+// The offer is the supported_groups list of the first ClientHello. TLS 1.2
+// and earlier have no post-quantum key exchange, so a connection that
+// negotiated one of them is classical even when its group is unknown (an RSA
+// key exchange, a finite-field DHE or a resumed session). An empty outcome
+// means the observer did not see both hellos, so nothing can be said.
+func PQOutcome(h Handshake) string {
+	if len(h.OfferedGroups) == 0 {
+		return ""
+	}
+	switch {
+	case h.Group != 0 && GroupPostQuantum(h.Group):
+		return "negotiated"
+	case h.Group != 0, h.Version != 0 && h.Version < 0x0304:
+	default:
+		return ""
+	}
+	for _, g := range h.OfferedGroups {
+		if GroupPostQuantum(g) {
+			return "server-declined"
+		}
+	}
+	return "not-offered"
 }
 
 // PQAlgorithm is a post-quantum algorithm as certificates identify it: ML-DSA

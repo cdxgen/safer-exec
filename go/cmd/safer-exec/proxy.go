@@ -336,6 +336,10 @@ func (p *egressProxy) cipherSnapshot() []config.CipherInfo {
 func (p *egressProxy) recordTLS(target string, h tlsobserve.Handshake) {
 	info := proxyCipherInfo(target, h)
 	keyParts := []string{info.Host, info.ServerName, info.IANAName, info.Name, info.Protocol, info.Group, info.ServerKey}
+	// The client's offer is part of the parameter set: two connections to one
+	// target that agree on everything negotiated but offered different groups
+	// stay separate entries, so the report shows both offers.
+	keyParts = append(keyParts, strings.Join(info.OfferedGroups, ","), strings.Join(info.KeyShareGroups, ","), strconv.FormatBool(info.HelloRetry))
 	for _, cc := range info.Chain {
 		keyParts = append(keyParts, cc.CertSha256)
 	}
@@ -371,6 +375,18 @@ func proxyCipherInfo(target string, h tlsobserve.Handshake) config.CipherInfo {
 		CertSignature:  h.CertSignature,
 		Source:         "proxy",
 	}
+	for _, g := range h.OfferedGroups {
+		info.OfferedGroups = append(info.OfferedGroups, tlsobserve.GroupName(g))
+	}
+	for _, g := range h.KeyShareGroups {
+		info.KeyShareGroups = append(info.KeyShareGroups, tlsobserve.GroupName(g))
+	}
+	for _, g := range h.RetryKeyShareGroups {
+		info.RetryKeyShareGroups = append(info.RetryKeyShareGroups, tlsobserve.GroupName(g))
+	}
+	info.ClientHelloBytes = h.ClientHelloBytes
+	info.HelloRetry = h.HelloRetry
+	info.PQOutcome = tlsobserve.PQOutcome(h)
 	for _, cc := range h.Chain {
 		info.Chain = append(info.Chain, config.CertChainEntry(cc))
 	}

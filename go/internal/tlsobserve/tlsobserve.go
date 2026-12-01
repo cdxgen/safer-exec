@@ -57,6 +57,23 @@ type Handshake struct {
 	// Resumed is set when a TLS 1.2 session was resumed (no certificate or
 	// key exchange is sent).
 	Resumed bool
+	// OfferedGroups is the first ClientHello's supported_groups extension
+	// (type 10), in the client's order, without GREASE values (RFC 8701).
+	OfferedGroups []uint16
+	// KeyShareGroups is the group of each entry in the first ClientHello's
+	// key_share extension (type 51), in order, without GREASE values. The
+	// key bytes are not kept.
+	KeyShareGroups []uint16
+	// ClientHelloBytes is the length of the first ClientHello handshake
+	// message, header included: a byte count of what the proxy saw, not a
+	// packet count.
+	ClientHelloBytes int
+	// HelloRetry is set when the server answered with a HelloRetryRequest.
+	HelloRetry bool
+	// RetryKeyShareGroups is the key_share of the second ClientHello a
+	// HelloRetryRequest produced, so the output shows which group the server
+	// asked for. The first ClientHello's lists above stay as they were.
+	RetryKeyShareGroups []uint16
 }
 
 // ChainCert is one certificate of the chain a server presented. The hashes
@@ -114,6 +131,7 @@ const (
 	msgServerHelloDone   = 14
 
 	extServerName        = 0
+	extSupportedGroups   = 10
 	extSupportedVersions = 43
 	extKeyShare          = 51
 	extECH               = 0xfe0d
@@ -127,6 +145,10 @@ const (
 	// and maxChainBytes of certificate bytes are turned into chain records.
 	maxChainCerts = 10
 	maxChainBytes = 64 << 10
+
+	// The most groups kept from one ClientHello list; more than any real
+	// client sends. A longer list stops there.
+	maxGroupList = 64
 )
 
 // helloRetryRandom is the ServerHello random of a TLS 1.3 HelloRetryRequest.
@@ -286,9 +308,20 @@ func (o *Observer) clientMessage(typ byte, body []byte) bool {
 	if typ != msgClientHello {
 		return false
 	}
-	parseClientHello(body, &o.hs)
-	// A HelloRetryRequest makes the client send a second ClientHello, which
-	// carries nothing new for the report.
+	if o.hs.ClientHelloBytes == 0 {
+		o.hs.ClientHelloBytes = 4 + len(body)
+		parseClientHello(body, &o.hs)
+		// Keep following the client direction: a HelloRetryRequest may still
+		// ask for a second hello, and the final ServerHello stops this stream
+		// through the client's encrypted records in every case.
+		return true
+	}
+	// A HelloRetryRequest makes the client send a second ClientHello. Only
+	// its key_share is recorded; the first hello's lists above stay as they
+	// were. Without a HelloRetryRequest a second hello is ignored.
+	if o.hs.HelloRetry {
+		o.hs.RetryKeyShareGroups = parseClientHelloKeyShare(body)
+	}
 	return false
 }
 
@@ -306,6 +339,13 @@ func (o *Observer) serverMessage(typ byte, body []byte) bool {
 			// a middlebox-compatibility ChangeCipherSpec that, in TLS 1.3,
 			// does not end the cleartext.
 			o.server.ccsIgnored = true
+			// The client sent its own compatibility ChangeCipherSpec right
+			// after the first hello, and a second one follows the second
+			// hello: neither ends the cleartext of this direction either.
+			// The client cannot have sent its second hello yet, so the reset
+			// always lands before it.
+			o.client.ccs = false
+			o.client.ccsIgnored = true
 			return true
 		}
 		o.hello = true
@@ -489,10 +529,87 @@ func parseClientHello(body []byte, hs *Handshake) {
 					hs.ServerName = string(name)
 				}
 			}
+		case extSupportedGroups:
+			outer := reader{b: data}
+			inner := reader{b: outer.vec16()}
+			if !outer.bad {
+				hs.OfferedGroups = readGroupList(inner)
+			}
+		case extKeyShare:
+			outer := reader{b: data}
+			inner := reader{b: outer.vec16()}
+			if !outer.bad {
+				hs.KeyShareGroups = readKeyShareGroups(inner)
+			}
 		case extECH:
 			hs.ECH = true
 		}
 	})
+}
+
+// parseClientHelloKeyShare reads only the key_share groups of a ClientHello.
+func parseClientHelloKeyShare(body []byte) []uint16 {
+	r := reader{b: body}
+	r.n(2)    // legacy_version
+	r.n(32)   // random
+	r.vec8()  // session id
+	r.vec16() // cipher suites
+	r.vec8()  // compression methods
+	if r.bad {
+		return nil
+	}
+	var groups []uint16
+	extensions(&r, func(typ int, data []byte) {
+		if typ == extKeyShare && groups == nil {
+			outer := reader{b: data}
+			inner := reader{b: outer.vec16()}
+			if !outer.bad {
+				groups = readKeyShareGroups(inner)
+			}
+		}
+	})
+	return groups
+}
+
+// readGroupList reads a supported_groups vector, in order, without the
+// GREASE values (RFC 8701), and stops at maxGroupList entries or when the
+// vector runs past its declared length.
+func readGroupList(r reader) []uint16 {
+	var groups []uint16
+	for len(r.b) >= 2 && len(groups) < maxGroupList {
+		g := binary.BigEndian.Uint16(r.n(2))
+		if !greaseGroup(g) {
+			groups = append(groups, g)
+		}
+	}
+	return groups
+}
+
+// readKeyShareGroups reads the group of each KeyShareEntry of a ClientHello
+// key_share vector, in order, without GREASE values, and stops at
+// maxGroupList entries or on a truncated entry. The key bytes are skipped.
+func readKeyShareGroups(r reader) []uint16 {
+	var groups []uint16
+	for len(r.b) >= 4 && len(groups) < maxGroupList {
+		g := uint16(r.u16())
+		klen := r.u16()
+		if r.bad || klen > len(r.b) {
+			break
+		}
+		if !greaseGroup(g) {
+			groups = append(groups, g)
+		}
+		r.n(klen)
+	}
+	return groups
+}
+
+// greaseGroup reports whether g is one of the GREASE values (RFC 8701):
+// both bytes equal and the low nibble of each is 0xA (0x0A0A, 0x1A1A, ...
+// 0xFAFA). A value whose bytes differ, such as 0x1A2A, is not GREASE.
+func greaseGroup(g uint16) bool {
+	hi, lo := g>>8, g&0xff
+	return hi == lo && hi&0x0f == 0x0a
 }
 
 // parseServerHello fills in the version, suite and (TLS 1.3) group. It
@@ -508,6 +625,9 @@ func parseServerHello(body []byte, hs *Handshake) (retry, ok bool) {
 		return false, false
 	}
 	retry = bytes.Equal(random, helloRetryRandom)
+	if retry {
+		hs.HelloRetry = true
+	}
 	version := uint16(legacy)
 	var group uint16
 	extensions(&r, func(typ int, data []byte) {

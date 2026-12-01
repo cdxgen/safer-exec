@@ -416,6 +416,11 @@ func buildCBOM(r *config.CryptoResult) cbomDoc {
 	type protocol struct {
 		component cbomComponent
 		suites    map[string]int
+		// preStandard is set when a connection of this version negotiated the
+		// draft X25519Kyber768 hybrid, whose key exchange the algorithm
+		// components cannot show: the draft KEM has no OID, so groupAlgorithms
+		// records the curve alone and the property carries the hybrid.
+		preStandard bool
 	}
 	var protocols []*protocol
 	byVersion := map[string]*protocol{}
@@ -461,6 +466,9 @@ func buildCBOM(r *config.CryptoResult) cbomDoc {
 				protocols = append(protocols, p)
 			}
 			protoRef = p.component.BomRef
+			if c.Group == "X25519Kyber768Draft00" {
+				p.preStandard = true
+			}
 			name := c.IANAName
 			if name == "" {
 				name = c.Name
@@ -535,6 +543,12 @@ func buildCBOM(r *config.CryptoResult) cbomDoc {
 	}
 
 	for _, p := range protocols {
+		if p.preStandard {
+			p.component.Properties = append(p.component.Properties, cbomProperty{
+				Name:  "cdx:crypto:tls:preStandardHybrid",
+				Value: "true",
+			})
+		}
 		b.add(p.component)
 	}
 	for _, c := range b.doc.Components {

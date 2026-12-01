@@ -96,13 +96,35 @@ func logAuditCryptoResult(r *config.CryptoResult) {
 		for k, v := range map[string]string{
 			"group": c.Group, "host": c.Host, "serverName": c.ServerName,
 			"serverKey": c.ServerKey, "certSignature": c.CertSignature, "source": c.Source,
+			"pqOutcome": c.PQOutcome,
 		} {
 			if v != "" {
 				entry[k] = v
 			}
 		}
+		if len(c.OfferedGroups) > 0 {
+			entry["offeredGroups"] = c.OfferedGroups
+		}
+		if len(c.KeyShareGroups) > 0 {
+			entry["keyShareGroups"] = c.KeyShareGroups
+		}
+		if len(c.RetryKeyShareGroups) > 0 {
+			entry["retryKeyShareGroups"] = c.RetryKeyShareGroups
+		}
+		if c.ClientHelloBytes > 0 {
+			entry["clientHelloBytes"] = c.ClientHelloBytes
+		}
 		if c.PostQuantum {
 			entry["postQuantum"] = true
+		}
+		// The draft Kyber hybrid is a negotiated post-quantum key exchange,
+		// but not the standardized one: the report says so where it says
+		// post-quantum.
+		if c.Group == "X25519Kyber768Draft00" {
+			entry["preStandardHybrid"] = true
+		}
+		if c.HelloRetry {
+			entry["helloRetry"] = true
 		}
 		if c.ECH {
 			entry["ech"] = true

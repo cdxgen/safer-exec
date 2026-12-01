@@ -280,6 +280,35 @@ func propValue(c cbomComponent, name string) (string, bool) {
 	return "", false
 }
 
+// A connection that negotiated the draft X25519Kyber768 hybrid marks its
+// protocol component pre-standard, so the hybrid is not lost to the record:
+// the draft KEM has no OID, and groupAlgorithms keeps only its curve.
+func TestCBOMPreStandardHybrid(t *testing.T) {
+	doc := buildCBOM(cbomFixture(t))
+	byRef := map[string]cbomComponent{}
+	for _, c := range doc.Components {
+		byRef[c.BomRef] = c
+	}
+	tls13 := byRef["crypto/protocol/tls@1.3"]
+	value, ok := propValue(tls13, "cdx:crypto:tls:preStandardHybrid")
+	if !ok || value != "true" {
+		t.Errorf("TLS 1.3 preStandardHybrid = %q, %v (properties %+v)", value, ok, tls13.Properties)
+	}
+	tls12 := byRef["crypto/protocol/tls@1.2"]
+	if value, ok := propValue(tls12, "cdx:crypto:tls:preStandardHybrid"); ok {
+		t.Errorf("TLS 1.2 preStandardHybrid = %q, want unset", value)
+	}
+	// A result without a draft connection marks nothing.
+	plain := buildCBOM(&config.CryptoResult{Platform: "linux", Ciphers: []config.CipherInfo{
+		{Protocol: "TLSv1.3", Group: "X25519MLKEM768", PostQuantum: true, Source: "proxy"},
+	}})
+	for _, c := range plain.Components {
+		if _, ok := propValue(c, "cdx:crypto:tls:preStandardHybrid"); ok {
+			t.Errorf("standardized group marked %s pre-standard", c.Name)
+		}
+	}
+}
+
 // The presented chains become certificate and public-key components: one per
 // certificate, one per distinct SPKI (the cross-signed twins share a key), in
 // the bom-ref formats cdxgen uses, linked from the TLS protocol component and
