@@ -217,14 +217,22 @@ through libuv's CRT descriptor table on Windows). One JSON object per line:
 - `{"audit": {"type": "lib-load", "target": "..."}}` — an audit entry (`emitAuditLine`)
 - `{"result": "FSDIFF", "data": {...}}` — a structured result (`writeStructured`):
   `FSDIFF`, `LEARNED`, `CRYPTO`, `DRYRUN`, `PROFILE` (text)
+- `{"message": {"level": "warning", "text": "..."}}` — an engine message
+  (`warnf` / `infof` / `errorf`); the runner returns these as `result.messages`
 
 Write every new audit entry with `emitAuditLine` (or a platform helper built on it) and
 every result with `writeStructured`; never print either to stdout or stderr directly.
-Without `reportFd` (the engine run by hand or by Go tests) they fall back to stderr
-lines and `FSDIFF:`-style stdout markers. On Linux the inner `--init*` processes write
-to an internal audit pipe they mark close-on-exec, and the `LD_AUDIT` helper (which runs
-inside the workload) writes to a separate pipe whose lines the engine re-validates as
-`lib-load` entries only.
+Route engine warnings and informational lines through `warnf` / `infof` / `errorf`
+instead of `fmt.Fprintf(os.Stderr, "safer-exec: ...")`: with a report channel the
+message becomes a record, and without one the fallback prints the same stderr text the
+engine has always printed. The shared streams carry only the workload's output, so a
+consumer never has to pick engine lines out of stderr by prefix. Without `reportFd`
+(the engine run by hand or by Go tests) they fall back to stderr lines and
+`FSDIFF:`-style stdout markers. On Linux the inner `--init*` processes write to an
+internal audit pipe they mark close-on-exec, receive the report channel from the outer
+engine under `SAFER_EXEC_REPORT_FD` (`adoptReportFd`, also close-on-exec, so the target
+execs without it), and the `LD_AUDIT` helper (which runs inside the workload) writes to
+a separate pipe whose lines the engine re-validates as `lib-load` entries only.
 
 ### JSON Status Protocol
 
@@ -331,7 +339,7 @@ Tests: `npm/src/hooks.test.js`, `npm/src/harness.test.js`, `tests/hooks.test.js`
 - Use `//go:build` tags for platform-specific files
 - Engine functions follow the pattern: `run(cfg)`, `runInit(cfg)`, `runLearn(cfg)`
 - Syscall numbers should be defined in architecture-specific files, not in the main engine
-- Use `fmt.Fprintf(os.Stderr, "safer-exec: ...")` for error messages
+- Use the `warnf` / `infof` / `errorf` helpers for engine messages (report-channel records with a stderr fallback)
 - Tests use Go's `testing` package with `t.TempDir()` for temp directories
 - Post-fork child processes must only use raw syscalls — no Go runtime functions
 
@@ -426,6 +434,15 @@ identities using eBPF uretprobes on OpenSSL/GnuTLS cipher negotiation functions.
    OpenSSL-style names into constituent algorithms (key exchange,
    authentication, encryption, hash, mode) for CBOM metadata.
 
+**TLS 1.3 chains (fetchTLS13Chains):** the proxy observes tunnel handshakes
+passively; TLS 1.3 encrypts the Certificate message, so those tunnels record no chain.
+With the option on (`--fetch-tls13-chains`, `fetchTLS13Chains()`), the engine fetches
+one handshake of its own after the run for each allowed TLS 1.3 target
+(`egressProxy.fetchMissingChains`), records the chain with the `fetched-tls` source and
+its CBOM occurrences at `fetched-tls://`, resolves recorded chains against the system
+trust store, and records the anchor as `resolved-root`. Learning mode and denied
+targets never fetch; every fetch emits a `tls-fetch` audit entry.
+
 **Adding or maintaining a BPF probe:**
 
 1. Modify/add probes in `go/internal/httptrace/bpf/ssl_trace.c`. When capturing parameters, avoid reading registers directly in exit `uretprobe` return handlers (which is blocked by the verifier on stripped/older runner kernels). Instead, implement a dual hook:
@@ -440,7 +457,7 @@ identities using eBPF uretprobes on OpenSSL/GnuTLS cipher negotiation functions.
 
 - Run with `--audit` to see resource accesses
 - Run with `--learn` to discover what a command actually needs
-- Check stderr for `safer-exec:` prefixed messages
+- Engine messages arrive as `result.messages` from the report channel (stderr fallback: `safer-exec:` prefixed lines)
 - On macOS, inspect generated Seatbelt profiles (temp `.sb` files)
 - On Linux, check `/proc/self/ns/` for namespace state
 - Run `safer-exec diagnostics` or `SaferExec.diagnostics()` to verify platform readiness and detect sandbox configuration issues
