@@ -36,7 +36,7 @@ skip_section() {
 }
 
 echo "== build the engine =="
-(cd go && go build -trimpath -ldflags="-s -w" -o bin/safer-exec-rt ./cmd/safer-exec/) || exit 1
+(cd go && go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/safer-exec-rt ./cmd/safer-exec/) || exit 1
 echo "engine built"
 
 echo "== issue 21: engine messages on the report channel =="
