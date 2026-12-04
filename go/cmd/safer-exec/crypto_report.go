@@ -57,6 +57,9 @@ func checkAllowedCiphers(cfg config.ExecConfig, ciphers []config.CipherInfo) {
 		allowed[c] = true
 	}
 	for _, c := range ciphers {
+		if c.Name == "" && c.IANAName == "" {
+			continue // a fetched chain entry names no suite to check
+		}
 		if allowed[c.Name] || allowed[c.IANAName] {
 			continue
 		}
@@ -73,9 +76,13 @@ func checkAllowedCiphers(cfg config.ExecConfig, ciphers []config.CipherInfo) {
 }
 
 // logAuditCryptoResult emits audit entries for ciphers, libraries, and
-// operations.
+// operations. Entries without a suite name are the fetched TLS 1.3 chains;
+// their tls-fetch entries already list them.
 func logAuditCryptoResult(r *config.CryptoResult) {
 	for _, c := range r.Ciphers {
+		if c.Name == "" && c.IANAName == "" {
+			continue
+		}
 		entry := map[string]any{
 			"type":           "crypto-cipher",
 			"name":           c.Name,

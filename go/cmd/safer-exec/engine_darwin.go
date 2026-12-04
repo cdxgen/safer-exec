@@ -152,6 +152,9 @@ func run(cfg config.ExecConfig) error {
 	if (cfg.TraceCrypto || cfg.CBOMOutputPath != "") && !cfg.ProxyEgress && !cfg.DisableNetwork {
 		warnf("trace-crypto: macOS records TLS parameters only for connections through the egress proxy; enable proxyEgress")
 	}
+	if cfg.FetchTLS13Chains && !cfg.ProxyEgress {
+		warnf("fetch-tls13-chains: chains are fetched for targets the egress proxy observed; enable proxyEgress")
+	}
 
 	// Build the Seatbelt profile (after potentially adding the dylib path to ReadPaths)
 	profile := buildSeatbeltProfile(cfg, proxyPort)
@@ -223,6 +226,7 @@ func run(cfg config.ExecConfig) error {
 		if proxy != nil {
 			proxy.flushViolations()
 			if cfg.TraceCrypto || cfg.CBOMOutputPath != "" {
+				proxy.fetchMissingChains(cfg)
 				emitCryptoResult(cfg, withProxyCiphers(nil, "darwin", proxy))
 			}
 			proxy.Close()

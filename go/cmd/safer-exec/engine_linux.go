@@ -206,6 +206,9 @@ func run(cfg config.ExecConfig) error {
 	if cfg.ProxyEgress {
 		if cfg.DisableNetwork {
 			warnf("proxy egress requires a shared network namespace; skipping (network namespace isolation is stronger)")
+			if cfg.FetchTLS13Chains {
+				warnf("fetch-tls13-chains: chains are fetched for targets the egress proxy observed; network namespace isolation leaves no proxy to observe them")
+			}
 		} else if p, pErr := startEgressProxy(cfg); pErr != nil {
 			warnf("egress proxy unavailable (%v); continuing with Landlock port confinement only", pErr)
 		} else {
@@ -280,6 +283,7 @@ func run(cfg config.ExecConfig) error {
 			cryptoResult = buildCryptoResult(httpTracer, httpEvents)
 		}
 		if proxy != nil {
+			proxy.fetchMissingChains(cfg)
 			cryptoResult = withProxyCiphers(cryptoResult, "linux", proxy)
 		}
 		emitCryptoResult(cfg, cryptoResult)

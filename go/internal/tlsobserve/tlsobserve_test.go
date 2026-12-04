@@ -1029,3 +1029,75 @@ func (o oneByte) Read(p []byte) (int, error) {
 	}
 	return o.r.Read(p[:1])
 }
+
+// ResolveChainRoot walks a presented chain to its trust anchor, and
+// IsSelfSignedRoot recognizes a chain the server completed with its own
+// root. RawCerts hands back the DER of every certificate the handshake
+// recorded.
+func TestResolveChainRoot(t *testing.T) {
+	certs(t)
+	pemCert := func(c tls.Certificate) *x509.Certificate {
+		t.Helper()
+		cert, err := x509.ParseCertificate(c.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cert
+	}
+	root, inter, leaf := chainPKI(t)
+	rootCert, interCert, leafCert := pemCert(root), pemCert(inter), pemCert(leaf)
+
+	if IsSelfSignedRoot([]*x509.Certificate{leafCert, interCert}) {
+		t.Error("a chain without its root was judged complete")
+	}
+	if !IsSelfSignedRoot([]*x509.Certificate{leafCert, interCert, rootCert}) {
+		t.Error("a chain the server completed with its own root was not recognized")
+	}
+
+	presented := []*x509.Certificate{leafCert, interCert}
+	anchors := x509.NewCertPool()
+	anchors.AddCert(rootCert)
+	resolved, verifiedNow := ResolveChainRoot(presented, anchors)
+	if resolved == nil || !resolved.Equal(rootCert) {
+		t.Fatalf("resolved = %v, want the test root", resolved)
+	}
+	if !verifiedNow {
+		t.Error("a valid chain did not verify at the current time")
+	}
+
+	// An anchor the chain does not reach yields nothing.
+	otherRoot, _, _ := chainPKI(t)
+	strangers := x509.NewCertPool()
+	strangers.AddCert(pemCert(otherRoot))
+	if resolved, _ = ResolveChainRoot(presented, strangers); resolved != nil {
+		t.Errorf("resolved to a stranger root: %v", resolved.Subject.CommonName)
+	}
+	if resolved, _ = ResolveChainRoot(nil, anchors); resolved != nil {
+		t.Error("an empty chain resolved to a root")
+	}
+
+	// A real TLS 1.2 handshake through the observer records the DER of each
+	// presented certificate.
+	hs, ok := handshake(t,
+		&tls.Config{InsecureSkipVerify: true, MaxVersion: tls.VersionTLS12},
+		&tls.Config{
+			Certificates:     []tls.Certificate{{Certificate: [][]byte{leafCert.Raw, interCert.Raw}, PrivateKey: leaf.PrivateKey}},
+			CipherSuites:     []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
+			CurvePreferences: []tls.CurveID{tls.CurveP256},
+		}, 0)
+	if !ok {
+		t.Fatal("no handshake reported")
+	}
+	if len(hs.Chain) != 2 {
+		t.Fatalf("chain = %+v, want the presented leaf and intermediate", hs.Chain)
+	}
+	raw := hs.RawCerts()
+	if len(raw) != 2 || !bytes.Equal(raw[0], leafCert.Raw) || !bytes.Equal(raw[1], interCert.Raw) {
+		t.Errorf("raw certificates = %d entries, want the presented DER", len(raw))
+	}
+	for i, e := range hs.Chain {
+		if e.Source != "" {
+			t.Errorf("chain[%d] source = %q, want the observed default", i, e.Source)
+		}
+	}
+}

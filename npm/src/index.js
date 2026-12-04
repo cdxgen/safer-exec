@@ -407,6 +407,7 @@ export class SaferExec extends EventEmitter {
 
     /** @type {string} Path for CycloneDX CBOM JSON output */
     this._cbomOutputPath = options.cbomOutputPath || '';
+    this._fetchTLS13Chains = options.fetchTLS13Chains || false;
 
     /** @type {string} Crypto probe mode: "tls-only" or "operations" */
     this._cryptoProbeMode = options.cryptoProbeMode || 'tls-only';
@@ -1984,6 +1985,28 @@ export class SaferExec extends EventEmitter {
   }
 
   /**
+   * Fetch the TLS 1.3 certificate chains the egress proxy could not observe.
+   *
+   * TLS 1.3 encrypts the Certificate message, so tunnels it secures record
+   * handshake parameters but no chain. When set, the engine makes one
+   * handshake of its own, after the command has finished, to each distinct
+   * target the proxy allowed and observed negotiating TLS 1.3 without a
+   * chain, records the presented certificates with the fetched-tls source
+   * (the server can present a different chain to a different ClientHello),
+   * and resolves every recorded chain against the system roots, recording
+   * the anchor as resolved-root. One connection per target with a short
+   * timeout; never a denied target; nothing in learning mode.
+   *
+   * Requires proxyEgress() and traceCrypto() or cbom() to be active.
+   *
+   * @returns {SaferExec} This instance for chaining
+   */
+  fetchTLS13Chains() {
+    this._fetchTLS13Chains = true;
+    return this;
+  }
+
+  /**
    * Set the crypto probe mode controlling the depth of crypto tracing.
    *
    * "tls-only" (default) — capture only TLS cipher suites after handshake.
@@ -2429,6 +2452,7 @@ export class SaferExec extends EventEmitter {
       traceCrypto: this._traceCrypto,
       allowCiphers: this._allowCiphers,
       cbomOutputPath: this._cbomOutputPath,
+      fetchTLS13Chains: this._fetchTLS13Chains,
       cryptoProbeMode: this._cryptoProbeMode,
       allowURLRules: this._allowURLRules,
       allowEnvs: this._allowEnvs,

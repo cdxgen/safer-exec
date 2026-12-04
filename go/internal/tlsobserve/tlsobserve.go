@@ -74,6 +74,17 @@ type Handshake struct {
 	// HelloRetryRequest produced, so the output shows which group the server
 	// asked for. The first ClientHello's lists above stay as they were.
 	RetryKeyShareGroups []uint16
+	// rawCerts is the DER of each presented certificate, in the order of
+	// Chain. Root resolution needs the bytes back; the field is never
+	// serialized.
+	rawCerts [][]byte
+}
+
+// RawCerts returns the DER bytes of each certificate the server presented,
+// leaf first, as the Certificate message carried them. Empty for a handshake
+// whose certificate was encrypted (TLS 1.3) or never seen.
+func (h *Handshake) RawCerts() [][]byte {
+	return h.rawCerts
 }
 
 // ChainCert is one certificate of the chain a server presented. The hashes
@@ -115,7 +126,26 @@ type ChainCert struct {
 	// SelfSignedUnverified that the signature could not be checked and the
 	// certificate counts as self-signed because it is self-issued.
 	IsCA, SelfSigned, SelfSignedUnverified bool
+	// Source is how the certificate reached the report: empty when the server
+	// presented it over a tunnel the proxy observed, FetchedSource when it
+	// presented it to the engine's own handshake, ResolvedRootSource when it
+	// is a system trust anchor the presented chain resolves to but that the
+	// server did not send.
+	Source string
 }
+
+// Source values of a ChainCert beyond the presented-and-observed default.
+const (
+	// FetchedSource marks a certificate of a chain the engine fetched with
+	// its own handshake after the run, because the tunnel negotiated TLS 1.3
+	// and hid the server's Certificate message. The server can present a
+	// different chain to a different ClientHello, so a fetched chain must not
+	// pass as one the workload was shown.
+	FetchedSource = "fetched-tls"
+	// ResolvedRootSource marks a trust anchor no server sends: the system
+	// root the presented chain verifies against.
+	ResolvedRootSource = "resolved-root"
+)
 
 const (
 	recordHandshake        = 22
@@ -682,6 +712,7 @@ func parseCertificate(body []byte, hs *Handshake) {
 			return
 		}
 		hs.Chain = append(hs.Chain, chainCert(cert))
+		hs.rawCerts = append(hs.rawCerts, append([]byte(nil), der...))
 	}
 }
 
@@ -878,4 +909,67 @@ func (h *helloWatch) finished() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.s.done
+}
+
+// ChainEntries records a parsed certificate chain the way an observed tunnel
+// does, leaf first, with source set on every entry. The egress proxy uses it
+// for the chain its own post-run handshake fetched.
+func ChainEntries(certs []*x509.Certificate, source string) []ChainCert {
+	out := make([]ChainCert, 0, len(certs))
+	for _, cert := range certs {
+		e := chainCert(cert)
+		e.Source = source
+		out = append(out, e)
+	}
+	return out
+}
+
+// SystemRoots loads the platform trust store once. Chain resolution takes
+// its anchors from here.
+var SystemRoots = sync.OnceValues(func() (*x509.CertPool, error) {
+	return x509.SystemCertPool()
+})
+
+// ResolveChainRoot walks a parsed certificate chain to the system root it
+// verifies against, and returns that root with whether the chain also
+// verified at the current time. The signatures are always checked; validity
+// windows are checked within the chain's own lifetime, so an expired but
+// otherwise intact chain still names the anchor it was issued under. A
+// server that omits the root (the normal case) yields the trust anchor its
+// key inherits; a chain that does not reach a root of the given pool yields
+// nothing. roots may carry test anchors instead of the system store.
+func ResolveChainRoot(chain []*x509.Certificate, roots *x509.CertPool) (root *x509.Certificate, verifiedNow bool) {
+	if len(chain) == 0 || roots == nil {
+		return nil, false
+	}
+	inter := x509.NewCertPool()
+	for _, cert := range chain[1:] {
+		inter.AddCert(cert)
+	}
+	if _, err := chain[0].Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: inter,
+		CurrentTime:   chain[0].NotBefore.Add(time.Minute),
+	}); err != nil {
+		return nil, false
+	}
+	chains, err := chain[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter})
+	if err != nil || len(chains) == 0 || len(chains[0]) == 0 {
+		return nil, false
+	}
+	return chains[0][len(chains[0])-1], err == nil
+}
+
+// IsSelfSignedRoot reports whether the last certificate of a chain is itself
+// the root: a self-signed CA whose signature verifies under its own key, as
+// servers occasionally send the whole chain including the anchor.
+func IsSelfSignedRoot(chain []*x509.Certificate) bool {
+	if len(chain) == 0 {
+		return false
+	}
+	last := chain[len(chain)-1]
+	if !last.IsCA || !bytes.Equal(last.RawSubject, last.RawIssuer) {
+		return false
+	}
+	return last.CheckSignature(last.SignatureAlgorithm, last.RawTBSCertificate, last.Signature) == nil
 }

@@ -18,6 +18,10 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,6 +60,13 @@ type egressProxy struct {
 	// tunnel (traceCrypto): version, cipher suite, key-exchange group and, up
 	// to TLS 1.2, the server key. The tunnel itself is never altered.
 	observeTLS bool
+	// wantFetch arms the post-run fetch of TLS 1.3 chains (fetchTLS13Chains):
+	// the tunnels it observed negotiating TLS 1.3 hide the server's
+	// Certificate message, and the engine fills the gap with handshakes of
+	// its own once the workload has exited. Observed chains are resolved
+	// against the trust store only when fetching is on, so runs without the
+	// option are unchanged.
+	wantFetch bool
 
 	mu         sync.Mutex
 	conns      map[net.Conn]struct{}
@@ -64,6 +75,12 @@ type egressProxy struct {
 	ciphers    []config.CipherInfo
 	cipherSeen map[string]bool
 	closed     bool
+	// fetchCandidates names, per allowed target observed as TLS 1.3 without a
+	// chain, the SNI the workload sent; the fetch presents the same name.
+	fetchCandidates map[string]string
+	// rootPool is where chain resolution takes its trust anchors from; tests
+	// swap in their own store.
+	rootPool func() (*x509.CertPool, error)
 	// traffic tallies the bytes each allowed target sent and received across
 	// all of its tunnels, for the upload-heavy finding at flush time.
 	traffic map[string]*proxyTraffic
@@ -122,13 +139,16 @@ func startEgressProxy(cfg config.ExecConfig) (*egressProxy, error) {
 		ips:   make(map[string]bool),
 		conns: make(map[net.Conn]struct{}),
 
-		connected:    make(map[string]bool),
-		cipherSeen:   make(map[string]bool),
-		traffic:      make(map[string]*proxyTraffic),
-		findings:     make(map[string]bool),
-		findingCount: make(map[string]int),
-		detect:       cfg.EnableAudit,
-		observeTLS:   cfg.TraceCrypto || cfg.CBOMOutputPath != "",
+		connected:       make(map[string]bool),
+		cipherSeen:      make(map[string]bool),
+		fetchCandidates: make(map[string]string),
+		rootPool:        tlsobserve.SystemRoots,
+		traffic:         make(map[string]*proxyTraffic),
+		findings:        make(map[string]bool),
+		findingCount:    make(map[string]int),
+		detect:          cfg.EnableAudit,
+		observeTLS:      cfg.TraceCrypto || cfg.CBOMOutputPath != "",
+		wantFetch:       cfg.FetchTLS13Chains,
 	}
 
 	// addIP records an IP literal or CIDR entry. It reports whether the entry
@@ -334,7 +354,7 @@ func (p *egressProxy) cipherSnapshot() []config.CipherInfo {
 // on every negotiated parameter but present different chains stay separate
 // entries.
 func (p *egressProxy) recordTLS(target string, h tlsobserve.Handshake) {
-	info := proxyCipherInfo(target, h)
+	info := proxyCipherInfo(target, h, "observed")
 	keyParts := []string{info.Host, info.ServerName, info.IANAName, info.Name, info.Protocol, info.Group, info.ServerKey}
 	// The client's offer is part of the parameter set: two connections to one
 	// target that agree on everything negotiated but offered different groups
@@ -346,6 +366,12 @@ func (p *egressProxy) recordTLS(target string, h tlsobserve.Handshake) {
 	key := strings.Join(keyParts, "|")
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	// A TLS 1.3 tunnel hid its certificate chain; the fetch option fills the
+	// gap after the run. Denied targets never get here: only allowed tunnels
+	// are observed, so a candidate is always one the proxy forwarded.
+	if p.wantFetch && h.Version >= 0x0304 && len(h.Chain) == 0 && p.fetchCandidates[target] == "" {
+		p.fetchCandidates[target] = h.ServerName
+	}
 	if p.cipherSeen[key] || len(p.ciphers) >= maxProxyCipherEntries {
 		return
 	}
@@ -353,9 +379,64 @@ func (p *egressProxy) recordTLS(target string, h tlsobserve.Handshake) {
 	p.ciphers = append(p.ciphers, info)
 }
 
+// chainSource names how a fetched chain reached the report; tunnels record
+// "observed".
+func chainSource(fetched bool) string {
+	if fetched {
+		return "fetched"
+	}
+	return "observed"
+}
+
+// withResolvedRoot appends the trust anchor a presented chain verifies
+// against, so a chain whose only post-quantum-relevant key is a root the
+// server never sends is still reported. Runs when chain fetching is on.
+func (p *egressProxy) withResolvedRoot(h tlsobserve.Handshake) tlsobserve.Handshake {
+	raw := h.RawCerts()
+	if len(h.Chain) == 0 || len(h.Chain) != len(raw) {
+		return h
+	}
+	certs := make([]*x509.Certificate, 0, len(raw))
+	for _, der := range raw {
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return h
+		}
+		certs = append(certs, cert)
+	}
+	// A chain the server completed with its own root resolves to itself.
+	if tlsobserve.IsSelfSignedRoot(certs) {
+		return h
+	}
+	roots, err := p.rootPool()
+	if err != nil || roots == nil {
+		return h
+	}
+	root, _ := tlsobserve.ResolveChainRoot(certs, roots)
+	if root == nil {
+		return h
+	}
+	for _, e := range h.Chain {
+		if e.CertSha256 == certSha256(root.Raw) {
+			return h // the anchor was already presented (and recorded)
+		}
+	}
+	entry := tlsobserve.ChainEntries([]*x509.Certificate{root}, tlsobserve.ResolvedRootSource)[0]
+	h.Chain = append(h.Chain, entry)
+	return h
+}
+
+// certSha256 is the lowercase hex SHA-256 over a DER certificate.
+func certSha256(der []byte) string {
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:])
+}
+
 // proxyCipherInfo describes an observed handshake in the form the Linux
-// crypto tracer uses, so both feed the same audit entries and CBOM.
-func proxyCipherInfo(target string, h tlsobserve.Handshake) config.CipherInfo {
+// crypto tracer uses, so both feed the same audit entries and CBOM. chainSource
+// says where the chain came from ("observed" tunnel bytes, or "fetched" from
+// the engine's own handshake).
+func proxyCipherInfo(target string, h tlsobserve.Handshake, chainSource string) config.CipherInfo {
 	s := tlsobserve.Suite(h.CipherSuite)
 	info := config.CipherInfo{
 		Name:           s.Name,
@@ -373,6 +454,7 @@ func proxyCipherInfo(target string, h tlsobserve.Handshake) config.CipherInfo {
 		ECH:            h.ECH,
 		ServerKey:      h.ServerKey,
 		CertSignature:  h.CertSignature,
+		ChainSource:    chainSource,
 		Source:         "proxy",
 	}
 	for _, g := range h.OfferedGroups {
@@ -389,6 +471,9 @@ func proxyCipherInfo(target string, h tlsobserve.Handshake) config.CipherInfo {
 	info.PQOutcome = tlsobserve.PQOutcome(h)
 	for _, cc := range h.Chain {
 		info.Chain = append(info.Chain, config.CertChainEntry(cc))
+	}
+	if len(info.Chain) == 0 {
+		info.ChainSource = "" // nothing was recorded, so no source either
 	}
 	if s.Known {
 		info.IANAName = s.Name
@@ -958,7 +1043,14 @@ func (p *egressProxy) handleConn(conn net.Conn) {
 		// buffer, and reading the raw conn would drop them.
 		var clientSrc, serverSrc io.Reader = reader, upstream
 		if p.observeTLS {
-			obs := tlsobserve.New(func(h tlsobserve.Handshake) { p.recordTLS(target, h) })
+			obs := tlsobserve.New(func(h tlsobserve.Handshake) {
+				if p.wantFetch {
+					// Outside the proxy mutex: a signature walk over the
+					// presented chain, done once per tunnel.
+					h = p.withResolvedRoot(h)
+				}
+				p.recordTLS(target, h)
+			})
 			defer obs.Close()
 			clientSrc = obs.ClientReader(reader)
 			serverSrc = obs.ServerReader(upstream)
@@ -1048,4 +1140,144 @@ func (p *egressProxy) tunnel(a net.Conn, clientSrc io.Reader, b net.Conn, server
 	}
 	<-done
 	return up, down
+}
+
+// Bounds of the post-run chain fetch: at most maxFetchTargets distinct
+// targets, at most fetchConcurrency handshakes at a time, and one connection
+// per target that must complete within fetchTimeout.
+const (
+	maxFetchTargets  = 64
+	fetchConcurrency = 4
+	fetchTimeout     = 5 * time.Second
+)
+
+// fetchMissingChains gives the engine's own view of the certificates a TLS
+// 1.3 server presents. TLS 1.3 encrypts the Certificate message, so the
+// proxy saw the handshake parameters of those tunnels but no chain; after
+// the workload has exited, the engine opens one handshake of its own per
+// distinct target it allowed and observed as TLS 1.3 without a chain, reads
+// the presented chain, and closes the connection without sending application
+// data. The SNI the workload sent is presented again, and the dial runs
+// through the same address checks the proxy applies to its tunnels.
+//
+// Learning mode never fetches: it observes whatever the command reached, and
+// the run must not grow a second footprint over it. Every fetch is reported
+// as a tls-fetch audit entry, failures included. The fetched chains are
+// appended to the proxy's cipher entries, so the next cipher snapshot
+// carries them.
+func (p *egressProxy) fetchMissingChains(cfg config.ExecConfig) {
+	if !cfg.FetchTLS13Chains || !p.observeTLS || p.learning() {
+		return
+	}
+	p.mu.Lock()
+	targets := make([]string, 0, len(p.fetchCandidates))
+	for t := range p.fetchCandidates {
+		targets = append(targets, t)
+	}
+	candidates := p.fetchCandidates
+	p.fetchCandidates = make(map[string]string)
+	p.mu.Unlock()
+	if len(targets) == 0 {
+		return
+	}
+	sort.Strings(targets)
+	if len(targets) > maxFetchTargets {
+		warnf("fetch-tls13-chains: more than %d distinct TLS 1.3 targets were observed; fetching the chains of %d and skipping the rest", maxFetchTargets, maxFetchTargets)
+		targets = targets[:maxFetchTargets]
+	}
+
+	work := make(chan string)
+	var wg sync.WaitGroup
+	wg.Add(fetchConcurrency)
+	for range fetchConcurrency {
+		go func() {
+			defer wg.Done()
+			for target := range work {
+				p.fetchChain(target, candidates[target])
+			}
+		}()
+	}
+	for _, t := range targets {
+		work <- t
+	}
+	close(work)
+	wg.Wait()
+}
+
+// fetchChain performs the engine's own handshake to one target and records
+// the chain it is presented, with a tls-fetch audit entry naming the outcome.
+func (p *egressProxy) fetchChain(target, serverName string) {
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		p.recordFetch(target, serverName, nil, nil, fmt.Sprintf("target %q has no port", target))
+		return
+	}
+	conn, err := p.dialTarget(host, portStr)
+	if err != nil {
+		p.recordFetch(target, serverName, nil, nil, fmt.Sprintf("dial failed: %v", err))
+		return
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(fetchTimeout))
+	tconn := tls.Client(conn, &tls.Config{ServerName: serverName, InsecureSkipVerify: true})
+	if err := tconn.Handshake(); err != nil {
+		p.recordFetch(target, serverName, nil, nil, fmt.Sprintf("handshake failed: %v", err))
+		return
+	}
+	certs := tconn.ConnectionState().PeerCertificates
+	// The chain the engine's own handshake fetched is resolved against the
+	// trust store too, for the anchor the server does not send. It is
+	// recorded as resolved, never as something the fetch was shown.
+	var resolved *x509.Certificate
+	if !tlsobserve.IsSelfSignedRoot(certs) {
+		if roots, err := p.rootPool(); err == nil && roots != nil {
+			resolved, _ = tlsobserve.ResolveChainRoot(certs, roots)
+		}
+	}
+	protocol := tlsobserve.VersionName(tconn.ConnectionState().Version)
+	p.recordFetch(target, serverName, certs, resolved, fmt.Sprintf("fetched %d certificate(s) over %s", len(certs), protocol))
+}
+
+// recordFetch appends one fetched chain as its own cipher entry and lists
+// the fetch in the report. The entry carries the target, the SNI and the
+// protocol the fetch negotiated; it names no cipher suite, because the
+// engine's ClientHello is not the workload's and its suite is nobody's
+// observation of the workload.
+func (p *egressProxy) recordFetch(target, serverName string, certs []*x509.Certificate, resolved *x509.Certificate, outcome string) {
+	detail := outcome
+	if serverName != "" {
+		detail = fmt.Sprintf("server name %q: %s", serverName, outcome)
+	}
+	if data, err := json.Marshal(map[string]string{
+		"type":       "tls-fetch",
+		"target":     target,
+		"serverName": serverName,
+		"details":    detail,
+	}); err == nil {
+		emitAuditLine(data, os.Stderr)
+	}
+	if len(certs) == 0 {
+		return
+	}
+	raw := tlsobserve.ChainEntries(certs, tlsobserve.FetchedSource)
+	if resolved != nil {
+		raw = append(raw, tlsobserve.ChainEntries([]*x509.Certificate{resolved}, tlsobserve.ResolvedRootSource)[0])
+	}
+	entries := make([]config.CertChainEntry, 0, len(raw))
+	for _, cc := range raw {
+		entries = append(entries, config.CertChainEntry(cc))
+	}
+	info := config.CipherInfo{
+		Host:        target,
+		ServerName:  serverName,
+		Protocol:    tlsobserve.VersionName(tls.VersionTLS13),
+		Chain:       entries,
+		ChainSource: "fetched",
+		// The engine's own handshake fetched this chain; a different
+		// ClientHello can be shown a different one.
+		Source: "proxy-fetch",
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ciphers = append(p.ciphers, info)
 }

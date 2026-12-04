@@ -469,6 +469,9 @@ func run(cfg config.ExecConfig) error {
 	if traceCrypto && proxy == nil && !cfg.DisableNetwork {
 		warnf("trace-crypto: TLS parameters are recorded only for connections through the egress proxy; enable proxyEgress")
 	}
+	if cfg.FetchTLS13Chains && proxy == nil && !cfg.DisableNetwork {
+		warnf("fetch-tls13-chains: chains are fetched for targets the egress proxy observed; enable proxyEgress")
+	}
 
 	stderr := mxc.NewStderrFilter(os.Stderr)
 	cmd := exec.Command(launcher, "--config", requestPath)
@@ -584,7 +587,8 @@ func run(cfg config.ExecConfig) error {
 	}
 	if traceCrypto {
 		r := &config.CryptoResult{Platform: "windows", Libraries: cryptoLibs}
-		if proxy != nil {
+		if proxy != nil && mode != mxc.ModeLearn {
+			proxy.fetchMissingChains(cfg)
 			r = withProxyCiphers(r, "windows", proxy)
 		}
 		emitCryptoResult(cfg, r)
