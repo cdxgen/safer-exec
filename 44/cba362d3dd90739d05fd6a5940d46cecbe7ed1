@@ -1,0 +1,21 @@
+tests/corpus-issues-21-23.sh
+  s_b69184f9ddd261::t_4003e729bdbf56 39
+go/cmd/safer-exec/report_unix_test.go
+  s_b69184f9ddd261::t_33e10f742d301f 1-49
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "44cba362d3dd90739d05fd6a5940d46cecbe7ed1",
+  "prompts": {},
+  "sessions": {
+    "s_b69184f9ddd261": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "sess_15f969b8-f77c-47ff-bdf1-76e9a2dac0f3",
+        "model": "GLM-5.3"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
