@@ -1,0 +1,74 @@
+go/cmd/safer-exec/engine_darwin.go
+  s_b69184f9ddd261::t_9367edf31b3faa 155-157
+  s_b69184f9ddd261::t_0a9076ff522a79 229
+npm/src/crypto.test.js
+  s_b69184f9ddd261::t_24c532bc4cf28b 49-68
+go/internal/config/config.go
+  s_b69184f9ddd261::t_b1e3773ec777f2 675-679,727-732
+  s_b69184f9ddd261::t_c95ab6b2e3c316 287-298
+go/cmd/safer-exec/proxy.go
+  s_b69184f9ddd261::t_77da9d00a9bd73 21-24
+  s_b69184f9ddd261::t_3f6b3df31b7369 142-151
+  s_b69184f9ddd261::t_03c31715cbe347 63-69,78-83
+  s_b69184f9ddd261::t_ceb98cdea1b7fb 357
+  s_b69184f9ddd261::t_67765abe074969 369-371,373-374,384-394,397-398,401-420,422-434,436-439,457
+  s_b69184f9ddd261::t_cd0d52e7b59786 372,1262,1266-1269
+  s_b69184f9ddd261::t_2e96ffcfe8abec 382-383,395-396,399-400,421
+  s_b69184f9ddd261::t_1b233f6db8a6a3 1046-1053
+  s_b69184f9ddd261::t_e93e8a4e6240ad 477,1144-1211,1213-1216,1218-1223,1225-1228,1232-1233,1235-1237,1239-1245,1247-1261,1265,1270-1283
+  s_b69184f9ddd261::t_53c0c6db60de99 1212
+  s_b69184f9ddd261::t_2ec31a87fca331 475-476
+  s_b69184f9ddd261::t_0c2bc447f1910f 1217,1224,1229-1231,1234,1238,1246,1263-1264
+go/cmd/safer-exec/engine_linux.go
+  s_b69184f9ddd261::t_fd08bbb205e78e 209-211
+  s_b69184f9ddd261::t_945d2ba3252919 286
+npm/src/cli.js
+  s_b69184f9ddd261::t_6da919aa140e72 131-132,259-261,795-796
+  s_b69184f9ddd261::t_0046cfab5a82c1 797
+go/cmd/safer-exec/proxy_test.go
+  s_b69184f9ddd261::t_97e42c57d1b124 1219-1401,1403-1408,1410-1498
+  s_b69184f9ddd261::t_b7a16199964bd2 9
+  s_b69184f9ddd261::t_2ec31a87fca331 1402,1409
+go/cmd/safer-exec/cbom_test.go
+  s_b69184f9ddd261::t_9ed4965d58e902 645,647-648
+  s_b69184f9ddd261::t_0cda3f0175d601 637-644,646
+  s_b69184f9ddd261::t_e3b70bcc420422 27
+  s_b69184f9ddd261::t_520152301a3478 573-636,649-663
+go/cmd/safer-exec/cbom.go
+  s_b69184f9ddd261::t_1700b5503863e8 490-502,504-507,511-522,532-533
+  s_b69184f9ddd261::t_161802b8dfc802 265-273,275-278,295
+go/internal/tlsobserve/tlsobserve.go
+  s_b69184f9ddd261::t_8bec69147c9866 913-926,930-975
+  s_b69184f9ddd261::t_4e4061db58df2b 129-134,137-148
+  s_b69184f9ddd261::t_7b1e48a78b41c6 77-87
+  s_b69184f9ddd261::t_d950e53f59936f 715
+  s_b69184f9ddd261::t_e23dd8de8d0046 927-929
+  s_b69184f9ddd261::t_1640f8df4d7355 149
+go/internal/tlsobserve/tlsobserve_test.go
+  s_b69184f9ddd261::t_0c913719d5e665 1032-1083,1085-1103
+  s_b69184f9ddd261::t_e792d40f3dc7f6 1084
+go/cmd/safer-exec/crypto_report.go
+  s_b69184f9ddd261::t_1ec4cffec0ee5c 79-80,83-85
+  s_b69184f9ddd261::t_ff2de0ae968420 60-62
+npm/src/index.js
+  s_b69184f9ddd261::t_66cd6eb1499525 410,1987-2008,2455
+go/cmd/safer-exec/engine_windows.go
+  s_b69184f9ddd261::t_95221ffaf6f414 590-591
+  s_b69184f9ddd261::t_cfc8de983c70c1 472-474
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "50e23b00b08b83121d11254b780a6be2f94f4f50",
+  "prompts": {},
+  "sessions": {
+    "s_b69184f9ddd261": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "sess_15f969b8-f77c-47ff-bdf1-76e9a2dac0f3",
+        "model": "GLM-5.3"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
