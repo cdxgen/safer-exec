@@ -1,0 +1,68 @@
+tests/integration.test.js
+  s_b69184f9ddd261::t_029de82446ac50 306,312-313,315-317
+go/cmd/safer-exec/main.go
+  s_b69184f9ddd261::t_e1d348028831cf 159
+  s_b69184f9ddd261::t_20abe6a9de2802 133-135
+  s_b69184f9ddd261::t_0fe027da052fb2 193,231,267
+go/cmd/safer-exec/crypto_report.go
+  s_b69184f9ddd261::t_e1d348028831cf 71
+go/cmd/safer-exec/report.go
+  s_b69184f9ddd261::t_95b82676613bac 124,138-139,168
+  s_b69184f9ddd261::t_496e87977c108e 4-10
+  s_b69184f9ddd261::t_f006f73b61a9ee 125-137,140-167
+go/cmd/safer-exec/detect_linux.go
+  s_b69184f9ddd261::t_e1d348028831cf 261,266
+go/cmd/safer-exec/report_windows.go
+  s_b69184f9ddd261::t_246fee48f224c2 90-94
+go/cmd/safer-exec/cbom.go
+  s_b69184f9ddd261::t_e1d348028831cf 706,710
+go/cmd/safer-exec/report_unix.go
+  s_b69184f9ddd261::t_246fee48f224c2 8,24-45
+  s_b69184f9ddd261::t_86eb480a11e205 46
+go/cmd/safer-exec/report_test.go
+  s_b69184f9ddd261::t_ea4cf0b3eccd4a 158-214,218-219,225-241
+  s_b69184f9ddd261::t_d9d880e169cf2b 6,9,14,215-217,220-224
+npm/src/runner.js
+  s_b69184f9ddd261::t_eeb4918d93ef66 431,438-440
+  s_b69184f9ddd261::t_655f5363a7daa5 11-12,14-17
+  s_b69184f9ddd261::t_a4dda6d8c656e8 680-685
+  s_b69184f9ddd261::t_71125888b2890a 711,720
+  s_b69184f9ddd261::t_dee364b369fb60 316-328
+  s_b69184f9ddd261::t_837fc86b86cc3b 239-242,246,249,272-273
+  s_b69184f9ddd261::t_34589ea2136043 244-245,248
+  s_b69184f9ddd261::t_679ef368a9572a 274-278
+  s_b69184f9ddd261::t_04180a7126dde1 623-627,638
+  s_b69184f9ddd261::t_1f715fcfa49b0b 315
+npm/src/runner.test.js
+  s_b69184f9ddd261::t_a26cc993fffe5a 10,109-140,143-145,147,151-171
+  s_b69184f9ddd261::t_da3dcdd32d203a 141-142,146,148-150
+  s_b69184f9ddd261::t_179309cc738332 172
+go/cmd/safer-exec/engine_windows.go
+  s_b69184f9ddd261::t_e1d348028831cf 212,299,303,310,338,351,381,388,396,417,419,432,446,463,470,568,573,620,775,778,781,806,846,855,859,901,957,964
+go/cmd/safer-exec/engine_darwin.go
+  s_b69184f9ddd261::t_e1d348028831cf 101,106,119,127,146,150,153,181,193,286,432,454,470,498,655,796,912,920,1345
+go/cmd/safer-exec/engine_linux.go
+  s_b69184f9ddd261::t_76f97f1ce320cd 437
+  s_b69184f9ddd261::t_abc4c4e8b56675 872-874
+  s_b69184f9ddd261::t_8e5cba4c340127 3534-3547
+  s_b69184f9ddd261::t_f5589100876d8b 1096
+  s_b69184f9ddd261::t_e1d348028831cf 208,210,229,232,309,378,398,549,566,595,605,741,767,788,844,1049,1198,1243,1250,1257,1264,1292,1427,1430,1433,1457,1471,1478,1485,1492,1514,1550,1559,1619,1652,1696,1699,1702,1712,1877,1889,1895,1900,1925,2211,2215,2243,2261,2265,2293,2323,2504,2568,2868,3115,3311,3318,3326,3339,3605,3613,3621,3631
+go/cmd/safer-exec/engine_openbsd.go
+  s_b69184f9ddd261::t_e1d348028831cf 85,96,103
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d328570a32f63d724dfc468aaf03cd6d3b5c9453",
+  "prompts": {},
+  "sessions": {
+    "s_b69184f9ddd261": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "sess_15f969b8-f77c-47ff-bdf1-76e9a2dac0f3",
+        "model": "GLM-5.3"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
