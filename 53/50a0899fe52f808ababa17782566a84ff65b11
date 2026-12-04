@@ -1,0 +1,29 @@
+README.md
+  s_b69184f9ddd261::t_7c4423c0d9eab7 424
+  s_b69184f9ddd261::t_f0a05ddf46bacd 1243-1249,1400
+  s_b69184f9ddd261::t_e67968292f0b55 557-558,590,680,682
+  s_b69184f9ddd261::t_3d89561f5e4810 1278-1280,1495-1496,1519
+  s_b69184f9ddd261::t_af74dcdbb8e5a6 483,1291
+AGENTS.md
+  s_b69184f9ddd261::t_f4c79637805f92 342,460
+  s_b69184f9ddd261::t_ccfb5d77064734 220-221,225-235,437-444
+  s_b69184f9ddd261::t_2d5ec605606bd7 445
+THREAT-MODEL.md
+  s_b69184f9ddd261::t_6120e5b935c7b2 576,582-583,588-590
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5350a0899fe52f808ababa17782566a84ff65b11",
+  "prompts": {},
+  "sessions": {
+    "s_b69184f9ddd261": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "sess_15f969b8-f77c-47ff-bdf1-76e9a2dac0f3",
+        "model": "GLM-5.3"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
