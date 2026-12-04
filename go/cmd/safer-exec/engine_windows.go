@@ -209,7 +209,7 @@ func protectedPaths() []string {
 			continue
 		}
 		if err := os.MkdirAll(p, 0o700); err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: create %s: %v\n", p, err)
+			warnf("create %s: %v", p, err)
 		}
 		// Long names, so the learner compares them with recorded paths.
 		out = append(out, longPath(p))
@@ -296,18 +296,18 @@ func run(cfg config.ExecConfig) error {
 			if cfg.Strict {
 				return err
 			}
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: %v\n", err)
+			warnf("%v", err)
 		} else {
 			probe = p
 			for _, w := range p.Warnings {
-				fmt.Fprintf(os.Stderr, "safer-exec: warning: mxc: %s\n", w)
+				warnf("mxc: %s", w)
 			}
 			if p.MutatesHost() && !cfg.WindowsAllowDaclMutation && !cfg.DumpProfile {
 				return fmt.Errorf("this Windows build lacks the BaseContainer API, and MXC's fallback tier (%s) grants access by modifying host file ACLs; "+
 					"update Windows (11 24H2 build 26100.9278 / 25H2 build 26200.9278 or later) or consent with windowsAllowDaclMutation", p.Tier)
 			}
 			if p.Tier != mxc.TierBaseContainer {
-				fmt.Fprintf(os.Stderr, "safer-exec: warning: running in MXC's %s containment tier (BaseContainer unavailable)\n", p.Tier)
+				warnf("running in MXC's %s containment tier (BaseContainer unavailable)", p.Tier)
 			}
 		}
 	}
@@ -335,7 +335,7 @@ func run(cfg config.ExecConfig) error {
 	var proxy *egressProxy
 	wantProxy := !cfg.DisableNetwork && mode != mxc.ModeDryRun && (mode == mxc.ModeLearn || cfg.ProxyEgress)
 	if cfg.DisableNetwork && cfg.ProxyEgress {
-		fmt.Fprintln(os.Stderr, "safer-exec: warning: egress proxy skipped: network access is disabled")
+		warnf("egress proxy skipped: network access is disabled")
 	}
 	if wantProxy && !cfg.DumpProfile {
 		var perr error
@@ -348,7 +348,7 @@ func run(cfg config.ExecConfig) error {
 			if cfg.Strict {
 				return fmt.Errorf("egress proxy unavailable: %w", perr)
 			}
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: egress proxy unavailable (%v)\n", perr)
+			warnf("egress proxy unavailable (%v)", perr)
 			proxy = nil
 		} else {
 			defer proxy.Close()
@@ -378,14 +378,14 @@ func run(cfg config.ExecConfig) error {
 		return err
 	}
 	for _, w := range plan.Warnings {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: %s\n", w)
+		warnf("%s", w)
 	}
 	if len(plan.Unenforced) > 0 {
 		if cfg.Strict {
 			return fmt.Errorf("strict mode: not enforceable on Windows: %s", strings.Join(plan.Unenforced, "; "))
 		}
 		for _, u := range plan.Unenforced {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: not enforced on Windows: %s\n", u)
+			warnf("not enforced on Windows: %s", u)
 		}
 	}
 	if len(plan.Broadened) > 0 {
@@ -393,7 +393,7 @@ func run(cfg config.ExecConfig) error {
 			return fmt.Errorf("strict mode: Windows would grant more than requested: %s", strings.Join(plan.Broadened, "; "))
 		}
 		for _, b := range plan.Broadened {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: broader than requested on Windows: %s\n", b)
+			warnf("broader than requested on Windows: %s", b)
 		}
 	}
 
@@ -414,9 +414,9 @@ func run(cfg config.ExecConfig) error {
 	}
 	if proxy != nil {
 		if mode == mxc.ModeLearn {
-			fmt.Fprintf(os.Stderr, "safer-exec: learning egress proxy listening on 127.0.0.1:%d; the container can reach only this endpoint, which forwards to any public host and records it\n", proxy.port)
+			infof("learning egress proxy listening on 127.0.0.1:%d; the container can reach only this endpoint, which forwards to any public host and records it", proxy.port)
 		} else {
-			fmt.Fprintf(os.Stderr, "safer-exec: egress proxy listening on 127.0.0.1:%d; outbound traffic is confined to it and hostnames are enforced at CONNECT time\n", proxy.port)
+			infof("egress proxy listening on 127.0.0.1:%d; outbound traffic is confined to it and hostnames are enforced at CONNECT time", proxy.port)
 		}
 	}
 
@@ -429,7 +429,7 @@ func run(cfg config.ExecConfig) error {
 		}
 		if err != nil {
 			snapper = nil
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: pre-snapshot: %v\n", err)
+			warnf("pre-snapshot: %v", err)
 		}
 	}
 
@@ -443,7 +443,7 @@ func run(cfg config.ExecConfig) error {
 		if cfg.Strict || limits != (winjob.Limits{}) {
 			return fmt.Errorf("create job object: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: create job object: %v; the workload will not be killed if safer-exec exits abnormally\n", err)
+		warnf("create job object: %v; the workload will not be killed if safer-exec exits abnormally", err)
 		job = nil
 	}
 	if job != nil {
@@ -460,14 +460,14 @@ func run(cfg config.ExecConfig) error {
 			if cfg.Strict && cfg.TraceLibraries {
 				return fmt.Errorf("traceLibraries: %w", err)
 			}
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: DLL tracing: %v; no lib-load or crypto-library entries will be reported\n", err)
+			warnf("DLL tracing: %v; no lib-load or crypto-library entries will be reported", err)
 			libTrace = nil
 		} else {
 			defer libTrace.Stop()
 		}
 	}
 	if traceCrypto && proxy == nil && !cfg.DisableNetwork {
-		fmt.Fprintln(os.Stderr, "safer-exec: warning: trace-crypto: TLS parameters are recorded only for connections through the egress proxy; enable proxyEgress")
+		warnf("trace-crypto: TLS parameters are recorded only for connections through the egress proxy; enable proxyEgress")
 	}
 
 	stderr := mxc.NewStderrFilter(os.Stderr)
@@ -565,12 +565,12 @@ func run(cfg config.ExecConfig) error {
 		events.Wait()
 		if n := job.Dropped(); n > 0 {
 			stderr.EnsureNewline()
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: %d job notifications were dropped; traceExec and limit reports may be incomplete\n", n)
+			warnf("%d job notifications were dropped; traceExec and limit reports may be incomplete", n)
 		}
 	}
 	if memoryKilled.Load() {
 		stderr.EnsureNewline()
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: the workload exceeded its memory limit (%d MB) and was terminated\n", cfg.MaxMemoryMB)
+		warnf("the workload exceeded its memory limit (%d MB) and was terminated", cfg.MaxMemoryMB)
 		exitCode = memoryLimitExitCode
 	}
 	if proxy != nil && mode != mxc.ModeLearn {
@@ -617,7 +617,7 @@ func run(cfg config.ExecConfig) error {
 		}
 		if snapper != nil {
 			if after, err := snapper.Snapshot(); err != nil {
-				fmt.Fprintf(os.Stderr, "safer-exec: warning: post-snapshot: %v\n", err)
+				warnf("post-snapshot: %v", err)
 			} else {
 				data, _ := json.Marshal(fsdiff.Diff(before, after))
 				writeStructured(cfg, "FSDIFF:", data)
@@ -772,13 +772,13 @@ func reportImageLoads(cfg config.ExecConfig, s *dlltrace.Session, launcherPID ui
 	res := s.Stop()
 	stderr.EnsureNewline()
 	if res.Err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: traceLibraries: %v\n", res.Err)
+		warnf("traceLibraries: %v", res.Err)
 	}
 	if res.StoppedEarly {
-		fmt.Fprintln(os.Stderr, "safer-exec: warning: traceLibraries: the ETW session was stopped before the run ended; the library list is incomplete")
+		warnf("traceLibraries: the ETW session was stopped before the run ended; the library list is incomplete")
 	}
 	if res.Lost > 0 {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: traceLibraries: %d events were lost; the library list may be incomplete\n", res.Lost)
+		warnf("traceLibraries: %d events were lost; the library list may be incomplete", res.Lost)
 	}
 	mapper := dlltrace.SystemPathMapper()
 	conhost := ""
@@ -803,7 +803,7 @@ func reportImageLoads(cfg config.ExecConfig, s *dlltrace.Session, launcherPID ui
 		}
 		seen[key] = true
 		if reported == maxLibraryLoads {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: DLL tracing: more than %d distinct images were loaded; the rest are not reported\n", maxLibraryLoads)
+			warnf("DLL tracing: more than %d distinct images were loaded; the rest are not reported", maxLibraryLoads)
 			break
 		}
 		reported++
@@ -843,7 +843,7 @@ func readCaptureReport(workDir, systemRoot string) *mxc.DenialReport {
 		}
 	}
 	if path == "" {
-		fmt.Fprintln(os.Stderr, "safer-exec: warning: MXC produced no denial report for this run")
+		warnf("MXC produced no denial report for this run")
 		return &mxc.DenialReport{}
 	}
 	report, err := mxc.ReadDenialReport(path)
@@ -852,11 +852,11 @@ func readCaptureReport(workDir, systemRoot string) *mxc.DenialReport {
 	_ = os.Remove(path)
 	_ = os.Remove(mxc.VerboseSibling(path))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: %v\n", err)
+		warnf("%v", err)
 		return &mxc.DenialReport{}
 	}
 	if report.Summary.DeniedResourcesTruncated {
-		fmt.Fprintln(os.Stderr, "safer-exec: warning: the denial report was truncated by MXC's analysis bounds")
+		warnf("the denial report was truncated by MXC's analysis bounds")
 	}
 	return report.WithoutBaseline(systemRoot)
 }
@@ -898,7 +898,7 @@ func finishLearn(cfg config.ExecConfig, plan *mxc.Plan, workDir string, proxy *e
 			policy = config.MergePolicies(base, policy)
 		}
 		if err := config.WritePolicyFile(cfg.PolicyFilePath, policy); err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: write merged policy file: %v\n", err)
+			warnf("write merged policy file: %v", err)
 		}
 	}
 	data, err := json.Marshal(policy)
@@ -954,14 +954,14 @@ func handleFIPSWindows(cfg config.ExecConfig) {
 	}
 	enabled := windowsFIPSEnabled()
 	if cfg.StrictFIPS && !enabled {
-		fmt.Fprintln(os.Stderr, "safer-exec: audit: fips-violation: the Windows FIPS algorithm policy is disabled")
+		infof("audit: fips-violation: the Windows FIPS algorithm policy is disabled")
 		return
 	}
 	state := "0"
 	if enabled {
 		state = "1"
 	}
-	fmt.Fprintf(os.Stderr, "safer-exec: audit: fips-check: Windows FIPS algorithm policy status: %s\n", state)
+	infof("audit: fips-check: Windows FIPS algorithm policy status: %s", state)
 }
 
 // lockFileOffset places safer-exec's byte-range locks far beyond any real

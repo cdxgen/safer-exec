@@ -258,12 +258,12 @@ func installEgressNotify() {
 	prog := unix.SockFprog{Len: uint16(len(insts)), Filter: &insts[0]}
 	listener, _, errno := unix.RawSyscall(sysSeccomp, 1, seccompFilterFlagNewListener, uintptr(unsafe.Pointer(&prog)))
 	if errno != 0 {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: egress watch: seccomp listener: %v\n", errno)
+		warnf("egress watch: seccomp listener: %v", errno)
 		return
 	}
 	defer unix.Close(int(listener))
 	if err := unix.Sendmsg(sock, []byte{1}, unix.UnixRights(int(listener)), nil, 0); err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: egress watch: passing the listener failed (%v); watched network calls will fail\n", err)
+		warnf("egress watch: passing the listener failed (%v); watched network calls will fail", err)
 	}
 }
 

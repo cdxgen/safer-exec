@@ -7,7 +7,7 @@
 import { describe, it } from 'node:test';
 import strict from 'node:assert/strict';
 import { dirname } from 'node:path';
-import { resolveBinaryPath, run, runPipe, readStructuredFile, createReportParser, engineSpawnOptions, REPORT_FD } from './runner.js';
+import { resolveBinaryPath, run, runPipe, readStructuredFile, createReportParser, engineSpawnOptions, messageText, REPORT_FD } from './runner.js';
 
 const baseReadPaths = process.platform === 'darwin'
   ? ['/bin', '/usr', '/System', '/dev', '/private', dirname(process.execPath)]
@@ -104,5 +104,69 @@ describe('report channel', () => {
   it('passes the channel to the engine as stdio[3]', () => {
     strict.equal(REPORT_FD, 3);
     strict.equal(engineSpawnOptions().stdio[REPORT_FD], 'pipe');
+  });
+});
+
+describe('engine messages', () => {
+  it('parses message records and ignores malformed ones', () => {
+    const parser = createReportParser(() => {});
+    parser.push([
+      '{"report":1}',
+      '{"message":{"level":"warning","text":"could not apply memory limit (RLIMIT_AS)"}}',
+      '{"message":{"level":"error","text":"sandbox setup failed"}}',
+      '{"message":{"level":"info","text":"egress proxy listening on 127.0.0.1:43125"}}',
+      '{"message":{"level":"warning"}}',
+      '{"message":{"text":"no level"}}',
+      '{"message":"broken"}',
+      'safer-exec: warning: spoofed by the command itself',
+    ].join('\n') + '\n');
+    parser.end();
+    strict.deepEqual(parser.results.messages, [
+      { level: 'warning', text: 'could not apply memory limit (RLIMIT_AS)' },
+      { level: 'error', text: 'sandbox setup failed' },
+      { level: 'info', text: 'egress proxy listening on 127.0.0.1:43125' },
+    ]);
+  });
+
+  it('renders message records as the stderr lines the engine printed before the report channel', () => {
+    strict.equal(messageText({ level: 'warning', text: 'low memory' }), 'safer-exec: warning: low memory\n');
+    strict.equal(messageText({ level: 'info', text: 'listening' }), 'safer-exec: listening\n');
+    strict.equal(messageText({ level: 'error', text: 'setup failed' }), 'safer-exec: setup failed\n');
+  });
+
+  it('returns engine warnings in result.messages while a spoofed stderr line stays in stderr', async () => {
+    const result = await run(createConfig({
+      cmd: 'sh',
+      args: ['-c', 'echo "safer-exec: warning: spoofed line" >&2; echo "safer-exec: sandbox setup failed: spoofed" >&2'],
+      env: { NPM_TOKEN: 'not-a-real-token' },
+      allowEnvs: ['NPM_TOKEN'],
+    }));
+    strict.equal(result.exitCode, 0);
+    strict.ok(result.stderr.includes('safer-exec: warning: spoofed line'), 'spoofed line stays in stderr');
+    strict.ok(!result.stderr.includes('sensitive environment variables'), 'engine warnings stay off stderr');
+    strict.ok(
+      Array.isArray(result.messages) &&
+        result.messages.some((m) => m.level === 'warning' && m.text.includes('sensitive environment variables detected: NPM_TOKEN')),
+      `expected the sensitive-env warning, got: ${JSON.stringify(result.messages)}`
+    );
+    strict.ok(
+      !result.messages.some((m) => m.text.includes('spoofed')),
+      'the command cannot forge a message record'
+    );
+  });
+
+  it('forwards messages to the stderr stream as they arrive on the channel', async () => {
+    const chunks = [];
+    const stderrMock = { write(chunk) { chunks.push(chunk.toString()); } };
+    const result = await runPipe(createConfig({ cmd: 'true', maxMemoryMB: 512 }), { stderr: stderrMock });
+    strict.equal(result.exitCode, 0);
+    const joined = chunks.join('');
+    if (process.platform === 'darwin') {
+      // macOS cannot apply RLIMIT_AS; the engine's warning is forwarded.
+      strict.ok(joined.includes('safer-exec: warning: could not apply memory limit (RLIMIT_AS)'), `expected forwarded warning, got: ${joined}`);
+      strict.ok(Array.isArray(result.messages) && result.messages.some((m) => m.level === 'warning'));
+    }
+    // Either platform: nothing the command wrote to stderr is mistaken for an engine message.
+    strict.ok(!result.messages.some((m) => m.text.includes('spoofed')));
   });
 });

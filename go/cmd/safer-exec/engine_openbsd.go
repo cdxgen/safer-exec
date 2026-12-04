@@ -82,7 +82,7 @@ func pledge(promises string, execpromises string) error {
 // run applies unveil(2) and pledge(2) sandboxing, then executes the target command.
 func run(cfg config.ExecConfig) error {
 	if cfg.EnableLearn {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: learning mode is not yet supported on OpenBSD\n")
+		warnf("learning mode is not yet supported on OpenBSD")
 	}
 
 	// Apply resource limits via setrlimit
@@ -93,14 +93,14 @@ func run(cfg config.ExecConfig) error {
 	// Apply unveil for read paths (read-only + execute)
 	for _, path := range cfg.ReadPaths {
 		if err := unveil(path, "rx"); err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: unveil(%s, rx): %v\n", path, err)
+			warnf("unveil(%s, rx): %v", path, err)
 		}
 	}
 
 	// Apply unveil for write paths (read, write, create, execute)
 	for _, path := range cfg.WritePaths {
 		if err := unveil(path, "rwcx"); err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: unveil(%s, rwcx): %v\n", path, err)
+			warnf("unveil(%s, rwcx): %v", path, err)
 		}
 	}
 

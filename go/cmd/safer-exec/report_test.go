@@ -3,12 +3,15 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
+	"golang.org/x/sys/unix"
 )
 
 // withReport points the report channel at a pipe for the test and returns a
@@ -150,5 +153,89 @@ func TestCryptoResultAndCBOM(t *testing.T) {
 		if _, ok := byName[name]; !ok {
 			t.Errorf("CBOM lacks %s: %v", name, doc.Components)
 		}
+	}
+}
+
+func TestEngineMessageRecords(t *testing.T) {
+	done := withReport(t)
+	warnf("could not apply memory limit (RLIMIT_AS): %v", "invalid argument")
+	infof("egress proxy listening on 127.0.0.1:%d", 43125)
+	errorf("sandbox setup failed: %s", "no seatbelt")
+	lines := done()
+
+	want := []string{
+		`{"message":{"level":"warning","text":"could not apply memory limit (RLIMIT_AS): invalid argument"}}`,
+		`{"message":{"level":"info","text":"egress proxy listening on 127.0.0.1:43125"}}`,
+		`{"message":{"level":"error","text":"sandbox setup failed: no seatbelt"}}`,
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("lines = %q", lines)
+	}
+	for i := range want {
+		if lines[i] != want[i] {
+			t.Errorf("line %d = %s, want %s", i, lines[i], want[i])
+		}
+	}
+}
+
+func TestEngineMessageFallback(t *testing.T) {
+	if reportActive() {
+		t.Skip("report channel open")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	warnf("sensitive environment variables detected: %s", "NPM_TOKEN")
+	infof("plain engine line")
+	errorf("terminal error")
+	w.Close()
+	os.Stderr = old
+	out, _ := io.ReadAll(r)
+	r.Close()
+
+	want := "safer-exec: warning: sensitive environment variables detected: NPM_TOKEN\n" +
+		"safer-exec: plain engine line\n" +
+		"safer-exec: terminal error\n"
+	if string(out) != want {
+		t.Errorf("stderr = %q, want %q", out, want)
+	}
+}
+
+func TestAdoptReportFd(t *testing.T) {
+	if reportActive() {
+		t.Skip("report channel open")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The inner engine finds the channel under the fd the outer engine
+	// named in SAFER_EXEC_REPORT_FD; here the write end sits on a fresh
+	// descriptor, as an extra file would hand it one.
+	defer func(prev *os.File) { reportOut = prev }(reportOut)
+	reportOut = nil
+	innerFd, err := unix.Dup(int(w.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Setenv("SAFER_EXEC_REPORT_FD", strconv.Itoa(innerFd))
+	adoptReportFd()
+	if reportOut == nil {
+		t.Fatal("adoptReportFd left the channel closed")
+	}
+	warnf("adopted warning")
+	w.Close() // the adopted copy keeps the pipe alive
+	reportOut.Close()
+	reportOut = nil
+	line, err := bufio.NewReader(r).ReadString('\n')
+	r.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(line) != `{"message":{"level":"warning","text":"adopted warning"}}` {
+		t.Errorf("line = %q", line)
 	}
 }

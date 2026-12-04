@@ -303,15 +303,18 @@ describe('Integration Tests', () => {
       );
     });
 
-    it('should emit trace-libraries diagnostic in stderr', async () => {
+    it('should report the trace-libraries diagnostic as an engine message', async () => {
       const result = await new SaferExec()
         .traceLibraries()
         .run('sh', ['-c', 'echo trace-diag-check']);
 
       strict.equal(result.exitCode, 0);
+      // Engine messages travel on the report channel; the command's forged
+      // "safer-exec:" lines would stay in stderr.
       strict.ok(
-        result.stderr.includes('trace-libraries'),
-        `expected "trace-libraries" in stderr, got: ${result.stderr}`
+        Array.isArray(result.messages) &&
+          result.messages.some((m) => m.level === 'info' && m.text.includes('trace-libraries')),
+        `expected a trace-libraries message, got: ${JSON.stringify(result.messages)}`
       );
     });
 

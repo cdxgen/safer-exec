@@ -68,7 +68,7 @@ func checkAllowedCiphers(cfg config.ExecConfig, ciphers []config.CipherInfo) {
 		if data, err := json.Marshal(map[string]string{"type": "cipher-violation", "target": target, "details": details}); err == nil {
 			emitAuditLine(data, os.Stderr)
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: cipher-violation: %s\n", details)
+		infof("cipher-violation: %s", details)
 	}
 }
 

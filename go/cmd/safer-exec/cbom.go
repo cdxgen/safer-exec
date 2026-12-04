@@ -703,10 +703,10 @@ func keyAlgorithm(key string) (cbomAlgorithm, bool) {
 func writeCBOMFile(path string, cryptoResult *config.CryptoResult) {
 	data, err := json.MarshalIndent(buildCBOM(cryptoResult), "", "  ")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: cbom marshal: %v\n", err)
+		infof("cbom marshal: %v", err)
 		return
 	}
 	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: cbom write: %v\n", err)
+		infof("cbom write: %v", err)
 	}
 }

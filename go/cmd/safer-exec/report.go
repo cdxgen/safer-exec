@@ -1,12 +1,13 @@
 package main
 
 // The report channel carries the engine's results to the Node runner: audit
-// entries and the structured results (FSDIFF, LEARNED, CRYPTO, DRYRUN,
-// PROFILE). The workload writes to the same stdout and stderr as the engine,
-// so anything parsed from those streams can be forged; the report channel is
-// a separate pipe (cfg.ReportFd) that the workload never inherits. Without it
-// (an engine run by hand or from a test) audit lines go to stderr and
-// structured results to stdout, as before.
+// entries, the structured results (FSDIFF, LEARNED, CRYPTO, DRYRUN, PROFILE)
+// and the engine's own messages. The workload writes to the same stdout and
+// stderr as the engine, so anything parsed from those streams can be forged;
+// the report channel is a separate pipe (cfg.ReportFd) that the workload
+// never inherits. Without it (an engine run by hand or from a test) audit
+// lines and messages go to stderr and structured results to stdout, as
+// before.
 
 import (
 	"encoding/json"
@@ -119,4 +120,49 @@ func writeStructured(cfg config.ExecConfig, marker string, data []byte) {
 // would silently be lost.
 func reportOpenError(err error) error {
 	return fmt.Errorf("report channel: %w", err)
+}
+
+// emitMessage sends one engine message: a warning, the terminal error of a
+// failed run, or an informational line. Over the report channel it is a
+// record the runner returns as result.messages, so a consumer never has to
+// pick the engine's lines out of the stderr the workload also writes to;
+// there, any "safer-exec: " line is the workload's own. Without the channel
+// the message goes to stderr in the shape the engine has always printed.
+func emitMessage(level, text string) {
+	if reportOut == nil {
+		if level == "warning" {
+			fmt.Fprintf(os.Stderr, "safer-exec: warning: %s\n", text)
+		} else {
+			fmt.Fprintf(os.Stderr, "safer-exec: %s\n", text)
+		}
+		return
+	}
+	reportLine(struct {
+		Message engineMessage `json:"message"`
+	}{engineMessage{Level: level, Text: text}})
+}
+
+// engineMessage is one message record on the report channel.
+type engineMessage struct {
+	// Level is "warning", "error" or "info".
+	Level string `json:"level"`
+	// Text is the message without the "safer-exec: " prefix: the record
+	// itself says who wrote it.
+	Text string `json:"text"`
+}
+
+// warnf reports a warning that does not stop the run ("could not apply
+// RLIMIT_AS ...").
+func warnf(format string, args ...any) {
+	emitMessage("warning", fmt.Sprintf(format, args...))
+}
+
+// infof reports an informational line ("egress proxy listening on ...").
+func infof(format string, args ...any) {
+	emitMessage("info", fmt.Sprintf(format, args...))
+}
+
+// errorf reports an engine error that ends the run.
+func errorf(format string, args ...any) {
+	emitMessage("error", fmt.Sprintf(format, args...))
 }

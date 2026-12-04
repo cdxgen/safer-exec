@@ -98,12 +98,12 @@ func run(cfg config.ExecConfig) error {
 		}
 
 		if cfg.StrictFIPS && fipsVal != "1" {
-			fmt.Fprintf(os.Stderr, "safer-exec: audit: fips-violation: macOS host is not running in FIPS-compliant mode\n")
+			infof("audit: fips-violation: macOS host is not running in FIPS-compliant mode")
 			if cfg.Strict {
 				return fmt.Errorf("FIPS strict enforcement failed: macOS has FIPSMode disabled")
 			}
 		} else {
-			fmt.Fprintf(os.Stderr, "safer-exec: audit: fips-check: macOS FIPS mode status: %s\n", fipsVal)
+			infof("audit: fips-check: macOS FIPS mode status: %s", fipsVal)
 		}
 	}
 
@@ -116,7 +116,7 @@ func run(cfg config.ExecConfig) error {
 	proxyPort := 0
 	if cfg.ProxyEgress {
 		if p, err := startEgressProxy(cfg); err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: egress proxy unavailable (%v); falling back to port-only egress confinement\n", err)
+			warnf("egress proxy unavailable (%v); falling back to port-only egress confinement", err)
 		} else {
 			proxy = p
 			defer p.Close()
@@ -124,7 +124,7 @@ func run(cfg config.ExecConfig) error {
 			p.injectEnv(&cfg)
 			// The sandboxed process must be able to reach 127.0.0.1:proxyPort.
 			cfg.AllowLoopback = true
-			fmt.Fprintf(os.Stderr, "safer-exec: egress proxy listening on 127.0.0.1:%d; outbound traffic is confined to it and hostnames are enforced at CONNECT time\n", proxyPort)
+			infof("egress proxy listening on 127.0.0.1:%d; outbound traffic is confined to it and hostnames are enforced at CONNECT time", proxyPort)
 		}
 	}
 
@@ -143,14 +143,14 @@ func run(cfg config.ExecConfig) error {
 	// to identify which libraries were loaded.
 	if cfg.TraceLibraries {
 		cfg.EnableAudit = true
-		fmt.Fprintf(os.Stderr, "safer-exec: trace-libraries: enabled on macOS. Library loads appear as file-read audit events (.dylib/.framework paths).\n")
+		infof("trace-libraries: enabled on macOS. Library loads appear as file-read audit events (.dylib/.framework paths).")
 	}
 
 	if cfg.TraceHTTPURLs || len(cfg.AllowURLRules) > 0 {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: http-trace: eBPF HTTP tracing and fine-grained URL rules are only supported on Linux. These settings will be ignored on macOS.\n")
+		warnf("http-trace: eBPF HTTP tracing and fine-grained URL rules are only supported on Linux. These settings will be ignored on macOS.")
 	}
 	if (cfg.TraceCrypto || cfg.CBOMOutputPath != "") && !cfg.ProxyEgress && !cfg.DisableNetwork {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: trace-crypto: macOS records TLS parameters only for connections through the egress proxy; enable proxyEgress\n")
+		warnf("trace-crypto: macOS records TLS parameters only for connections through the egress proxy; enable proxyEgress")
 	}
 
 	// Build the Seatbelt profile (after potentially adding the dylib path to ReadPaths)
@@ -178,7 +178,7 @@ func run(cfg config.ExecConfig) error {
 			beforeSnap, err = snapper.Snapshot()
 		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: pre-snapshot: %v\n", err)
+			warnf("pre-snapshot: %v", err)
 		}
 	}
 
@@ -190,7 +190,7 @@ func run(cfg config.ExecConfig) error {
 
 	// Show warning if resolved path is a symlink (Bug #1)
 	if realCmdPath, err := filepath.EvalSymlinks(cmdPath); err == nil && realCmdPath != cmdPath {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: %q is a symlink resolving to %q. macOS Seatbelt enforces rules against the real path. Please pass the real path directly or use 'readlink -f' to resolve it.\n", cmdPath, realCmdPath)
+		warnf("%q is a symlink resolving to %q. macOS Seatbelt enforces rules against the real path. Please pass the real path directly or use 'readlink -f' to resolve it.", cmdPath, realCmdPath)
 	}
 
 	// Build the full command: sandbox-exec -f <profile> <cmd> <args...>
@@ -283,7 +283,7 @@ func run(cfg config.ExecConfig) error {
 	if snapper != nil {
 		afterSnap, err := snapper.Snapshot()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: post-snapshot: %v\n", err)
+			warnf("post-snapshot: %v", err)
 		} else {
 			diff := fsdiff.Diff(beforeSnap, afterSnap)
 			data, _ := json.Marshal(diff)
@@ -429,7 +429,7 @@ func runLearn(cfg config.ExecConfig) error {
 
 	// Show warning if resolved path is a symlink (Bug #1)
 	if realCmdPath, err := filepath.EvalSymlinks(cmdPath); err == nil && realCmdPath != cmdPath {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: %q is a symlink resolving to %q. macOS Seatbelt enforces rules against the real path. Please pass the real path directly or use 'readlink -f' to resolve it.\n", cmdPath, realCmdPath)
+		warnf("%q is a symlink resolving to %q. macOS Seatbelt enforces rules against the real path. Please pass the real path directly or use 'readlink -f' to resolve it.", cmdPath, realCmdPath)
 	}
 
 	// Run under sandbox-exec with trace profile
@@ -451,7 +451,7 @@ func runLearn(cfg config.ExecConfig) error {
 	// Parse the trace log
 	parser := learnermac.NewTraceParser()
 	if err := parser.ParseTraceFile(tracePath); err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: parsing trace: %v\n", err)
+		warnf("parsing trace: %v", err)
 	}
 
 	policy := parser.BuildPolicy(cfg.Cmd, cfg.Args)
@@ -467,7 +467,7 @@ func runLearn(cfg config.ExecConfig) error {
 			policy = config.MergePolicies(base, policy)
 		}
 		if err := config.WritePolicyFile(cfg.PolicyFilePath, policy); err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: write merged policy file: %v\n", err)
+			warnf("write merged policy file: %v", err)
 		}
 	}
 
@@ -495,7 +495,7 @@ func runDryRun(cfg config.ExecConfig) error {
 		cmdPath = cfg.Cmd
 	}
 	if realCmdPath, err := filepath.EvalSymlinks(cmdPath); err == nil && realCmdPath != cmdPath {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: %q is a symlink resolving to %q. macOS Seatbelt enforces rules against the real path.\n", cmdPath, realCmdPath)
+		warnf("%q is a symlink resolving to %q. macOS Seatbelt enforces rules against the real path.", cmdPath, realCmdPath)
 	}
 
 	// Build Seatbelt profile: deny-default with system allowances
@@ -652,7 +652,7 @@ func querySandboxLog(since time.Time, rootPID int) []config.DryRunEvent {
 	if err != nil {
 		// log show may be unavailable or slow on some systems; dry-run still
 		// succeeds, just without the event report.
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: reading unified log for sandbox events: %v\n", err)
+		warnf("reading unified log for sandbox events: %v", err)
 		return nil
 	}
 
@@ -793,7 +793,7 @@ func setResourceLimits(cfg config.ExecConfig) error {
 			// be applied rather than silently leaving memory unbounded (the prior
 			// behavior raised the request up to the unlimited soft limit, which
 			// disabled the cap without any indication).
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: could not apply memory limit (RLIMIT_AS): %v — memory will not be capped on this host\n", err)
+			warnf("could not apply memory limit (RLIMIT_AS): %v — memory will not be capped on this host", err)
 		}
 	}
 
@@ -909,7 +909,7 @@ func writeInterpreterExecDenies(sb *strings.Builder, resolvedCmd string) {
 	cmdPaths := cmdRealPaths(resolvedCmd)
 	for _, p := range interpreterExecLiteralDenies {
 		if underAny(p, cmdPaths) {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: blockInterpreters is on but the target command is %q; allowing it to run while still blocking it as a child of others.\n", p)
+			warnf("blockInterpreters is on but the target command is %q; allowing it to run while still blocking it as a child of others.", p)
 			continue
 		}
 		sb.WriteString(fmt.Sprintf("(deny process-exec (literal %q))\n", p))
@@ -917,7 +917,7 @@ func writeInterpreterExecDenies(sb *strings.Builder, resolvedCmd string) {
 	sb.WriteString("(deny process-exec (regex #\"^/usr/bin/perl5\\.[0-9.]+$\"))\n")
 	for _, p := range interpreterExecSubpathDenies {
 		if underAny(p, cmdPaths) {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: blockInterpreters is on but the target command resolves under %q; not blocking it.\n", p)
+			warnf("blockInterpreters is on but the target command resolves under %q; not blocking it.", p)
 			continue
 		}
 		sb.WriteString(fmt.Sprintf("(deny process-exec (subpath %q))\n", p))
@@ -1342,7 +1342,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 	// host on Linux (Landlock/eBPF) or run with disableNetwork on macOS.
 	hostPinningRequested := len(resolvedIPs) > 0
 	if hostPinningRequested {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: macOS Seatbelt cannot restrict egress to specific IPs/hosts; egress is confined to the allowed ports only. Any host is reachable on those ports. Use disableNetwork for stricter isolation on macOS.\n")
+		warnf("macOS Seatbelt cannot restrict egress to specific IPs/hosts; egress is confined to the allowed ports only. Any host is reachable on those ports. Use disableNetwork for stricter isolation on macOS.")
 	}
 
 	writeOutboundRules := func() {

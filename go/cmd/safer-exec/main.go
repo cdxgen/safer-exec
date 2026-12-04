@@ -130,7 +130,9 @@ func main() {
 		if exitErr, ok := runErr.(*ExitError); ok {
 			os.Exit(exitErr.Code)
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: %v\n", runErr)
+		// The run's terminal error is a message record, not a stderr line the
+		// workload could have written itself.
+		errorf("%v", runErr)
 		os.Exit(1)
 	}
 }
@@ -154,7 +156,7 @@ func checkSensitiveEnv(env map[string]string) {
 	}
 	if len(detected) > 0 {
 		sort.Strings(detected)
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: sensitive environment variables detected: %s\n", strings.Join(detected, ", "))
+		warnf("sensitive environment variables detected: %s", strings.Join(detected, ", "))
 	}
 }
 
@@ -188,6 +190,7 @@ func readConfig() (config.ExecConfig, error) {
 // (or SAFER_EXEC_CONFIG as fallback), sets up namespaces, and executes
 // the target command.
 func initMain() {
+	adoptReportFd()
 	cfgPath := os.Getenv("SAFER_EXEC_CONFIG_PATH")
 	var cfgJSON string
 	if cfgPath != "" {
@@ -225,6 +228,7 @@ func initMain() {
 // It applies only seccomp-bpf and Landlock (no namespace or filesystem isolation)
 // and executes the target command directly.
 func initReducedMain() {
+	adoptReportFd()
 	cfgPath := os.Getenv("SAFER_EXEC_CONFIG_PATH")
 	var cfgJSON string
 	if cfgPath != "" {
@@ -260,6 +264,7 @@ func initReducedMain() {
 
 // initDryRunMain is called when the binary re-executes itself with --init-dryrun.
 func initDryRunMain() {
+	adoptReportFd()
 	configData := os.Getenv("SAFER_EXEC_CONFIG")
 	if configData == "" {
 		data, _ := io.ReadAll(os.Stdin)
