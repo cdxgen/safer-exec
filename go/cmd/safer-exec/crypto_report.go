@@ -167,3 +167,11 @@ func logAuditCryptoResult(r *config.CryptoResult) {
 		}
 	}
 }
+
+// emitFIPSViolation reports a strict-FIPS violation as an audit entry, the
+// form every other violation takes, instead of an informational message.
+func emitFIPSViolation(details string) {
+	if data, err := json.Marshal(map[string]string{"type": "fips-violation", "target": "fips", "details": details}); err == nil {
+		emitAuditLine(data, os.Stderr)
+	}
+}

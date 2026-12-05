@@ -1433,20 +1433,23 @@ func TestEgressProxyResolvesRootOfObservedChain(t *testing.T) {
 	defer p.Close()
 	tunnelThroughProxy(t, p, srv.URL)
 
-	var entry *config.CipherInfo
-	for _, c := range p.cipherSnapshot() {
-		if c.Host == fmt.Sprintf("127.0.0.1:%d", port) {
-			e := c
-			entry = &e
+	// Root resolution runs after the workload, with the fetch step, never on
+	// the tunnel's path: before it the entry carries only what was presented.
+	find := func() *config.CipherInfo {
+		for _, c := range p.cipherSnapshot() {
+			if c.Host == fmt.Sprintf("127.0.0.1:%d", port) {
+				e := c
+				return &e
+			}
 		}
-	}
-	if entry == nil {
 		t.Fatal("no observed entry")
+		return nil
 	}
-	// Root resolution happens when the tunnel's handshake is recorded, so
-	// the snapshot already carries the anchor; fetchMissingChains would be a
-	// no-op here (no TLS 1.3 candidate) but runs for symmetry with the run.
+	if before := find(); len(before.Chain) != 2 {
+		t.Fatalf("chain before the post-run step = %+v, want the 2 presented certificates", before.Chain)
+	}
 	p.fetchMissingChains(cfg)
+	entry := find()
 	if len(entry.Chain) != 3 {
 		t.Fatalf("observed chain = %+v", entry.Chain)
 	}
@@ -1494,5 +1497,24 @@ func TestEgressProxyFetchListsFailures(t *testing.T) {
 	}
 	if !failure {
 		t.Errorf("no failed tls-fetch entry in %q", lines)
+	}
+}
+
+// Once the fetch's time budget has run out, a target is listed as skipped
+// and nothing is dialed: a finished run must not be turned into a timed-out
+// one by slow servers.
+func TestEgressProxyFetchBudgetSkipsTargets(t *testing.T) {
+	_, _, _, root := fetchPKI(t)
+	done := withReport(t)
+	p, _ := fetchProxy(t, root, []int{443})
+	defer p.Close()
+	before := len(p.cipherSnapshot())
+	p.fetchChain("127.0.0.1:443", "observe.test", time.Now().Add(-time.Second))
+	lines := done()
+	if len(lines) != 1 || !strings.Contains(lines[0], `"tls-fetch"`) || !strings.Contains(lines[0], "budget ran out") {
+		t.Fatalf("report = %q, want one skipped tls-fetch entry", lines)
+	}
+	if after := len(p.cipherSnapshot()); after != before {
+		t.Errorf("cipher entries %d -> %d for a skipped target", before, after)
 	}
 }

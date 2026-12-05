@@ -2308,6 +2308,7 @@ export class SaferExec extends EventEmitter {
    * @returns {Array<Object>} [returns.auditLog] - Audit log entries (when enableAudit is true)
    * @returns {Object} [returns.fsDiff] - Filesystem mutation report (when enableDiff is true)
    * @returns {Object} [returns.learnedPolicy] - Auto-generated policy (when enableLearn is true)
+   * @returns {Array<{level: string, text: string}>} [returns.messages] - The engine's own warnings, errors and notices (never forgeable by the command, unlike `safer-exec:` lines on stderr)
    *
    * @example
    * const result = await new SaferExec()
@@ -2525,6 +2526,7 @@ export class SaferExec extends EventEmitter {
    * @returns {Array<Object>} [returns.auditLog] - Audit log entries (when enableAudit is true)
    * @returns {Object} [returns.fsDiff] - Filesystem mutation report (when enableDiff is true)
    * @returns {Object} [returns.learnedPolicy] - Auto-generated policy (when enableLearn is true)
+   * @returns {Array<{level: string, text: string}>} [returns.messages] - The engine's own warnings, errors and notices (never forgeable by the command, unlike `safer-exec:` lines on stderr)
    *
    * @example
    * const result = await new SaferExec()

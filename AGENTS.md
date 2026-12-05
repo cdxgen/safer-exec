@@ -23,7 +23,7 @@ The Go engine binary is named **`safer-exec-rt`** (runtime). The name `safer-exe
 
 **Windows**: Probes the host (`wxc-exec --probe`) → starts the egress proxy if needed → translates the config into an MXC 1.0.0 request (`internal/mxc`) → starts an ETW session for `traceLibraries` (`internal/dlltrace`) → starts `wxc-exec.exe` suspended inside a job object carrying the resource limits (`internal/winjob`) → resumes it → filters MXC's stderr protocol → emits audit/learn/dry-run/diff, `lib-load` and crypto output (DLLs from ETW, TLS parameters from the proxy)
 
-**Linux**: Forks self with `--init` → unshares namespaces → sets MS_SLAVE on root → mounts tmpfs → creates cgroup v2 → bind-mounts paths (fd-based with TOCTTOU check) → enforces submount read-only flags → double pivot_root → sets up /proc (hidepid=2 + dangerous entry hardening) → sets up minimal /dev → applies Landlock network rules → applies Landlock filesystem rules → applies seccomp-bpf (base + stackable filters) → acquires file locks → forks PID 1 reaper → child closes leaked fds → child sets PR_SET_PDEATHSIG / setsid → child execves target
+**Linux**: Forks self with `--init` → unshares namespaces → sets MS_SLAVE on root → mounts tmpfs → creates cgroup v2 → bind-mounts paths (fd-based with TOCTTOU check) → enforces submount read-only flags → double pivot_root → sets up /proc (hidepid=2 + dangerous entry hardening) → sets up minimal /dev → applies Landlock network rules → applies Landlock filesystem rules → applies seccomp-bpf (base + stackable filters) → acquires file locks → seals the report channel and audit pipe in the reaper → forks PID 1 reaper → child closes leaked fds → child sets PR_SET_PDEATHSIG / setsid → child execves target
 
 ---
 
@@ -220,7 +220,9 @@ through libuv's CRT descriptor table on Windows). One JSON object per line:
 - `{"message": {"level": "warning", "text": "..."}}` — an engine message
   (`warnf` / `infof` / `errorf`); the runner returns these as `result.messages`
 
-Write every new audit entry with `emitAuditLine` (or a platform helper built on it) and
+Never let a process that shares a PID namespace with the workload (the PID 1 reaper)
+keep the report channel or the audit pipe: `sealReport` / `sealAuditFd` close them before
+the fork, and messages after that are dropped, not printed. Write every new audit entry with `emitAuditLine` (or a platform helper built on it) and
 every result with `writeStructured`; never print either to stdout or stderr directly.
 Route engine warnings and informational lines through `warnf` / `infof` / `errorf`
 instead of `fmt.Fprintf(os.Stderr, "safer-exec: ...")`: with a report channel the
@@ -441,7 +443,10 @@ one handshake of its own after the run for each allowed TLS 1.3 target
 (`egressProxy.fetchMissingChains`), records the chain with the `fetched-tls` source and
 its CBOM occurrences at `fetched-tls://`, resolves recorded chains against the system
 trust store, and records the anchor as `resolved-root`. Learning mode and denied
-targets never fetch; every fetch emits a `tls-fetch` audit entry.
+targets never fetch; every fetch emits a `tls-fetch` audit entry. The fetch has a
+hard budget (`fetchBudget`, 15 s; 5 s per target) so it cannot outlive the Node runner's
+timeout, and root resolution of observed chains runs in that post-run step
+(`resolveObservedRoots`), never in the tunnel observer.
 
 **Adding or maintaining a BPF probe:**
 

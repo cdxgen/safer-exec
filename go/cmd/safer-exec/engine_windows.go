@@ -587,8 +587,8 @@ func run(cfg config.ExecConfig) error {
 	}
 	if traceCrypto {
 		r := &config.CryptoResult{Platform: "windows", Libraries: cryptoLibs}
-		if proxy != nil && mode != mxc.ModeLearn {
-			proxy.fetchMissingChains(cfg)
+		if proxy != nil {
+			proxy.fetchMissingChains(cfg) // a no-op in learning mode
 			r = withProxyCiphers(r, "windows", proxy)
 		}
 		emitCryptoResult(cfg, r)
@@ -958,7 +958,7 @@ func handleFIPSWindows(cfg config.ExecConfig) {
 	}
 	enabled := windowsFIPSEnabled()
 	if cfg.StrictFIPS && !enabled {
-		infof("audit: fips-violation: the Windows FIPS algorithm policy is disabled")
+		emitFIPSViolation("the Windows FIPS algorithm policy is disabled")
 		return
 	}
 	state := "0"

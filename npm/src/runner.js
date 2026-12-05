@@ -308,9 +308,11 @@ export function createReportParser(onAudit, handlers = {}) {
  * engine binary older than this package prints its results to stdout and
  * stderr, where they are no longer read.
  */
-const REPORT_MISSING =
-  'safer-exec: warning: the engine did not open its report channel, so audit entries and results are unavailable; ' +
-  'is safer-exec-rt older than @cdxgen/safer-exec?\n';
+const REPORT_MISSING = {
+  level: 'warning',
+  text: 'the engine did not open its report channel, so audit entries and results are unavailable; ' +
+    'is safer-exec-rt older than @cdxgen/safer-exec?',
+};
 
 /**
  * Renders one engine message in the shape the engine prints when no report
@@ -425,7 +427,8 @@ export async function run(config, options = {}) {
   });
   await reportDone;
   if (!report.opened) {
-    chunks.stderr.push(Buffer.from(REPORT_MISSING));
+    // A message record, not a stderr line: stderr carries only the command's output.
+    report.results.messages.push({ ...REPORT_MISSING });
   }
 
   const { fsDiff, learnedPolicy, crypto, dryRun, profile, messages } = report.results;
@@ -704,8 +707,11 @@ export async function runPipe(config, options = {}) {
     });
   });
   await reportDone;
+  if (!report.opened) {
+    report.results.messages.push({ ...REPORT_MISSING });
+  }
   if (!report.opened && errStream) {
-    errStream.write(REPORT_MISSING);
+    errStream.write(messageText(REPORT_MISSING));
   }
 
   const { fsDiff, learnedPolicy, crypto, dryRun, profile, messages } = report.results;

@@ -297,13 +297,22 @@ func TestTLS12CertificateAndKeyExchange(t *testing.T) {
 // an intermediate issued by the root, and a leaf issued by the intermediate.
 func chainPKI(t *testing.T) (root, inter, leaf tls.Certificate) {
 	t.Helper()
-	issue := func(cn string, isCA bool, key *ecdsa.PrivateKey, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) tls.Certificate {
+	now := time.Now()
+	window := [2]time.Time{now.Add(-time.Hour), now.Add(time.Hour)}
+	return chainPKIWindows(t, window, window, window)
+}
+
+// chainPKIWindows is chainPKI with a [NotBefore, NotAfter] window per
+// certificate.
+func chainPKIWindows(t *testing.T, rootW, interW, leafW [2]time.Time) (root, inter, leaf tls.Certificate) {
+	t.Helper()
+	issue := func(cn string, isCA bool, w [2]time.Time, key *ecdsa.PrivateKey, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) tls.Certificate {
 		tmpl := &x509.Certificate{
 			SerialNumber:          big.NewInt(time.Now().UnixNano()),
 			Subject:               pkix.Name{CommonName: cn},
 			DNSNames:              []string{"observe.test"},
-			NotBefore:             time.Now().Add(-time.Hour),
-			NotAfter:              time.Now().Add(time.Hour),
+			NotBefore:             w[0],
+			NotAfter:              w[1],
 			KeyUsage:              x509.KeyUsageDigitalSignature,
 			BasicConstraintsValid: true,
 			IsCA:                  isCA,
@@ -323,17 +332,17 @@ func chainPKI(t *testing.T) (root, inter, leaf tls.Certificate) {
 	rootKey := keygen(t)
 	interKey := keygen(t)
 	leafKey := keygen(t)
-	root = issue("test-root-ca", true, rootKey, nil, nil)
+	root = issue("test-root-ca", true, rootW, rootKey, nil, nil)
 	rootParsed, err := x509.ParseCertificate(root.Certificate[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	inter = issue("test-intermediate", true, interKey, rootParsed, rootKey)
+	inter = issue("test-intermediate", true, interW, interKey, rootParsed, rootKey)
 	interParsed, err := x509.ParseCertificate(inter.Certificate[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	leaf = issue("test-leaf", false, leafKey, interParsed, interKey)
+	leaf = issue("test-leaf", false, leafW, leafKey, interParsed, interKey)
 	return root, inter, leaf
 }
 
@@ -1074,6 +1083,40 @@ func TestResolveChainRoot(t *testing.T) {
 	}
 	if resolved, _ = ResolveChainRoot(nil, anchors); resolved != nil {
 		t.Error("an empty chain resolved to a root")
+	}
+
+	// An expired chain still names the anchor it was issued under, and
+	// reports that it no longer verifies today.
+	past := func(from, to time.Duration) [2]time.Time {
+		now := time.Now()
+		return [2]time.Time{now.Add(from), now.Add(to)}
+	}
+	eRoot, eInter, eLeaf := chainPKIWindows(t, past(-72*time.Hour, 72*time.Hour), past(-48*time.Hour, -2*time.Hour), past(-24*time.Hour, -time.Hour))
+	expired := []*x509.Certificate{pemCert(eLeaf), pemCert(eInter)}
+	eAnchors := x509.NewCertPool()
+	eAnchors.AddCert(pemCert(eRoot))
+	if got, now := ResolveChainRoot(expired, eAnchors); got == nil || !got.Equal(pemCert(eRoot)) {
+		t.Errorf("expired chain resolved to %v, want its root", got)
+	} else if now {
+		t.Error("an expired chain verified at the current time")
+	}
+
+	// An intermediate issued well after the leaf's NotBefore (a reissued
+	// intermediate) must not hide the anchor.
+	sRoot, sInter, sLeaf := chainPKIWindows(t, past(-72*time.Hour, 72*time.Hour), past(-time.Hour, 48*time.Hour), past(-48*time.Hour, 24*time.Hour))
+	sAnchors := x509.NewCertPool()
+	sAnchors.AddCert(pemCert(sRoot))
+	if got, _ := ResolveChainRoot([]*x509.Certificate{pemCert(sLeaf), pemCert(sInter)}, sAnchors); got == nil {
+		t.Error("a chain with a later-issued intermediate did not resolve")
+	}
+
+	// Certificates whose lifetimes never overlapped cannot have been valid
+	// together; nothing resolves.
+	dRoot, dInter, dLeaf := chainPKIWindows(t, past(-72*time.Hour, 72*time.Hour), past(-48*time.Hour, -24*time.Hour), past(-2*time.Hour, 2*time.Hour))
+	dAnchors := x509.NewCertPool()
+	dAnchors.AddCert(pemCert(dRoot))
+	if got, _ := ResolveChainRoot([]*x509.Certificate{pemCert(dLeaf), pemCert(dInter)}, dAnchors); got != nil {
+		t.Error("a chain with disjoint lifetimes resolved")
 	}
 
 	// A real TLS 1.2 handshake through the observer records the DER of each

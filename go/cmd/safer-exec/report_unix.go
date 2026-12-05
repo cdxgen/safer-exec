@@ -42,5 +42,8 @@ func adoptReportFd() {
 		return
 	}
 	syscall.CloseOnExec(fd)
+	// Same second line of defense as the outer engine: a non-dumpable
+	// process hands its /proc entries and its descriptors to root.
+	protectReportFd()
 	reportOut = os.NewFile(uintptr(fd), "report")
 }

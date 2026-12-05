@@ -98,7 +98,7 @@ func run(cfg config.ExecConfig) error {
 		}
 
 		if cfg.StrictFIPS && fipsVal != "1" {
-			infof("audit: fips-violation: macOS host is not running in FIPS-compliant mode")
+			emitFIPSViolation("macOS host is not running in FIPS-compliant mode")
 			if cfg.Strict {
 				return fmt.Errorf("FIPS strict enforcement failed: macOS has FIPSMode disabled")
 			}

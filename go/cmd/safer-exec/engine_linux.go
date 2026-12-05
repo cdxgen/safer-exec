@@ -29,6 +29,10 @@ import (
 
 const cgroupV2Root = "/sys/fs/cgroup"
 
+// sysPIDFD_GETFD copies a descriptor out of another process, as ptrace and
+// kcmp can. It is 438 on every architecture (the unified syscall table).
+const sysPIDFD_GETFD = 438
+
 const (
 	sysKCMP        = sysKCMP_unified
 	sysSYSCALL     = sysSYSCALL_unified
@@ -875,10 +879,15 @@ func runDryRun(cfg config.ExecConfig) error {
 	}
 	// The dry-run child reports its own setup problems over the report
 	// channel too; the DRYRUN result itself is written by this process.
-	attachReportToInner(cmd)
+	// Under strace the descriptor would stay open in the tracer, a process
+	// the traced workload can reach, so the child then goes without it and
+	// its messages take the legacy stderr form.
+	if stracePath == "" {
+		attachReportToInner(cmd)
+	}
 
 	if err := cmd.Start(); err == nil {
-		if len(cmd.ExtraFiles) > 0 {
+		if auditR != nil {
 			cmd.ExtraFiles[0].Close()
 		}
 		_ = cmd.Wait() // ignore real exit code
@@ -1558,9 +1567,19 @@ func runWithReaper(cfg config.ExecConfig) int {
 	defer prepCleanup()
 	workingDir := cfg.WorkingDir
 
+	// The reaper outlives the setup and shares the PID namespace with the
+	// workload, so it must not keep the report channel: a workload could copy
+	// it out of PID 1 (pidfd_getfd, /proc/1/fd) and forge records. Seal it
+	// before the fork, so neither the target nor a window after the fork
+	// ever sees it; nothing is reported once the reaper is waiting.
+	sealReport()
+	sealAuditFd()
+
 	pid, _, errno := syscall.RawSyscall(syscall.SYS_CLONE, uintptr(syscall.SIGCHLD), 0, 0)
 	if errno != 0 {
-		infof("fork failed: %v; falling back to direct exec", errno)
+		// No workload runs yet, so this stderr line is the engine's own; the
+		// channel is already sealed.
+		fmt.Fprintf(os.Stderr, "safer-exec: fork failed: %v; falling back to direct exec\n", errno)
 		_ = execCommand(cfg)
 		return 1
 	}
@@ -3041,7 +3060,7 @@ func resolveHosts(hosts []string) []string {
 //     blocklist, returning EPERM so runtimes can degrade gracefully.
 func buildSeccompProgram(cfg config.ExecConfig) []syscall.SockFilter {
 	blockCalls := []int{
-		syscall.SYS_PTRACE, sysKCMP, syscall.SYS_UNSHARE, syscall.SYS_MOUNT, syscall.SYS_PIVOT_ROOT, sysSYSCALL,
+		syscall.SYS_PTRACE, sysKCMP, sysPIDFD_GETFD, syscall.SYS_UNSHARE, syscall.SYS_MOUNT, syscall.SYS_PIVOT_ROOT, sysSYSCALL,
 		// Block execution domain changes and kernel profiling
 		syscall.SYS_PERSONALITY, sysLOOKUP_DCOOKIE,
 		// Block privilege elevation (sudo/user/group changes)
@@ -3522,6 +3541,17 @@ func adoptAuditFd() {
 	}
 	syscall.CloseOnExec(fd)
 	initAuditFd = fd
+}
+
+// sealAuditFd closes the audit pipe in the PID 1 reaper, for the reason the
+// report channel is sealed: the reaper outlives setup, and a workload that
+// reaches its descriptors (/proc/1/fd/3) could write audit entries of its
+// choosing into a pipe the outer engine relays as the engine's own.
+func sealAuditFd() {
+	if initAuditFd >= 0 {
+		syscall.Close(initAuditFd)
+		initAuditFd = -1
+	}
 }
 
 // writeAuditLine writes one audit entry: into the audit pipe from an inner

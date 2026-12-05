@@ -29,6 +29,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -78,6 +79,11 @@ type egressProxy struct {
 	// fetchCandidates names, per allowed target observed as TLS 1.3 without a
 	// chain, the SNI the workload sent; the fetch presents the same name.
 	fetchCandidates map[string]string
+	// pendingRoots holds, for each observed cipher entry that presented a
+	// chain, the DER of that chain until the post-run step resolves its trust
+	// anchor. Resolution walks signatures (and on macOS and Windows asks the
+	// platform verifier), which must not delay the workload's handshakes.
+	pendingRoots []pendingRoot
 	// rootPool is where chain resolution takes its trust anchors from; tests
 	// swap in their own store.
 	rootPool func() (*x509.CertPool, error)
@@ -376,7 +382,19 @@ func (p *egressProxy) recordTLS(target string, h tlsobserve.Handshake) {
 		return
 	}
 	p.cipherSeen[key] = true
+	if p.wantFetch && len(info.Chain) > 0 {
+		if raw := h.RawCerts(); len(raw) == len(info.Chain) {
+			p.pendingRoots = append(p.pendingRoots, pendingRoot{index: len(p.ciphers), raw: raw})
+		}
+	}
 	p.ciphers = append(p.ciphers, info)
+}
+
+// pendingRoot ties an observed cipher entry (by index) to the DER of the chain
+// whose anchor is still to be resolved.
+type pendingRoot struct {
+	index int
+	raw   [][]byte
 }
 
 // chainSource names how a fetched chain reached the report; tunnels record
@@ -388,42 +406,49 @@ func chainSource(fetched bool) string {
 	return "observed"
 }
 
-// withResolvedRoot appends the trust anchor a presented chain verifies
-// against, so a chain whose only post-quantum-relevant key is a root the
-// server never sends is still reported. Runs when chain fetching is on.
-func (p *egressProxy) withResolvedRoot(h tlsobserve.Handshake) tlsobserve.Handshake {
-	raw := h.RawCerts()
-	if len(h.Chain) == 0 || len(h.Chain) != len(raw) {
-		return h
+// resolveObservedRoots appends, to each observed cipher entry that presented
+// a chain, the trust anchor the chain verifies against, so a chain whose only
+// post-quantum-relevant key is a root the server never sends is still
+// reported. It runs after the workload has exited (chain fetching on), never
+// on the tunnel's path.
+func (p *egressProxy) resolveObservedRoots() {
+	p.mu.Lock()
+	pending := p.pendingRoots
+	p.pendingRoots = nil
+	rootPool := p.rootPool
+	p.mu.Unlock()
+	if len(pending) == 0 {
+		return
 	}
-	certs := make([]*x509.Certificate, 0, len(raw))
-	for _, der := range raw {
-		cert, err := x509.ParseCertificate(der)
-		if err != nil {
-			return h
-		}
-		certs = append(certs, cert)
-	}
-	// A chain the server completed with its own root resolves to itself.
-	if tlsobserve.IsSelfSignedRoot(certs) {
-		return h
-	}
-	roots, err := p.rootPool()
+	roots, err := rootPool()
 	if err != nil || roots == nil {
-		return h
+		return
 	}
-	root, _ := tlsobserve.ResolveChainRoot(certs, roots)
-	if root == nil {
-		return h
-	}
-	for _, e := range h.Chain {
-		if e.CertSha256 == certSha256(root.Raw) {
-			return h // the anchor was already presented (and recorded)
+	for _, pr := range pending {
+		certs := make([]*x509.Certificate, 0, len(pr.raw))
+		for _, der := range pr.raw {
+			cert, err := x509.ParseCertificate(der)
+			if err != nil {
+				certs = nil
+				break
+			}
+			certs = append(certs, cert)
 		}
+		// A chain the server completed with its own root resolves to itself.
+		if len(certs) == 0 || tlsobserve.IsSelfSignedRoot(certs) {
+			continue
+		}
+		root, _ := tlsobserve.ResolveChainRoot(certs, roots)
+		if root == nil {
+			continue
+		}
+		entry := config.CertChainEntry(tlsobserve.ChainEntries([]*x509.Certificate{root}, tlsobserve.ResolvedRootSource)[0])
+		p.mu.Lock()
+		if pr.index < len(p.ciphers) && !slices.ContainsFunc(p.ciphers[pr.index].Chain, func(e config.CertChainEntry) bool { return e.CertSha256 == entry.CertSha256 }) {
+			p.ciphers[pr.index].Chain = append(p.ciphers[pr.index].Chain, entry)
+		}
+		p.mu.Unlock()
 	}
-	entry := tlsobserve.ChainEntries([]*x509.Certificate{root}, tlsobserve.ResolvedRootSource)[0]
-	h.Chain = append(h.Chain, entry)
-	return h
 }
 
 // certSha256 is the lowercase hex SHA-256 over a DER certificate.
@@ -842,7 +867,14 @@ func portAllowed(ports map[int]bool, port int) bool {
 // pinned the first address forever and broke CDN failover, and the latency it
 // was working around was in fact the dropped-buffer bug fixed in handleConn.)
 func (p *egressProxy) dialTarget(host, portStr string) (net.Conn, error) {
-	d := net.Dialer{Timeout: 15 * time.Second}
+	return p.dialTargetWithin(host, portStr, 15*time.Second)
+}
+
+// dialTargetWithin is dialTarget with its own connect timeout. The post-run
+// chain fetch dials through it so the same address checks apply under a much
+// shorter bound.
+func (p *egressProxy) dialTargetWithin(host, portStr string, timeout time.Duration) (net.Conn, error) {
+	d := net.Dialer{Timeout: timeout}
 	if !p.learning() && p.wildcardOnly(host) {
 		// A bare "*" never allows an IP literal, so it must not reach one
 		// through a name either: numeric spellings (2130706433, 0x7f000001),
@@ -1043,14 +1075,7 @@ func (p *egressProxy) handleConn(conn net.Conn) {
 		// buffer, and reading the raw conn would drop them.
 		var clientSrc, serverSrc io.Reader = reader, upstream
 		if p.observeTLS {
-			obs := tlsobserve.New(func(h tlsobserve.Handshake) {
-				if p.wantFetch {
-					// Outside the proxy mutex: a signature walk over the
-					// presented chain, done once per tunnel.
-					h = p.withResolvedRoot(h)
-				}
-				p.recordTLS(target, h)
-			})
+			obs := tlsobserve.New(func(h tlsobserve.Handshake) { p.recordTLS(target, h) })
 			defer obs.Close()
 			clientSrc = obs.ClientReader(reader)
 			serverSrc = obs.ServerReader(upstream)
@@ -1143,12 +1168,18 @@ func (p *egressProxy) tunnel(a net.Conn, clientSrc io.Reader, b net.Conn, server
 }
 
 // Bounds of the post-run chain fetch: at most maxFetchTargets distinct
-// targets, at most fetchConcurrency handshakes at a time, and one connection
-// per target that must complete within fetchTimeout.
+// targets, at most fetchConcurrency handshakes at a time, one connection per
+// target (dial and handshake together) within fetchTimeout, and the whole
+// fetch within fetchBudget. The Node runner kills a run that outlives its own
+// timeout (60 s by default), and the fetch happens after the workload
+// finished, so the budget keeps a slow server from turning a finished run
+// into a timed-out one. Targets the budget does not reach are reported as
+// skipped.
 const (
 	maxFetchTargets  = 64
 	fetchConcurrency = 4
 	fetchTimeout     = 5 * time.Second
+	fetchBudget      = 15 * time.Second
 )
 
 // fetchMissingChains gives the engine's own view of the certificates a TLS
@@ -1169,6 +1200,7 @@ func (p *egressProxy) fetchMissingChains(cfg config.ExecConfig) {
 	if !cfg.FetchTLS13Chains || !p.observeTLS || p.learning() {
 		return
 	}
+	p.resolveObservedRoots()
 	p.mu.Lock()
 	targets := make([]string, 0, len(p.fetchCandidates))
 	for t := range p.fetchCandidates {
@@ -1186,6 +1218,7 @@ func (p *egressProxy) fetchMissingChains(cfg config.ExecConfig) {
 		targets = targets[:maxFetchTargets]
 	}
 
+	deadline := time.Now().Add(fetchBudget)
 	work := make(chan string)
 	var wg sync.WaitGroup
 	wg.Add(fetchConcurrency)
@@ -1193,7 +1226,7 @@ func (p *egressProxy) fetchMissingChains(cfg config.ExecConfig) {
 		go func() {
 			defer wg.Done()
 			for target := range work {
-				p.fetchChain(target, candidates[target])
+				p.fetchChain(target, candidates[target], deadline)
 			}
 		}()
 	}
@@ -1206,22 +1239,32 @@ func (p *egressProxy) fetchMissingChains(cfg config.ExecConfig) {
 
 // fetchChain performs the engine's own handshake to one target and records
 // the chain it is presented, with a tls-fetch audit entry naming the outcome.
-func (p *egressProxy) fetchChain(target, serverName string) {
-	host, portStr, err := net.SplitHostPort(target)
-	if err != nil {
-		p.recordFetch(target, serverName, nil, nil, fmt.Sprintf("target %q has no port", target))
+func (p *egressProxy) fetchChain(target, serverName string, budgetEnd time.Time) {
+	// One bound for dial and handshake together, never past the budget.
+	limit := time.Now().Add(fetchTimeout)
+	if limit.After(budgetEnd) {
+		limit = budgetEnd
+	}
+	remaining := time.Until(limit)
+	if remaining <= 0 {
+		p.recordFetch(target, serverName, nil, nil, "", "skipped: the fetch time budget ran out")
 		return
 	}
-	conn, err := p.dialTarget(host, portStr)
+	host, portStr, err := net.SplitHostPort(target)
 	if err != nil {
-		p.recordFetch(target, serverName, nil, nil, fmt.Sprintf("dial failed: %v", err))
+		p.recordFetch(target, serverName, nil, nil, "", fmt.Sprintf("target %q has no port", target))
+		return
+	}
+	conn, err := p.dialTargetWithin(host, portStr, remaining)
+	if err != nil {
+		p.recordFetch(target, serverName, nil, nil, "", fmt.Sprintf("dial failed: %v", err))
 		return
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(fetchTimeout))
+	_ = conn.SetDeadline(limit)
 	tconn := tls.Client(conn, &tls.Config{ServerName: serverName, InsecureSkipVerify: true})
 	if err := tconn.Handshake(); err != nil {
-		p.recordFetch(target, serverName, nil, nil, fmt.Sprintf("handshake failed: %v", err))
+		p.recordFetch(target, serverName, nil, nil, "", fmt.Sprintf("handshake failed: %v", err))
 		return
 	}
 	certs := tconn.ConnectionState().PeerCertificates
@@ -1235,7 +1278,7 @@ func (p *egressProxy) fetchChain(target, serverName string) {
 		}
 	}
 	protocol := tlsobserve.VersionName(tconn.ConnectionState().Version)
-	p.recordFetch(target, serverName, certs, resolved, fmt.Sprintf("fetched %d certificate(s) over %s", len(certs), protocol))
+	p.recordFetch(target, serverName, certs, resolved, protocol, fmt.Sprintf("fetched %d certificate(s) over %s", len(certs), protocol))
 }
 
 // recordFetch appends one fetched chain as its own cipher entry and lists
@@ -1243,7 +1286,7 @@ func (p *egressProxy) fetchChain(target, serverName string) {
 // protocol the fetch negotiated; it names no cipher suite, because the
 // engine's ClientHello is not the workload's and its suite is nobody's
 // observation of the workload.
-func (p *egressProxy) recordFetch(target, serverName string, certs []*x509.Certificate, resolved *x509.Certificate, outcome string) {
+func (p *egressProxy) recordFetch(target, serverName string, certs []*x509.Certificate, resolved *x509.Certificate, protocol, outcome string) {
 	detail := outcome
 	if serverName != "" {
 		detail = fmt.Sprintf("server name %q: %s", serverName, outcome)
@@ -1270,7 +1313,7 @@ func (p *egressProxy) recordFetch(target, serverName string, certs []*x509.Certi
 	info := config.CipherInfo{
 		Host:        target,
 		ServerName:  serverName,
-		Protocol:    tlsobserve.VersionName(tls.VersionTLS13),
+		Protocol:    protocol,
 		Chain:       entries,
 		ChainSource: "fetched",
 		// The engine's own handshake fetched this chain; a different

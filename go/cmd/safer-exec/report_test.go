@@ -201,3 +201,25 @@ func TestEngineMessageFallback(t *testing.T) {
 		t.Errorf("stderr = %q, want %q", out, want)
 	}
 }
+
+// A sealed channel stays shut: the PID 1 reaper seals it before forking the
+// workload, so nothing the reaper (or a workload holding a copy of its
+// descriptors) does afterwards can send a record, and messages are dropped
+// instead of falling back to the stderr the workload shares.
+func TestSealReport(t *testing.T) {
+	done := withReport(t)
+	t.Cleanup(func() { reportSealed = false })
+	warnf("before the seal")
+	sealReport()
+	if reportActive() {
+		t.Fatal("report channel still active after sealReport")
+	}
+	warnf("after the seal")
+	infof("after the seal")
+	emitAuditLine([]byte(`{"type":"lib-load","target":"/x"}`), os.Stderr)
+	reportLine(map[string]string{"forged": "yes"})
+	lines := done()
+	if len(lines) != 1 || !strings.Contains(lines[0], "before the seal") {
+		t.Fatalf("lines = %q, want only the record written before the seal", lines)
+	}
+}

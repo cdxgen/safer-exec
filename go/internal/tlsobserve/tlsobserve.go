@@ -930,14 +930,17 @@ var SystemRoots = sync.OnceValues(func() (*x509.CertPool, error) {
 	return x509.SystemCertPool()
 })
 
-// ResolveChainRoot walks a parsed certificate chain to the system root it
-// verifies against, and returns that root with whether the chain also
-// verified at the current time. The signatures are always checked; validity
-// windows are checked within the chain's own lifetime, so an expired but
-// otherwise intact chain still names the anchor it was issued under. A
-// server that omits the root (the normal case) yields the trust anchor its
-// key inherits; a chain that does not reach a root of the given pool yields
-// nothing. roots may carry test anchors instead of the system store.
+// ResolveChainRoot walks a parsed certificate chain to the root of the given
+// pool it verifies against, and returns that root with whether the chain also
+// verifies at the current time. The signatures are always checked. The
+// validity windows are checked at an instant inside the chain's own common
+// lifetime (every certificate valid at once), so an expired but otherwise
+// intact chain still names the anchor it was issued under, and an
+// intermediate issued later than the leaf does not hide it. A chain whose
+// certificates never overlapped, or that does not reach a root of the pool,
+// yields nothing. A server that omits the root (the normal case) yields the
+// trust anchor its key inherits. roots may carry test anchors instead of the
+// system store.
 func ResolveChainRoot(chain []*x509.Certificate, roots *x509.CertPool) (root *x509.Certificate, verifiedNow bool) {
 	if len(chain) == 0 || roots == nil {
 		return nil, false
@@ -946,18 +949,28 @@ func ResolveChainRoot(chain []*x509.Certificate, roots *x509.CertPool) (root *x5
 	for _, cert := range chain[1:] {
 		inter.AddCert(cert)
 	}
-	if _, err := chain[0].Verify(x509.VerifyOptions{
-		Roots:         roots,
-		Intermediates: inter,
-		CurrentTime:   chain[0].NotBefore.Add(time.Minute),
-	}); err != nil {
+	from, until := chain[0].NotBefore, chain[0].NotAfter
+	for _, cert := range chain[1:] {
+		if cert.NotBefore.After(from) {
+			from = cert.NotBefore
+		}
+		if cert.NotAfter.Before(until) {
+			until = cert.NotAfter
+		}
+	}
+	if !from.Before(until) {
 		return nil, false
 	}
-	chains, err := chain[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter})
+	// The midpoint keeps clear of the edges, where clock skew between the
+	// issuing times would flip the result.
+	at := from.Add(until.Sub(from) / 2)
+	chains, err := chain[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter, CurrentTime: at})
 	if err != nil || len(chains) == 0 || len(chains[0]) == 0 {
 		return nil, false
 	}
-	return chains[0][len(chains[0])-1], err == nil
+	root = chains[0][len(chains[0])-1]
+	_, nowErr := chain[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter})
+	return root, nowErr == nil
 }
 
 // IsSelfSignedRoot reports whether the last certificate of a chain is itself
