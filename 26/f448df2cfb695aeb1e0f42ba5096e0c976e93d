@@ -1,0 +1,50 @@
+AGENTS.md
+  h_6a4cc5cdf68def 26,223-225,446-449
+README.md
+  h_6a4cc5cdf68def 659,680,1247
+THREAT-MODEL.md
+  h_6a4cc5cdf68def 119,276,486,590
+go/cmd/safer-exec/crypto_report.go
+  h_6a4cc5cdf68def 170-177
+go/cmd/safer-exec/engine_darwin.go
+  h_6a4cc5cdf68def 101
+go/cmd/safer-exec/engine_linux.go
+  h_6a4cc5cdf68def 32-35,882-887,890,1570-1577,1580-1582,3063,3546-3556
+go/cmd/safer-exec/engine_windows.go
+  h_6a4cc5cdf68def 590-591,961
+go/cmd/safer-exec/main.go
+  h_6a4cc5cdf68def 188-198,210,219,225,230,248,257,263,268,286,308
+go/cmd/safer-exec/proxy.go
+  h_6a4cc5cdf68def 32,82-86,385-389,393-399,409-421,423,425,427-439,441-450,870-877,1078,1171-1177,1182,1203,1221,1229,1242-1252,1255,1258,1260,1264,1267,1281,1289,1316
+go/cmd/safer-exec/proxy_test.go
+  h_6a4cc5cdf68def 1436-1443,1446-1449,1452,1502-1520
+go/cmd/safer-exec/report.go
+  h_6a4cc5cdf68def 26-29,50-73,76-77,87-89,96-100,116-120,172-176
+go/cmd/safer-exec/report_test.go
+  h_6a4cc5cdf68def 204-225
+go/cmd/safer-exec/report_unix.go
+  h_6a4cc5cdf68def 45-47
+go/cmd/safer-exec/seccomp_hardening_test.go
+  h_6a4cc5cdf68def 121
+go/internal/tlsobserve/tlsobserve.go
+  h_6a4cc5cdf68def 933-943,952-961,964-967,971-973
+go/internal/tlsobserve/tlsobserve_test.go
+  h_6a4cc5cdf68def 300-309,314-315,335,340,345,1088-1121
+npm/src/index.js
+  h_6a4cc5cdf68def 2311,2529
+npm/src/runner.js
+  h_6a4cc5cdf68def 311-315,430-431,710-712,714
+tests/security.test.js
+  h_6a4cc5cdf68def 21,626-685
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "26f448df2cfb695aeb1e0f42ba5096e0c976e93d",
+  "prompts": {},
+  "humans": {
+    "h_6a4cc5cdf68def": {
+      "author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
