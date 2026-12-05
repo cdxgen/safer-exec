@@ -41,6 +41,17 @@ func TestMain(m *testing.M) {
 		for end := time.Now().Add(time.Duration(ms) * time.Millisecond); time.Now().Before(end); {
 		}
 		os.Exit(0)
+	case "burn":
+		// Spend ms of CPU time, not ms of wall-clock time: on a loaded or
+		// throttled runner a process gets only a share of each wall-clock
+		// second, so a timed spin can finish having used far less CPU than
+		// its duration. The loop reads the process's own CPU clock, with a
+		// wall-clock cap so a broken clock cannot hang the helper.
+		ms, _ := strconv.Atoi(os.Getenv("WINJOB_TEST_ARG"))
+		want := time.Duration(ms) * time.Millisecond
+		for cap := time.Now().Add(time.Minute); processCPU() < want && time.Now().Before(cap); {
+		}
+		os.Exit(0)
 	case "alloc":
 		// Commit memory with VirtualAlloc until the job refuses, then wait to
 		// be killed. (A Go heap allocation failure aborts the process, which
@@ -287,23 +298,37 @@ func TestCPURateLimitIsAccepted(t *testing.T) {
 	}
 }
 
-// Usage counts the CPU time of processes that have already exited.
+// processCPU is the CPU time (kernel and user) this process has used.
+func processCPU() time.Duration {
+	var creation, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(windows.CurrentProcess(), &creation, &exit, &kernel, &user); err != nil {
+		return 0
+	}
+	ticks := func(f windows.Filetime) uint64 { return uint64(f.HighDateTime)<<32 | uint64(f.LowDateTime) }
+	return time.Duration(ticks(kernel)+ticks(user)) * 100 // 100 ns units
+}
+
+// Usage counts the CPU time of processes that have already exited. The
+// helper burns a fixed amount of CPU time rather than running for a fixed
+// wall-clock time, which a busy runner can stretch without adding CPU use.
 func TestUsageCountsExitedProcesses(t *testing.T) {
 	j, err := New(Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer j.Close()
-	c := helper("spin", "300")
+	c := helper("burn", "300")
 	if err := j.Start(c); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Wait(); err != nil {
 		t.Fatal(err)
 	}
+	// The job counts the process's whole CPU time, startup included, so it is
+	// at least what the helper waited for.
 	cpu, _, err := j.Usage()
-	if err != nil || cpu < 150_000 {
-		t.Fatalf("usage cpu=%dµs err=%v, want at least 150ms", cpu, err)
+	if err != nil || cpu < 300_000 {
+		t.Fatalf("usage cpu=%dµs err=%v, want at least 300ms", cpu, err)
 	}
 	j.Close()
 	if _, _, err := j.Usage(); err == nil {

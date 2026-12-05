@@ -1086,6 +1086,7 @@ func TestEgressProxyFlushCountsOpenTunnels(t *testing.T) {
 	var hold atomic.Bool
 	hold.Store(true)
 	defer hold.Store(false)
+	var received atomic.Int64
 	go func() {
 		c, err := ln.Accept()
 		if err != nil {
@@ -1094,7 +1095,8 @@ func TestEgressProxyFlushCountsOpenTunnels(t *testing.T) {
 		defer c.Close()
 		buf := make([]byte, 32<<10)
 		for { // read at full speed, ignore EOF, never close: a server holding the tunnel open
-			_, err := c.Read(buf)
+			n, err := c.Read(buf)
+			received.Add(int64(n))
 			if err == io.EOF && hold.Load() {
 				time.Sleep(10 * time.Millisecond)
 				continue
@@ -1123,15 +1125,24 @@ func TestEgressProxyFlushCountsOpenTunnels(t *testing.T) {
 	if _, err := conn.Write(make([]byte, 2<<20)); err != nil {
 		t.Fatal(err)
 	}
-	// Wait until the proxy has forwarded the upload; the server only reads.
-	time.Sleep(500 * time.Millisecond)
+	// Wait until the proxy has forwarded the whole upload (the server only
+	// reads), so the tunnel's up-count is complete when the flush closes it.
+	// A fixed sleep guessed how long that takes and varied with the runner.
+	for deadline := time.Now().Add(30 * time.Second); received.Load() < 2<<20; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the server received %d of %d bytes", received.Load(), 2<<20)
+		}
+	}
 
 	old := os.Stderr
 	r, w, _ := os.Pipe()
 	os.Stderr = w
 	start := time.Now()
 	p.flushViolations()
-	if d := time.Since(start); d > time.Second {
+	// Draining takes milliseconds; a flush that waited on the held-open
+	// tunnel would sit at the 2 s cap, so 1.5 s separates the two with room
+	// for a loaded runner.
+	if d := time.Since(start); d > 1500*time.Millisecond {
 		t.Errorf("flush waited %s for a tunnel the server held open", d)
 	}
 	w.Close()
