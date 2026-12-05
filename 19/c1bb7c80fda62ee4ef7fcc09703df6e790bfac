@@ -1,0 +1,16 @@
+go/cmd/safer-exec/proxy_test.go
+  h_6a4cc5cdf68def 1089,1098-1099,1128-1135,1142-1145
+go/internal/winjob/job_windows_test.go
+  h_6a4cc5cdf68def 44-54,301-313,320,327-328,330-331
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "19c1bb7c80fda62ee4ef7fcc09703df6e790bfac",
+  "prompts": {},
+  "humans": {
+    "h_6a4cc5cdf68def": {
+      "author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
