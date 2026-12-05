@@ -34,8 +34,16 @@ let diagnostics = {};
 // E_NOTIMPL (0x80004001) or EPT_S_NOT_REGISTERED (0x800706D9). That is a
 // property of the runner, not a regression in the sandbox.
 function mxcCapabilityMissing(res) {
-  const stderr = res?.stderr ?? '';
-  return /MXC backend_error/.test(stderr) && /0x80004001|0x800706D9/.test(stderr);
+  const text = engineText(res);
+  return /MXC backend_error/.test(text) && /0x80004001|0x800706D9/.test(text);
+}
+
+// The engine's own warnings and errors travel as message records
+// (result.messages), apart from the command's stderr; the CLI forwards them
+// to stderr. This joins both so a test can look for engine text wherever a
+// run reports it.
+function engineText(res) {
+  return [res?.stderr ?? '', ...(res?.messages ?? []).map((m) => m.text)].join('\n');
 }
 
 // realpathSync.native expands 8.3 short names (a runner's TEMP is often
@@ -78,7 +86,7 @@ describe('Windows engine (MXC)', { skip: !isWindows && 'Windows only' }, () => {
     const dir = workDir();
     try {
       const ok = await new SaferExec().workingDir(dir).run('cmd.exe', ['/c', 'echo hello-from-mxc']);
-      strict.equal(ok.exitCode, 0, ok.stderr);
+      strict.equal(ok.exitCode, 0, engineText(ok));
       strict.match(ok.stdout, /hello-from-mxc/);
       const fail = await new SaferExec().workingDir(dir).run('cmd.exe', ['/c', 'exit 9']);
       strict.equal(fail.exitCode, 9);
@@ -98,7 +106,7 @@ describe('Windows engine (MXC)', { skip: !isWindows && 'Windows only' }, () => {
         .writePaths(dir)
         .enableDiff()
         .run('cmd.exe', ['/c', `echo data> "${target}"`]);
-      strict.equal(res.exitCode, 0, res.stderr);
+      strict.equal(res.exitCode, 0, engineText(res));
       strict.ok(existsSync(target));
       strict.ok(res.fsDiff?.added?.some((e) => e.path.toLowerCase() === target.toLowerCase()), JSON.stringify(res.fsDiff));
 
@@ -126,7 +134,7 @@ describe('Windows engine (MXC)', { skip: !isWindows && 'Windows only' }, () => {
       strict.notEqual(hidden.exitCode, 0);
       strict.doesNotMatch(hidden.stdout, /top-secret/);
       const granted = await new SaferExec().workingDir(dir).readPaths(data).run('cmd.exe', ['/c', `type "${secret}"`]);
-      strict.equal(granted.exitCode, 0, granted.stderr);
+      strict.equal(granted.exitCode, 0, engineText(granted));
       strict.match(granted.stdout, /top-secret/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -143,11 +151,11 @@ describe('Windows engine (MXC)', { skip: !isWindows && 'Windows only' }, () => {
       // failure below comes from the policy rather than the machine.
       const allowed = await new SaferExec().workingDir(dir).allowHosts('example.com').run('curl.exe', fetch());
       if (allowed.exitCode !== 0) {
-        return t.skip(`no internet access for the control request: ${allowed.stderr.trim()}`);
+        return t.skip(`no internet access for the control request: ${engineText(allowed).trim()}`);
       }
       const res = await new SaferExec().workingDir(dir).disableNetwork().run('curl.exe', fetch());
       // curl: 6 = could not resolve host, 7 = could not connect, 28 = timeout.
-      strict.ok([6, 7, 28].includes(res.exitCode), `exit ${res.exitCode}: ${res.stderr}`);
+      strict.ok([6, 7, 28].includes(res.exitCode), `exit ${res.exitCode}: ${engineText(res)}`);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -163,7 +171,7 @@ describe('Windows engine (MXC)', { skip: !isWindows && 'Windows only' }, () => {
         .traceExec()
         .enableAudit()
         .run('cmd.exe', ['/c', 'cmd.exe /c echo nested-child']);
-      if (mxcCapabilityMissing(res)) return t.skip(`MXC backend lacks the capability here: ${res.stderr}`);
+      if (mxcCapabilityMissing(res)) return t.skip(`MXC backend lacks the capability here: ${engineText(res)}`);
       strict.doesNotMatch(res.stdout, /nested-child/);
       strict.ok(res.auditLog.some((e) => e.type === 'process-exec'), JSON.stringify(res.auditLog));
       strict.ok(res.auditLog.some((e) => e.type === 'resource-limit'), JSON.stringify(res.auditLog));
@@ -184,8 +192,8 @@ describe('Windows engine (MXC)', { skip: !isWindows && 'Windows only' }, () => {
         .traceLibraries()
         .suppressLibLoadStderr(true)
         .run('cmd.exe', ['/c', 'ver']);
-      if (mxcCapabilityMissing(res)) return t.skip(`MXC backend lacks the capability here: ${res.stderr}`);
-      strict.equal(res.exitCode, 0, res.stderr);
+      if (mxcCapabilityMissing(res)) return t.skip(`MXC backend lacks the capability here: ${engineText(res)}`);
+      strict.equal(res.exitCode, 0, engineText(res));
       const libs = res.auditLog.filter((e) => e.type === 'lib-load').map((e) => e.target.toLowerCase());
       strict.ok(libs.some((p) => p.endsWith('\\system32\\ntdll.dll')), JSON.stringify(libs));
       strict.ok(!libs.some((p) => p.endsWith('\\cmd.exe') || p.endsWith('\\wxc-exec.exe')), JSON.stringify(libs));
@@ -212,8 +220,8 @@ describe('Windows engine (MXC)', { skip: !isWindows && 'Windows only' }, () => {
         ].join('\r\n'),
       );
       const res = await new SaferExec().workingDir(dir).writePaths(dir).enableAudit().enableDiff().run(script, []);
-      if (mxcCapabilityMissing(res)) return t.skip(`MXC backend lacks the capability here: ${res.stderr}`);
-      strict.equal(res.exitCode, 0, res.stderr);
+      if (mxcCapabilityMissing(res)) return t.skip(`MXC backend lacks the capability here: ${engineText(res)}`);
+      strict.equal(res.exitCode, 0, engineText(res));
       strict.ok(!res.auditLog.some((e) => String(e.target).toLowerCase().includes('forged')), JSON.stringify(res.auditLog));
       strict.ok(!JSON.stringify(res.fsDiff ?? {}).includes('forged'), JSON.stringify(res.fsDiff));
       strict.ok(res.fsDiff?.added?.some((e) => e.path.toLowerCase().endsWith('real.txt')), JSON.stringify(res.fsDiff));
@@ -235,7 +243,7 @@ describe('Windows engine (MXC)', { skip: !isWindows && 'Windows only' }, () => {
         .enableAudit()
         .run('curl.exe', ['-sS', '-m', '20', '-o', 'NUL', 'https://example.com/']);
       if (res.exitCode !== 0) {
-        return t.skip(`no internet access: ${res.stderr.trim()}`);
+        return t.skip(`no internet access: ${engineText(res).trim()}`);
       }
       const ciphers = res.crypto?.ciphers ?? [];
       strict.ok(
@@ -259,7 +267,7 @@ describe('Windows engine (MXC)', { skip: !isWindows && 'Windows only' }, () => {
       const script = join(dir, 'args.cmd');
       writeFileSync(script, '@echo off\r\necho ARG1=%1\r\necho ARG2=%2\r\n');
       const res = await new SaferExec().workingDir(dir).writePaths(dir).run(script, ['x&echo INJECTED', '%PATH%']);
-      strict.equal(res.exitCode, 0, res.stderr);
+      strict.equal(res.exitCode, 0, engineText(res));
       strict.doesNotMatch(res.stdout, /^INJECTED/m);
       strict.match(res.stdout, /ARG2="%PATH%"/);
     } finally {
@@ -277,7 +285,7 @@ describe('Windows engine (MXC)', { skip: !isWindows && 'Windows only' }, () => {
         .windowsBlockWin32k()
         .dumpProfile()
         .run('cmd.exe', ['/c', 'echo x']);
-      strict.equal(res.exitCode, 0, res.stderr);
+      strict.equal(res.exitCode, 0, engineText(res));
       const request = JSON.parse(res.profile);
       strict.equal(request.version, '1.0.0');
       strict.equal(request.containment, 'processcontainer');
@@ -294,7 +302,8 @@ describe('Windows engine (MXC)', { skip: !isWindows && 'Windows only' }, () => {
     try {
       const res = await new SaferExec().workingDir(dir).blockJIT().strict().run('cmd.exe', ['/c', 'echo x']);
       strict.notEqual(res.exitCode, 0);
-      strict.match(res.stderr, /not enforceable on Windows/);
+      strict.ok(res.messages?.some((m) => m.level === 'error' && /not enforceable on Windows/.test(m.text)), JSON.stringify(res.messages));
+      strict.doesNotMatch(res.stderr, /not enforceable on Windows/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -309,7 +318,7 @@ describe('Windows engine (MXC)', { skip: !isWindows && 'Windows only' }, () => {
       writeFileSync(policyFile, JSON.stringify({ writePaths: [dir], windowsBlockWin32k: true }));
       const inside = join(dir, 'cli.txt');
       const res = await runCli('--cwd', dir, '--policy-file', policyFile, '--', 'cmd.exe', '/c', `echo cli-ok& echo x> "${inside}"`);
-      strict.equal(res.exitCode, 0, res.stderr);
+      strict.equal(res.exitCode, 0, engineText(res));
       strict.match(res.stdout, /cli-ok/);
       strict.ok(existsSync(inside), 'the policy file write grant was not applied');
       // The policy file grants nothing else: its own directory stays closed.
