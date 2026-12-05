@@ -1,0 +1,14 @@
+npm/src/windows.test.js
+  h_6a4cc5cdf68def 37-46,89,109,137,154,158,174,195-196,223-224,246,270,288,305-306,321
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "289f86d3e1ef1a5ae593ba1d920c1996c68e79f0",
+  "prompts": {},
+  "humans": {
+    "h_6a4cc5cdf68def": {
+      "author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
