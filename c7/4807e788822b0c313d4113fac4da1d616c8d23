@@ -1,0 +1,18 @@
+go/cmd/safer-exec/main.go
+  h_6a4cc5cdf68def 45
+npm/package-lock.json
+  h_6a4cc5cdf68def 3,9,18-23
+npm/package.json
+  h_6a4cc5cdf68def 3,51-56
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c74807e788822b0c313d4113fac4da1d616c8d23",
+  "prompts": {},
+  "humans": {
+    "h_6a4cc5cdf68def": {
+      "author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
