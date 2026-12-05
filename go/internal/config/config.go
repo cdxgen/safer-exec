@@ -284,6 +284,18 @@ type ExecConfig struct {
 	// components for detected TLS ciphers, libraries, and crypto operations.
 	CBOMOutputPath string `json:"cbomOutputPath,omitempty"`
 
+	// FetchTLS13Chains, when true, has the engine make its own TLS handshake,
+	// after the command has finished, to each distinct target the egress proxy
+	// allowed and observed negotiating TLS 1.3 without a certificate chain
+	// (TLS 1.3 encrypts the Certificate message). The fetched chain is
+	// recorded with the fetched-tls source, because the server can present a
+	// different chain to a different ClientHello, and every presented and
+	// fetched chain is resolved against the system roots, whose anchor is
+	// recorded with the resolved-root source. One connection per target, a
+	// short timeout, never a denied target, nothing in learning mode. Needs
+	// ProxyEgress and TraceCrypto or CBOMOutputPath.
+	FetchTLS13Chains bool `json:"fetchTLS13Chains,omitempty"`
+
 	// CryptoProbeMode controls the depth of crypto tracing.
 	// "tls-only" (default) — capture only TLS cipher suites
 	// "operations" — also capture digest, encrypt, sign operations (higher overhead)
@@ -660,6 +672,11 @@ type CipherInfo struct {
 	// visible only up to TLS 1.2 (the observer cannot read the encrypted
 	// TLS 1.3 Certificate message).
 	Chain []CertChainEntry `json:"chain,omitempty"`
+	// ChainSource is how the recorded chain reached the report: "observed"
+	// from the tunnel's cleartext (TLS 1.2 and earlier), "fetched" from the
+	// engine's own post-run handshake (TLS 1.3). Empty when there is no
+	// chain.
+	ChainSource string `json:"chainSource,omitempty"`
 	// Source is how the cipher was observed: "ebpf_uprobe" or "proxy".
 	Source string `json:"source,omitempty"`
 }
@@ -707,6 +724,12 @@ type CertChainEntry struct {
 	IsCA                 bool `json:"isCA,omitempty"`
 	SelfSigned           bool `json:"selfSigned,omitempty"`
 	SelfSignedUnverified bool `json:"selfSignedUnverified,omitempty"`
+	// Source is how the certificate reached the report: empty (presented
+	// over an observed tunnel), "fetched-tls" (presented to the engine's own
+	// handshake) or "resolved-root" (a system trust anchor the chain resolves
+	// to that the server did not send). The CBOM records it as the
+	// cdx:crypto:sourceType property.
+	Source string `json:"source,omitempty"`
 }
 
 // CryptoOperation describes a single cryptographic operation observed via

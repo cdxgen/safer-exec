@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"syscall"
 )
 
@@ -19,4 +20,30 @@ func reportFile(fd int) (*os.File, error) {
 	syscall.CloseOnExec(fd)
 	protectReportFd()
 	return os.NewFile(uintptr(fd), "report"), nil
+}
+
+// adoptReportFd takes over the report channel an outer engine passed in
+// SAFER_EXEC_REPORT_FD (the Linux inner processes: --init, --init-reduced and
+// --init-dryrun). The fd is marked close-on-exec, so the sandboxed target
+// execs without it, as with the audit pipe. The inner process sends no
+// {"report": 1} opener: the outer engine already announced the channel.
+func adoptReportFd() {
+	v := os.Getenv("SAFER_EXEC_REPORT_FD")
+	os.Unsetenv("SAFER_EXEC_REPORT_FD")
+	if v == "" || reportOut != nil {
+		return
+	}
+	fd, err := strconv.Atoi(v)
+	if err != nil || fd < 3 {
+		return
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return
+	}
+	syscall.CloseOnExec(fd)
+	// Same second line of defense as the outer engine: a non-dumpable
+	// process hands its /proc entries and its descriptors to root.
+	protectReportFd()
+	reportOut = os.NewFile(uintptr(fd), "report")
 }

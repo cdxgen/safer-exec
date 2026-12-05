@@ -130,7 +130,9 @@ func main() {
 		if exitErr, ok := runErr.(*ExitError); ok {
 			os.Exit(exitErr.Code)
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: %v\n", runErr)
+		// The run's terminal error is a message record, not a stderr line the
+		// workload could have written itself.
+		errorf("%v", runErr)
 		os.Exit(1)
 	}
 }
@@ -154,7 +156,7 @@ func checkSensitiveEnv(env map[string]string) {
 	}
 	if len(detected) > 0 {
 		sort.Strings(detected)
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: sensitive environment variables detected: %s\n", strings.Join(detected, ", "))
+		warnf("sensitive environment variables detected: %s", strings.Join(detected, ", "))
 	}
 }
 
@@ -183,17 +185,29 @@ func readConfig() (config.ExecConfig, error) {
 	return cfg, nil
 }
 
+// reportInitFailure reports how an inner process ended as a message record.
+// A target's non-zero exit is information (its code is the run's result); any
+// other failure is an engine error.
+func reportInitFailure(stage string, err error) {
+	if _, ok := err.(*ExitError); ok {
+		infof("%s: %v", stage, err)
+		return
+	}
+	errorf("%s: %v", stage, err)
+}
+
 // initMain is called when the binary re-executes itself with --init.
 // It reads config from the SAFER_EXEC_CONFIG_PATH environment variable
 // (or SAFER_EXEC_CONFIG as fallback), sets up namespaces, and executes
 // the target command.
 func initMain() {
+	adoptReportFd()
 	cfgPath := os.Getenv("SAFER_EXEC_CONFIG_PATH")
 	var cfgJSON string
 	if cfgPath != "" {
 		data, err := os.ReadFile(cfgPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: init config read: %v\n", err)
+			errorf("init config read: %v", err)
 			os.Exit(1)
 		}
 		cfgJSON = string(data)
@@ -202,18 +216,18 @@ func initMain() {
 		cfgJSON = os.Getenv("SAFER_EXEC_CONFIG")
 	}
 	if cfgJSON == "" {
-		fmt.Fprintln(os.Stderr, "safer-exec: init config not set")
+		errorf("init config not set")
 		os.Exit(1)
 	}
 
 	var cfg config.ExecConfig
 	if err := json.Unmarshal([]byte(cfgJSON), &cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: init config parse: %v\n", err)
+		errorf("init config parse: %v", err)
 		os.Exit(1)
 	}
 
 	if err := runInit(cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: init: %v\n", err)
+		reportInitFailure("init", err)
 		if exitErr, ok := err.(*ExitError); ok {
 			os.Exit(exitErr.Code)
 		}
@@ -225,12 +239,13 @@ func initMain() {
 // It applies only seccomp-bpf and Landlock (no namespace or filesystem isolation)
 // and executes the target command directly.
 func initReducedMain() {
+	adoptReportFd()
 	cfgPath := os.Getenv("SAFER_EXEC_CONFIG_PATH")
 	var cfgJSON string
 	if cfgPath != "" {
 		data, err := os.ReadFile(cfgPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: init-reduced config read: %v\n", err)
+			errorf("init-reduced config read: %v", err)
 			os.Exit(1)
 		}
 		cfgJSON = string(data)
@@ -239,18 +254,18 @@ func initReducedMain() {
 		cfgJSON = os.Getenv("SAFER_EXEC_CONFIG")
 	}
 	if cfgJSON == "" {
-		fmt.Fprintln(os.Stderr, "safer-exec: init-reduced config not set")
+		errorf("init-reduced config not set")
 		os.Exit(1)
 	}
 
 	var cfg config.ExecConfig
 	if err := json.Unmarshal([]byte(cfgJSON), &cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: init-reduced config parse: %v\n", err)
+		errorf("init-reduced config parse: %v", err)
 		os.Exit(1)
 	}
 
 	if err := runInitReduced(cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: init-reduced: %v\n", err)
+		reportInitFailure("init-reduced", err)
 		if exitErr, ok := err.(*ExitError); ok {
 			os.Exit(exitErr.Code)
 		}
@@ -260,6 +275,7 @@ func initReducedMain() {
 
 // initDryRunMain is called when the binary re-executes itself with --init-dryrun.
 func initDryRunMain() {
+	adoptReportFd()
 	configData := os.Getenv("SAFER_EXEC_CONFIG")
 	if configData == "" {
 		data, _ := io.ReadAll(os.Stdin)
@@ -267,7 +283,7 @@ func initDryRunMain() {
 	}
 	var cfg config.ExecConfig
 	if err := json.Unmarshal([]byte(configData), &cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: init-dryrun config parse: %v\n", err)
+		errorf("init-dryrun config parse: %v", err)
 		os.Exit(1)
 	}
 
@@ -289,7 +305,7 @@ func initDryRunMain() {
 
 	// Run with reduced isolation (seccomp + Landlock deny-all)
 	if err := runInitReduced(cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: init-dryrun: %v\n", err)
+		errorf("init-dryrun: %v", err)
 		os.Exit(1)
 	}
 	os.Exit(0)

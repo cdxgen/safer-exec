@@ -118,7 +118,7 @@ func TestSeccomp_X32Rejected(t *testing.T) {
 
 func TestSeccomp_DefaultBlocklist(t *testing.T) {
 	prog := buildSeccompProgram(config.ExecConfig{})
-	for _, nr := range []uintptr{syscall.SYS_PTRACE, syscall.SYS_MOUNT, syscall.SYS_UNSHARE, syscall.SYS_PIVOT_ROOT, syscall.SYS_SETUID, syscall.SYS_CHROOT} {
+	for _, nr := range []uintptr{syscall.SYS_PTRACE, sysPIDFD_GETFD, syscall.SYS_MOUNT, syscall.SYS_UNSHARE, syscall.SYS_PIVOT_ROOT, syscall.SYS_SETUID, syscall.SYS_CHROOT} {
 		if got := evalSeccomp(t, prog, seccompAuditArch, uint32(nr), [6]uint64{}); got != resErrno(syscall.EPERM) {
 			t.Fatalf("blocked syscall %d: got %#x, want EPERM", nr, uint32(got))
 		}

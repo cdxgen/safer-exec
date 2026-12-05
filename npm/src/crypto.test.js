@@ -46,6 +46,26 @@ describe('SaferExec crypto tracing API', () => {
     });
   });
 
+  describe('fetchTLS13Chains()', () => {
+    it('should set _fetchTLS13Chains to true', () => {
+      const exec = new SaferExec();
+      exec.fetchTLS13Chains();
+      strict.equal(exec._fetchTLS13Chains, true);
+    });
+
+    it('should default to false', () => {
+      const exec = new SaferExec();
+      strict.equal(exec._fetchTLS13Chains, false);
+    });
+
+    it('should return this for chaining', () => {
+      const exec = new SaferExec();
+      const result = exec.fetchTLS13Chains();
+      strict.equal(result, exec);
+    });
+
+  });
+
   describe('cryptoProbeMode()', () => {
     it('should set mode to "operations"', () => {
       const exec = new SaferExec();

@@ -8,12 +8,13 @@
  * The sandboxed command writes to the same stdout and stderr as the engine,
  * so nothing parsed from those streams can be trusted: a command could print
  * a line that looks like an audit entry or a `FSDIFF:` result. The engine
- * therefore sends its audit entries and structured results (fsDiff,
- * learnedPolicy, crypto, dryRun, profile) over a separate pipe, stdio[3],
+ * therefore sends its audit entries, structured results (fsDiff, learnedPolicy,
+ * crypto, dryRun, profile) and its own messages over a separate pipe, stdio[3],
  * named in `config.reportFd`, which the command never inherits. Each line on
- * it is one JSON object: `{"audit": {...}}` or `{"result": "FSDIFF", "data": ...}`.
- * stdout and stderr carry only the command's output and the engine's own
- * `safer-exec:` messages, and are passed through untouched.
+ * it is one JSON object: `{"audit": {...}}`, `{"result": "FSDIFF", "data": ...}`
+ * or `{"message": {"level": "warning", "text": "..."}}`. stdout and stderr
+ * carry only the command's output and are passed through untouched: any
+ * `safer-exec:` line found there after a run was written by the command.
  *
  * `parseStructuredOutput`, `readStructuredFile` and `parseAuditLog` read the
  * older stdout/stderr/file protocol, which the engine still uses when it is
@@ -235,15 +236,17 @@ export const REPORT_FD = 3;
 
 /**
  * Reads the engine's report channel: newline-delimited JSON objects that are
- * either an audit entry (`{"audit": {...}}`) or a structured result
- * (`{"result": "FSDIFF", "data": ...}`). Malformed lines are ignored; when a
- * result arrives more than once the last one wins.
+ * an audit entry (`{"audit": {...}}`), a structured result
+ * (`{"result": "FSDIFF", "data": ...}`) or an engine message
+ * (`{"message": {"level": "warning", "text": "..."}}`). Malformed lines are
+ * ignored; when a result arrives more than once the last one wins.
  *
- * @param {(entry: object) => void} onAudit - Called for each audit entry
- * @returns {{ push: (chunk: Buffer|string) => void, end: () => void, results: { fsDiff: object|null, learnedPolicy: object|null, crypto: object|null, dryRun: object|null, profile: string|null } }}
+ * @param {(entry: object) => void} [onAudit] - Called for each audit entry
+ * @param {{ onMessage?: (message: { level: string, text: string }) => void }} [handlers] - Optional message callback
+ * @returns {{ push: (chunk: Buffer|string) => void, end: () => void, results: { fsDiff: object|null, learnedPolicy: object|null, crypto: object|null, dryRun: object|null, profile: string|null, messages: {level: string, text: string}[] } }}
  */
-export function createReportParser(onAudit) {
-  const results = { fsDiff: null, learnedPolicy: null, crypto: null, dryRun: null, profile: null };
+export function createReportParser(onAudit, handlers = {}) {
+  const results = { fsDiff: null, learnedPolicy: null, crypto: null, dryRun: null, profile: null, messages: [] };
   const state = { opened: false };
   const keys = { FSDIFF: 'fsDiff', LEARNED: 'learnedPolicy', CRYPTO: 'crypto', DRYRUN: 'dryRun' };
   let buffer = '';
@@ -265,6 +268,13 @@ export function createReportParser(onAudit) {
     } else if (msg.audit !== undefined) {
       if (isValidAuditEntry(msg.audit)) {
         onAudit(msg.audit);
+      }
+    } else if (msg.message !== undefined && typeof msg.message === 'object' &&
+               typeof msg.message.level === 'string' && typeof msg.message.text === 'string') {
+      const message = { level: msg.message.level, text: msg.message.text };
+      results.messages.push(message);
+      if (handlers.onMessage) {
+        handlers.onMessage(message);
       }
     } else if (msg.result === 'PROFILE') {
       results.profile = typeof msg.data === 'string' ? msg.data : JSON.stringify(msg.data);
@@ -298,9 +308,25 @@ export function createReportParser(onAudit) {
  * engine binary older than this package prints its results to stdout and
  * stderr, where they are no longer read.
  */
-const REPORT_MISSING =
-  'safer-exec: warning: the engine did not open its report channel, so audit entries and results are unavailable; ' +
-  'is safer-exec-rt older than @cdxgen/safer-exec?\n';
+const REPORT_MISSING = {
+  level: 'warning',
+  text: 'the engine did not open its report channel, so audit entries and results are unavailable; ' +
+    'is safer-exec-rt older than @cdxgen/safer-exec?',
+};
+
+/**
+ * Renders one engine message in the shape the engine prints when no report
+ * channel carries it, so piped (CLI) runs show the same text they always did.
+ *
+ * @param {{ level: string, text: string }} message - A message record
+ * @returns {string} The line to display, newline included
+ */
+export function messageText(message) {
+  if (message.level === 'warning') {
+    return `safer-exec: warning: ${message.text}\n`;
+  }
+  return `safer-exec: ${message.text}\n`;
+}
 
 /**
  * Resolves once the report channel has been read to its end, or right away
@@ -401,16 +427,20 @@ export async function run(config, options = {}) {
   });
   await reportDone;
   if (!report.opened) {
-    chunks.stderr.push(Buffer.from(REPORT_MISSING));
+    // A message record, not a stderr line: stderr carries only the command's output.
+    report.results.messages.push({ ...REPORT_MISSING });
   }
 
-  const { fsDiff, learnedPolicy, crypto, dryRun, profile } = report.results;
+  const { fsDiff, learnedPolicy, crypto, dryRun, profile, messages } = report.results;
   return {
     stdout: Buffer.concat(chunks.stdout).toString('utf-8'),
     stderr: Buffer.concat(chunks.stderr).toString('utf-8'),
     exitCode: status ?? 1,
     auditLog: options.enableAudit ? auditLog : null,
     timedOut,
+    // The engine's own warnings and errors. The command can print look-alike
+    // `safer-exec:` lines to stderr; these records are the trusted ones.
+    ...(messages.length > 0 && { messages }),
     ...(fsDiff !== null && { fsDiff }),
     ...(learnedPolicy !== null && { learnedPolicy }),
     ...(crypto !== null && { crypto }),
@@ -593,9 +623,11 @@ export function readStructuredFile(filePath) {
  * Run a command through the Go binary, piping stdout/stderr directly
  * to the parent process in real-time. Used by the CLI for live output.
  *
- * stdout and stderr are forwarded raw as they arrive. Audit entries and
- * structured results come over the report channel; audit entries are also
- * written to the stderr stream unless `suppressLibLoadStderr` is set.
+ * stdout and stderr are forwarded raw as they arrive. Audit entries, engine
+ * messages and structured results come over the report channel; audit entries
+ * are also written to the stderr stream unless `suppressLibLoadStderr` is set,
+ * and messages as the `safer-exec:` lines the engine printed there before the
+ * report channel carried them.
  *
  * @param {object} config - The exec config (ExecConfig)
  * @param {object} [options] - Runner options
@@ -606,7 +638,7 @@ export function readStructuredFile(filePath) {
  * @param {boolean} [options.enableAudit=false] - Collect audit entries
  * @param {boolean} [options.suppressLibLoadStderr=false] - Keep audit entries out of the stderr stream
  * @param {(entry: object) => void} [options.onAudit] - Called for each audit entry as it arrives
- * @returns {Promise<{ exitCode: number, timedOut: boolean, fsDiff: object|null, learnedPolicy: object|null, crypto: object|null, dryRun: object|null, profile: string|null, auditLog: object[]|null }>}
+ * @returns {Promise<{ exitCode: number, timedOut: boolean, fsDiff: object|null, learnedPolicy: object|null, crypto: object|null, dryRun: object|null, profile: string|null, messages: {level: string, text: string}[], auditLog: object[]|null }>}
  */
 export async function runPipe(config, options = {}) {
   const binaryPath = requireBinaryPath(options.binaryPath);
@@ -648,6 +680,12 @@ export async function runPipe(config, options = {}) {
     if (!options.suppressLibLoadStderr && errStream) {
       errStream.write(JSON.stringify(entry) + '\n');
     }
+  }, {
+    onMessage: (message) => {
+      if (errStream) {
+        errStream.write(messageText(message));
+      }
+    },
   });
   const reportDone = readReport(child.stdio[REPORT_FD], report);
 
@@ -669,11 +707,14 @@ export async function runPipe(config, options = {}) {
     });
   });
   await reportDone;
+  if (!report.opened) {
+    report.results.messages.push({ ...REPORT_MISSING });
+  }
   if (!report.opened && errStream) {
-    errStream.write(REPORT_MISSING);
+    errStream.write(messageText(REPORT_MISSING));
   }
 
-  const { fsDiff, learnedPolicy, crypto, dryRun, profile } = report.results;
+  const { fsDiff, learnedPolicy, crypto, dryRun, profile, messages } = report.results;
   return {
     exitCode: code ?? 1,
     timedOut,
@@ -682,6 +723,7 @@ export async function runPipe(config, options = {}) {
     crypto,
     dryRun,
     profile,
+    messages,
     auditLog: options.enableAudit ? auditLog : null,
   };
 }

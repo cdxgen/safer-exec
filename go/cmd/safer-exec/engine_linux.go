@@ -29,6 +29,10 @@ import (
 
 const cgroupV2Root = "/sys/fs/cgroup"
 
+// sysPIDFD_GETFD copies a descriptor out of another process, as ptrace and
+// kcmp can. It is 438 on every architecture (the unified syscall table).
+const sysPIDFD_GETFD = 438
+
 const (
 	sysKCMP        = sysKCMP_unified
 	sysSYSCALL     = sysSYSCALL_unified
@@ -205,9 +209,12 @@ func run(cfg config.ExecConfig) error {
 	var proxy *egressProxy
 	if cfg.ProxyEgress {
 		if cfg.DisableNetwork {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: proxy egress requires a shared network namespace; skipping (network namespace isolation is stronger)\n")
+			warnf("proxy egress requires a shared network namespace; skipping (network namespace isolation is stronger)")
+			if cfg.FetchTLS13Chains {
+				warnf("fetch-tls13-chains: chains are fetched for targets the egress proxy observed; network namespace isolation leaves no proxy to observe them")
+			}
 		} else if p, pErr := startEgressProxy(cfg); pErr != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: egress proxy unavailable (%v); continuing with Landlock port confinement only\n", pErr)
+			warnf("egress proxy unavailable (%v); continuing with Landlock port confinement only", pErr)
 		} else {
 			proxy = p
 			defer p.Close()
@@ -226,10 +233,10 @@ func run(cfg config.ExecConfig) error {
 			// HTTP(S)_PROXY can connect straight out — the proxy degrades to
 			// advisory. Say so rather than letting the stronger claim stand.
 			if len(cfg.AllowPorts) > 0 {
-				fmt.Fprintf(os.Stderr, "safer-exec: warning: --proxy-egress combined with explicit allowed ports (%v) does not pin hostnames: Landlock still permits direct connections on those ports, so a client that ignores HTTP(S)_PROXY bypasses the allowlist. Drop the port allowlist for enforcing egress control.\n", cfg.AllowPorts)
+				warnf("--proxy-egress combined with explicit allowed ports (%v) does not pin hostnames: Landlock still permits direct connections on those ports, so a client that ignores HTTP(S)_PROXY bypasses the allowlist. Drop the port allowlist for enforcing egress control.", cfg.AllowPorts)
 			}
 			cfg.AllowPorts = append(cfg.AllowPorts, p.port)
-			fmt.Fprintf(os.Stderr, "safer-exec: egress proxy listening on 127.0.0.1:%d; HTTP(S)_PROXY injected and hostname allowlist enforced at CONNECT time\n", p.port)
+			infof("egress proxy listening on 127.0.0.1:%d; HTTP(S)_PROXY injected and hostname allowlist enforced at CONNECT time", p.port)
 		}
 	}
 
@@ -280,6 +287,7 @@ func run(cfg config.ExecConfig) error {
 			cryptoResult = buildCryptoResult(httpTracer, httpEvents)
 		}
 		if proxy != nil {
+			proxy.fetchMissingChains(cfg)
 			cryptoResult = withProxyCiphers(cryptoResult, "linux", proxy)
 		}
 		emitCryptoResult(cfg, cryptoResult)
@@ -306,7 +314,7 @@ func run(cfg config.ExecConfig) error {
 			// Enable crypto tracing if requested
 			if cfg.TraceCrypto {
 				if err3 := httpTracer.EnableCryptoTracing(); err3 != nil {
-					fmt.Fprintf(os.Stderr, "safer-exec: warning: crypto-trace: %v\n", err3)
+					warnf("crypto-trace: %v", err3)
 				} else {
 					// Cipher probes run against all PIDs so they fire before we
 					// know the child PID; bypass the per-PID filter here.
@@ -375,7 +383,7 @@ func run(cfg config.ExecConfig) error {
 				_ = httpTracer.AttachGoTLS(p)
 			}
 		} else {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: http-trace: %v\n", err2)
+			warnf("http-trace: %v", err2)
 		}
 	}
 
@@ -395,7 +403,7 @@ func run(cfg config.ExecConfig) error {
 			}
 			return fmt.Errorf("user namespaces unavailable")
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: user namespaces unavailable — running with reduced isolation (seccomp + landlock only; no filesystem, PID, or network namespace isolation). Install the safer-exec AppArmor profile for full isolation. See README for details.\n")
+		warnf("user namespaces unavailable — running with reduced isolation (seccomp + landlock only; no filesystem, PID, or network namespace isolation). Install the safer-exec AppArmor profile for full isolation. See README for details.")
 		return reduced()
 	}
 
@@ -434,6 +442,7 @@ func run(cfg config.ExecConfig) error {
 	libPipe.attach(cmd)
 	defer libPipe.finish()
 	cgWatch, egress := attachDetections(cfg, cmd, proxy)
+	attachReportToInner(cmd)
 
 	if cfg.WorkingDir != "" {
 		cmd.Dir = cfg.WorkingDir
@@ -545,7 +554,7 @@ func run(cfg config.ExecConfig) error {
 				// This can happen on systems where user+mount namespaces block exec
 				// (e.g. OrbStack VMs, certain container runtimes). Fall back to
 				// reduced isolation mode instead of failing.
-				fmt.Fprintf(os.Stderr, "safer-exec: warning: unshare namespace exec failed (exit %d) — falling back to reduced isolation mode\n", code)
+				warnf("unshare namespace exec failed (exit %d) — falling back to reduced isolation mode", code)
 				// Clean up the audit pipe created for this attempt; runReduced creates its own.
 				if auditR != nil {
 					auditR.Close()
@@ -562,7 +571,7 @@ func run(cfg config.ExecConfig) error {
 			}
 			closeHTTPTracer()
 			if code == -1 {
-				fmt.Fprintf(os.Stderr, "safer-exec: process killed by signal: %v\n", exitErr.ProcessState.String())
+				infof("process killed by signal: %v", exitErr.ProcessState.String())
 			}
 			return &ExitError{Code: code}
 		}
@@ -591,7 +600,7 @@ func run(cfg config.ExecConfig) error {
 				e.Blocked = true
 				targetURL := e.Protocol + "://" + e.Host + e.Path
 				logAuditEntry("url-violation", targetURL)
-				fmt.Fprintf(os.Stderr, "safer-exec: url-violation: %s %s://%s%s (pid %d) — no matching AllowURLRule\n",
+				infof("url-violation: %s %s://%s%s (pid %d) — no matching AllowURLRule",
 					e.Method, e.Protocol, e.Host, e.Path, e.PID)
 			}
 		}
@@ -601,7 +610,7 @@ func run(cfg config.ExecConfig) error {
 	if cfg.EnableLearn && len(httpEvents) > 0 {
 		// Ensure learner gets http events as file access events
 		for _, e := range httpEvents {
-			fmt.Fprintf(os.Stderr, "safer-exec: learn: http-request: %s %s\n", e.Method, e.Host+e.Path)
+			infof("learn: http-request: %s %s", e.Method, e.Host+e.Path)
 		}
 	}
 
@@ -737,7 +746,7 @@ func runLearn(cfg config.ExecConfig) error {
 			// Enable crypto tracing if requested
 			if cfg.TraceCrypto {
 				if err2 := httpTracer.EnableCryptoTracing(); err2 != nil {
-					fmt.Fprintf(os.Stderr, "safer-exec: warning: crypto-trace: %v\n", err2)
+					warnf("crypto-trace: %v", err2)
 				}
 			}
 
@@ -763,7 +772,7 @@ func runLearn(cfg config.ExecConfig) error {
 				}
 			}()
 		} else {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: http-trace unavailable: %v\n", err)
+			warnf("http-trace unavailable: %v", err)
 		}
 	}
 
@@ -784,7 +793,7 @@ func runLearn(cfg config.ExecConfig) error {
 	policy = config.OverlayExecConfigToPolicy(cfg, policy)
 	if cfg.PolicyFilePath != "" {
 		if err := config.WritePolicyFile(cfg.PolicyFilePath, policy); err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: write merged policy file: %v\n", err)
+			warnf("write merged policy file: %v", err)
 		}
 	}
 
@@ -840,7 +849,7 @@ func runDryRun(cfg config.ExecConfig) error {
 		}
 	}
 	if stracePath == "" {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: strace unavailable — dry-run cannot capture attempted operations; reporting an empty report (install strace or relax ptrace_scope)\n")
+		warnf("strace unavailable — dry-run cannot capture attempted operations; reporting an empty report (install strace or relax ptrace_scope)")
 	}
 
 	// Run self with --init-dryrun (applies Landlock deny-all + seccomp)
@@ -868,9 +877,17 @@ func runDryRun(cfg config.ExecConfig) error {
 		cmd.Env = append(cmd.Env, "SAFER_EXEC_AUDIT_FD=3")
 		defer w.Close()
 	}
+	// The dry-run child reports its own setup problems over the report
+	// channel too; the DRYRUN result itself is written by this process.
+	// Under strace the descriptor would stay open in the tracer, a process
+	// the traced workload can reach, so the child then goes without it and
+	// its messages take the legacy stderr form.
+	if stracePath == "" {
+		attachReportToInner(cmd)
+	}
 
 	if err := cmd.Start(); err == nil {
-		if len(cmd.ExtraFiles) > 0 {
+		if auditR != nil {
 			cmd.ExtraFiles[0].Close()
 		}
 		_ = cmd.Wait() // ignore real exit code
@@ -1042,7 +1059,7 @@ func deduplicateHTTPAccess(entries []config.HTTPAccessEntry) []config.HTTPAccess
 func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *egressProxy, httpTracer httptrace.Tracer, httpEvents *[]config.HTTPAccessEntry, stopPIDRefresh *chan struct{}) error {
 	// Filesystem diffing requires OverlayFS (mount namespace). Skip and warn.
 	if cfg.EnableDiff {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: --diff requires mount namespace isolation; skipped in reduced isolation mode\n")
+		warnf("--diff requires mount namespace isolation; skipped in reduced isolation mode")
 	}
 
 	// Provision the library-tracing helper directory here in the parent, which
@@ -1089,6 +1106,7 @@ func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *e
 	libPipe.attach(cmd)
 	defer libPipe.finish()
 	cgWatch, egress := attachDetections(cfg, cmd, proxy)
+	attachReportToInner(cmd)
 
 	if cfg.WorkingDir != "" {
 		cmd.Dir = cfg.WorkingDir
@@ -1190,7 +1208,7 @@ func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *e
 				return nil
 			}
 			if code == -1 {
-				fmt.Fprintf(os.Stderr, "safer-exec: process killed by signal: %v\n", exitErr.ProcessState.String())
+				infof("process killed by signal: %v", exitErr.ProcessState.String())
 			}
 			return &ExitError{Code: code}
 		}
@@ -1235,28 +1253,28 @@ func runInitReduced(cfg config.ExecConfig) error {
 		if cfg.Strict {
 			return fmt.Errorf("landlock network: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: landlock network: %v\n", err)
+		warnf("landlock network: %v", err)
 	}
 
 	if err := applyLandlockFilesystem(cfg); err != nil {
 		if cfg.Strict {
 			return fmt.Errorf("landlock filesystem: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: landlock filesystem: %v\n", err)
+		warnf("landlock filesystem: %v", err)
 	}
 
 	if err := applyLandlockScoped(cfg); err != nil {
 		if cfg.Strict {
 			return fmt.Errorf("landlock scoped: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: landlock scoped: %v\n", err)
+		warnf("landlock scoped: %v", err)
 	}
 
 	if err := applySeccomp(cfg); err != nil {
 		if cfg.Strict {
 			return fmt.Errorf("seccomp: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: seccomp: %v\n", err)
+		warnf("seccomp: %v", err)
 	}
 
 	if cfg.TraceExec && cfg.EnableAudit {
@@ -1284,7 +1302,7 @@ func newLibLoadPipe(cfg config.ExecConfig) *libLoadPipe {
 	}
 	r, w, err := os.Pipe()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: trace-libraries: lib-load pipe: %v\n", err)
+		warnf("trace-libraries: lib-load pipe: %v", err)
 		return nil
 	}
 	return &libLoadPipe{r: r, w: w}
@@ -1419,13 +1437,13 @@ func runInit(cfg config.ExecConfig) error {
 		uidMapping := fmt.Sprintf("0 %d 1", uid)
 		gidMapping := fmt.Sprintf("0 %d 1", gid)
 		if err := os.WriteFile("/proc/self/uid_map", []byte(uidMapping), 0); err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: uid_map: %v\n", err)
+			warnf("uid_map: %v", err)
 		}
 		if err := os.WriteFile("/proc/self/setgroups", []byte("deny"), 0); err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: setgroups deny: %v\n", err)
+			warnf("setgroups deny: %v", err)
 		}
 		if err := os.WriteFile("/proc/self/gid_map", []byte(gidMapping), 0); err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: gid_map: %v\n", err)
+			warnf("gid_map: %v", err)
 		}
 	}
 
@@ -1449,7 +1467,7 @@ func runInit(cfg config.ExecConfig) error {
 				}()
 			} else {
 				os.Remove(auditMountPath)
-				fmt.Fprintf(os.Stderr, "safer-exec: warning: could not mount audit helper tmpfs: %v\n", mountErr)
+				warnf("could not mount audit helper tmpfs: %v", mountErr)
 			}
 		}
 	}
@@ -1463,28 +1481,28 @@ func runInit(cfg config.ExecConfig) error {
 		if cfg.Strict {
 			return fmt.Errorf("landlock network: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: landlock network: %v\n", err)
+		warnf("landlock network: %v", err)
 	}
 
 	if err := applyLandlockFilesystem(cfg); err != nil {
 		if cfg.Strict {
 			return fmt.Errorf("landlock filesystem: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: landlock filesystem: %v\n", err)
+		warnf("landlock filesystem: %v", err)
 	}
 
 	if err := applyLandlockScoped(cfg); err != nil {
 		if cfg.Strict {
 			return fmt.Errorf("landlock scoped: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: landlock scoped: %v\n", err)
+		warnf("landlock scoped: %v", err)
 	}
 
 	if err := applySeccomp(cfg); err != nil {
 		if cfg.Strict {
 			return fmt.Errorf("seccomp: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: seccomp: %v\n", err)
+		warnf("seccomp: %v", err)
 	}
 
 	// Emit synthetic audit entry for traceExec because seccomp SIGSYS
@@ -1506,7 +1524,7 @@ func runInit(cfg config.ExecConfig) error {
 		if cfg.Strict {
 			return lockErr
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: file lock: %v\n", lockErr)
+		warnf("file lock: %v", lockErr)
 	}
 	defer releaseFileLocks(locks)
 
@@ -1542,15 +1560,25 @@ func runWithReaper(cfg config.ExecConfig) int {
 	// construction) happen safely. Only raw syscalls are used post-fork.
 	cmdPath, argv, env, prepCleanup, prepErr := prepareExecEnv(cfg)
 	if prepErr != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: exec prep: %v\n", prepErr)
+		infof("exec prep: %v", prepErr)
 		_ = execCommand(cfg)
 		return 1
 	}
 	defer prepCleanup()
 	workingDir := cfg.WorkingDir
 
+	// The reaper outlives the setup and shares the PID namespace with the
+	// workload, so it must not keep the report channel: a workload could copy
+	// it out of PID 1 (pidfd_getfd, /proc/1/fd) and forge records. Seal it
+	// before the fork, so neither the target nor a window after the fork
+	// ever sees it; nothing is reported once the reaper is waiting.
+	sealReport()
+	sealAuditFd()
+
 	pid, _, errno := syscall.RawSyscall(syscall.SYS_CLONE, uintptr(syscall.SIGCHLD), 0, 0)
 	if errno != 0 {
+		// No workload runs yet, so this stderr line is the engine's own; the
+		// channel is already sealed.
 		fmt.Fprintf(os.Stderr, "safer-exec: fork failed: %v; falling back to direct exec\n", errno)
 		_ = execCommand(cfg)
 		return 1
@@ -1611,7 +1639,7 @@ func provisionAuditHelperDir(cfg *config.ExecConfig) func() {
 	}
 	dir, err := os.MkdirTemp("", "safer-exec-ld-audit-*")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: trace-libraries: could not create helper temp dir (continuing without library tracing): %v\n", err)
+		warnf("trace-libraries: could not create helper temp dir (continuing without library tracing): %v", err)
 		return noop
 	}
 	cfg.TraceTempDir = dir
@@ -1644,7 +1672,7 @@ func prepareExecEnv(cfg config.ExecConfig) (cmdPath string, argv []string, env [
 	var auditCleanup string
 	if cfg.TraceLibraries {
 		if !isMusl() {
-			fmt.Fprintf(os.Stderr, "safer-exec: trace-libraries: enabled (LD_AUDIT).\n")
+			infof("trace-libraries: enabled (LD_AUDIT).")
 			var soPath string
 			if hasPrecompiledSo && len(auditHelperSo) > 0 {
 				var candidates []string
@@ -1688,13 +1716,13 @@ func prepareExecEnv(cfg config.ExecConfig) (cmdPath string, argv []string, env [
 					}
 				}
 				if extractErr != nil {
-					fmt.Fprintf(os.Stderr, "safer-exec: trace-libraries: failed to extract precompiled helper (continuing without library tracing): %v\n", extractErr)
+					infof("trace-libraries: failed to extract precompiled helper (continuing without library tracing): %v", extractErr)
 					soPath = ""
 				} else {
-					fmt.Fprintf(os.Stderr, "safer-exec: trace-libraries: using precompiled helper -> %s\n", soPath)
+					infof("trace-libraries: using precompiled helper -> %s", soPath)
 				}
 			} else {
-				fmt.Fprintf(os.Stderr, "safer-exec: trace-libraries: precompiled helper not available for this platform\n")
+				infof("trace-libraries: precompiled helper not available for this platform")
 			}
 			if soPath != "" {
 				if _, statErr := os.Stat(soPath); statErr == nil {
@@ -1704,7 +1732,7 @@ func prepareExecEnv(cfg config.ExecConfig) (cmdPath string, argv []string, env [
 					}
 					auditCleanup = soPath
 				} else {
-					fmt.Fprintf(os.Stderr, "safer-exec: trace-libraries: precompiled .so not found, skipping injection\n")
+					infof("trace-libraries: precompiled .so not found, skipping injection")
 				}
 			}
 		}
@@ -1869,7 +1897,7 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 		if cfg.Strict {
 			return "", fmt.Errorf("cgroup v2 not available: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: cgroup v2 not available (mkdir %s: %v), skipping resource limits\n", cgroupPath, err)
+		warnf("cgroup v2 not available (mkdir %s: %v), skipping resource limits", cgroupPath, err)
 		return "", nil
 	}
 
@@ -1881,18 +1909,18 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 		maxUS := int(cfg.MaxCPUCores * float64(period))
 		cpuMax := fmt.Sprintf("%d %d", maxUS, period)
 		if err := os.WriteFile(filepath.Join(cgroupPath, "cpu.max"), []byte(cpuMax+"\n"), 0o644); err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: failed to set cpu.max: %v\n", err)
+			warnf("failed to set cpu.max: %v", err)
 		}
 	}
 	if cfg.MaxMemoryMB > 0 {
 		memBytes := cfg.MaxMemoryMB * 1024 * 1024
 		if err := os.WriteFile(filepath.Join(cgroupPath, "memory.max"), []byte(fmt.Sprintf("%d\n", memBytes)), 0o644); err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: failed to set memory.max: %v\n", err)
+			warnf("failed to set memory.max: %v", err)
 		}
 	}
 	if cfg.MaxProcesses > 0 {
 		if err := os.WriteFile(filepath.Join(cgroupPath, "pids.max"), []byte(fmt.Sprintf("%d\n", cfg.MaxProcesses)), 0o644); err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: failed to set pids.max: %v\n", err)
+			warnf("failed to set pids.max: %v", err)
 		}
 	}
 	if cfg.MaxReadIOPS > 0 || cfg.MaxWriteIOPS > 0 || cfg.MaxReadBps > 0 || cfg.MaxWriteBps > 0 {
@@ -1917,7 +1945,7 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 			ioMax += fmt.Sprintf("%s rbps=%d wbps=%d riops=%d wiops=%d\n", dev, rbps, wbps, rio, wio)
 		}
 		if err := os.WriteFile(filepath.Join(cgroupPath, "io.max"), []byte(ioMax), 0o644); err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: failed to set io.max: %v\n", err)
+			warnf("failed to set io.max: %v", err)
 		}
 	}
 	return cgroupPath, nil
@@ -2203,11 +2231,11 @@ func setupFilesystem(cfg config.ExecConfig) error {
 		if fi.Mode()&os.ModeSymlink != 0 {
 			resolved, err := filepath.EvalSymlinks(path)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "safer-exec: warning: cannot resolve symlink read path %s: %v\n", path, err)
+				warnf("cannot resolve symlink read path %s: %v", path, err)
 				continue
 			}
 			if !isPathAllowed(resolved, cfg.ReadPaths, cfg.WritePaths) {
-				fmt.Fprintf(os.Stderr, "safer-exec: warning: symlink read path %s resolves to %s which is outside allowed paths, skipping\n", path, resolved)
+				warnf("symlink read path %s resolves to %s which is outside allowed paths, skipping", path, resolved)
 				continue
 			}
 			fi, err = os.Stat(resolved)
@@ -2235,7 +2263,7 @@ func setupFilesystem(cfg config.ExecConfig) error {
 			if cfg.Strict {
 				return fmt.Errorf("bind mount %s: %w", sourcePath, err)
 			}
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: bind mount %s: %v\n", sourcePath, err)
+			warnf("bind mount %s: %v", sourcePath, err)
 			continue
 		}
 		_ = syscall.Mount("", target, "", syscall.MS_REMOUNT|syscall.MS_BIND|syscall.MS_RDONLY, "")
@@ -2253,11 +2281,11 @@ func setupFilesystem(cfg config.ExecConfig) error {
 		if fi.Mode()&os.ModeSymlink != 0 {
 			resolved, err := filepath.EvalSymlinks(path)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "safer-exec: warning: cannot resolve symlink write path %s: %v\n", path, err)
+				warnf("cannot resolve symlink write path %s: %v", path, err)
 				continue
 			}
 			if !isPathAllowed(resolved, cfg.ReadPaths, cfg.WritePaths) {
-				fmt.Fprintf(os.Stderr, "safer-exec: warning: symlink write path %s resolves to %s which is outside allowed paths, skipping\n", path, resolved)
+				warnf("symlink write path %s resolves to %s which is outside allowed paths, skipping", path, resolved)
 				continue
 			}
 			fi, err = os.Stat(resolved)
@@ -2285,7 +2313,7 @@ func setupFilesystem(cfg config.ExecConfig) error {
 			if cfg.Strict {
 				return fmt.Errorf("bind mount %s: %w", sourcePath, err)
 			}
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: bind mount %s: %v\n", sourcePath, err)
+			warnf("bind mount %s: %v", sourcePath, err)
 			continue
 		}
 	}
@@ -2315,7 +2343,7 @@ func setupFilesystem(cfg config.ExecConfig) error {
 			if cfg.Strict {
 				return fmt.Errorf("bind fd %d to %s: %w", spec.Fd, spec.Target, err)
 			}
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: bind fd %d to %s: %v\n", spec.Fd, spec.Target, err)
+			warnf("bind fd %d to %s: %v", spec.Fd, spec.Target, err)
 		}
 	}
 
@@ -2496,7 +2524,7 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 		if !cfg.AllowChrootFallback {
 			return fmt.Errorf("pivot_root failed: %w (set allowChrootFallback to degrade to escapable chroot, or fix namespace support)", err)
 		}
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: pivot_root failed, falling back to ESCAPABLE chroot (allowChrootFallback enabled): %v\n", err)
+		warnf("pivot_root failed, falling back to ESCAPABLE chroot (allowChrootFallback enabled): %v", err)
 		_ = os.Chdir(newRoot)
 		_ = syscall.Chroot(".")
 		_ = os.Chdir("/")
@@ -2560,7 +2588,7 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 			if cfg.Strict {
 				return fmt.Errorf("dev setup: %w", err)
 			}
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: dev setup: %v\n", err)
+			warnf("dev setup: %v", err)
 		}
 	}
 
@@ -2860,7 +2888,7 @@ func landlockLayersRemaining() int {
 func warnLandlockLayers() {
 	remaining := landlockLayersRemaining()
 	if remaining >= 0 && remaining < 3 {
-		fmt.Fprintf(os.Stderr, "safer-exec: warning: landlock layers nearly exhausted (%d remaining of 16). Subsequent sandboxing tools may fail with E2BIG.\n", remaining)
+		warnf("landlock layers nearly exhausted (%d remaining of 16). Subsequent sandboxing tools may fail with E2BIG.", remaining)
 	}
 }
 
@@ -3032,7 +3060,7 @@ func resolveHosts(hosts []string) []string {
 //     blocklist, returning EPERM so runtimes can degrade gracefully.
 func buildSeccompProgram(cfg config.ExecConfig) []syscall.SockFilter {
 	blockCalls := []int{
-		syscall.SYS_PTRACE, sysKCMP, syscall.SYS_UNSHARE, syscall.SYS_MOUNT, syscall.SYS_PIVOT_ROOT, sysSYSCALL,
+		syscall.SYS_PTRACE, sysKCMP, sysPIDFD_GETFD, syscall.SYS_UNSHARE, syscall.SYS_MOUNT, syscall.SYS_PIVOT_ROOT, sysSYSCALL,
 		// Block execution domain changes and kernel profiling
 		syscall.SYS_PERSONALITY, sysLOOKUP_DCOOKIE,
 		// Block privilege elevation (sudo/user/group changes)
@@ -3107,7 +3135,7 @@ func buildSeccompProgram(cfg config.ExecConfig) []syscall.SockFilter {
 			blockCalls = append(blockCalls, sysEXECVEAT)
 		} else {
 			blockCalls = append(blockCalls, syscall.SYS_EXECVE)
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: blockExec='*' without blockFork: a child can still exec via the execveat syscall directly. Enable blockFork (recommended) to fully prevent subprocess execution.\n")
+			warnf("blockExec='*' without blockFork: a child can still exec via the execveat syscall directly. Enable blockFork (recommended) to fully prevent subprocess execution.")
 		}
 	}
 
@@ -3303,14 +3331,14 @@ func applySeccomp(cfg config.ExecConfig) error {
 		if spec.Path != "" {
 			data, err := os.ReadFile(spec.Path)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "safer-exec: warning: seccomp filter path %s: %v\n", spec.Path, err)
+				warnf("seccomp filter path %s: %v", spec.Path, err)
 				continue
 			}
 			extraInsts = parseSeccompProgram(data)
 		} else if spec.Program != "" {
 			decoded, err := decodeBase64Seccomp(spec.Program)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "safer-exec: warning: seccomp filter decode: %v\n", err)
+				warnf("seccomp filter decode: %v", err)
 				continue
 			}
 			extraInsts = decoded
@@ -3318,7 +3346,7 @@ func applySeccomp(cfg config.ExecConfig) error {
 			var err error
 			extraInsts, err = compileKafelPolicy(spec.Policy)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "safer-exec: warning: seccomp policy compile: %v\n", err)
+				warnf("seccomp policy compile: %v", err)
 				continue
 			}
 		}
@@ -3331,7 +3359,7 @@ func applySeccomp(cfg config.ExecConfig) error {
 			if cfg.Strict {
 				return fmt.Errorf("stack seccomp filter %d: %v", i, errno)
 			}
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: stack seccomp filter %d: %v\n", i, errno)
+			warnf("stack seccomp filter %d: %v", i, errno)
 		}
 	}
 
@@ -3515,6 +3543,17 @@ func adoptAuditFd() {
 	initAuditFd = fd
 }
 
+// sealAuditFd closes the audit pipe in the PID 1 reaper, for the reason the
+// report channel is sealed: the reaper outlives setup, and a workload that
+// reaches its descriptors (/proc/1/fd/3) could write audit entries of its
+// choosing into a pipe the outer engine relays as the engine's own.
+func sealAuditFd() {
+	if initAuditFd >= 0 {
+		syscall.Close(initAuditFd)
+		initAuditFd = -1
+	}
+}
+
 // writeAuditLine writes one audit entry: into the audit pipe from an inner
 // process, else over the report channel or to stderr.
 func writeAuditLine(data []byte) {
@@ -3524,6 +3563,20 @@ func writeAuditLine(data []byte) {
 		return
 	}
 	emitAuditLine(data, os.Stderr)
+}
+
+// attachReportToInner hands the report channel to the inner engine process
+// (--init, --init-reduced, --init-dryrun), most of whose messages — the
+// namespace, seccomp and Landlock setup warnings — would otherwise stay on
+// the stderr the workload shares. adoptReportFd takes it over in the inner
+// process and marks it close-on-exec, so the target execs without it, as
+// with the audit pipe. Without an open channel there is nothing to pass.
+func attachReportToInner(cmd *exec.Cmd) {
+	if !reportActive() {
+		return
+	}
+	cmd.ExtraFiles = append(cmd.ExtraFiles, reportOut)
+	cmd.Env = append(cmd.Env, fmt.Sprintf("SAFER_EXEC_REPORT_FD=%d", 3+len(cmd.ExtraFiles)-1))
 }
 
 // logAuditHTTPEntry emits an "http-request" audit entry for a captured HTTP call.
@@ -3583,7 +3636,7 @@ func execCommand(cfg config.ExecConfig) error {
 	// TraceLibraries diagnostic messages are printed by prepareExecEnv.
 	// On musl we emit a fallback diagnostic here.
 	if cfg.TraceLibraries && isMusl() {
-		fmt.Fprintf(os.Stderr, "safer-exec: trace-libraries: enabled (proc maps fallback under musl).\n")
+		infof("trace-libraries: enabled (proc maps fallback under musl).")
 	}
 
 	// Signal the sandboxed process with SIGKILL when the parent dies.
@@ -3591,7 +3644,7 @@ func execCommand(cfg config.ExecConfig) error {
 	if cfg.DieWithParent {
 		_, _, errno := syscall.Syscall6(uintptr(syscall.SYS_PRCTL), uintptr(syscall.PR_SET_PDEATHSIG), uintptr(syscall.SIGKILL), 0, 0, 0, 0)
 		if errno != 0 {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: PR_SET_PDEATHSIG: %v\n", errno)
+			warnf("PR_SET_PDEATHSIG: %v", errno)
 		}
 	}
 	// Disconnect from the controlling terminal to prevent terminal-based
@@ -3599,7 +3652,7 @@ func execCommand(cfg config.ExecConfig) error {
 	if cfg.NewSession {
 		_, _, errno := syscall.RawSyscall(syscall.SYS_SETSID, 0, 0, 0)
 		if errno != 0 {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: setsid: %v\n", errno)
+			warnf("setsid: %v", errno)
 		}
 	}
 
@@ -3609,7 +3662,7 @@ func execCommand(cfg config.ExecConfig) error {
 		err = syscall.Exec(cmdPath, argv, env)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: execCommand failed: %v\n", err)
+		infof("execCommand failed: %v", err)
 	}
 	return err
 }

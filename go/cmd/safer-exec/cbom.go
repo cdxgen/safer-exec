@@ -262,7 +262,20 @@ func (b *cbomBuilder) library(name, version, path string) string {
 // property; the SPKI hash is what distrust lists (Go's CVE-2026-111943 set)
 // and pins match on. The serial number and extensions have no 1.6 field and
 // are left out.
+// certificate adds a presented chain certificate as a certificate component
+// and returns its bom-ref, crypto/certificate/<name>@sha256:<certSha256>.
+// The whole-DER hash doubles as the version and the cdx:crypto:fingerprint
+// property; the SPKI hash is what distrust lists (Go's CVE-2026-111943 set)
+// and pins match on. The sourceType property tells how the certificate
+// reached the report: presented over an observed tunnel (observed-tls),
+// presented to the engine's own handshake (fetched-tls), or resolved from
+// the trust store (resolved-root). The serial number and extensions have no
+// 1.6 field and are left out.
 func (b *cbomBuilder) certificate(e config.CertChainEntry) string {
+	source := e.Source
+	if source == "" {
+		source = "observed-tls"
+	}
 	props := []cbomProperty{
 		{Name: "cdx:crypto:spkiSha256", Value: e.SpkiSha256},
 		{Name: "cdx:crypto:fingerprint", Value: e.CertSha256},
@@ -279,7 +292,7 @@ func (b *cbomBuilder) certificate(e config.CertChainEntry) string {
 	if e.SignatureAlgorithmOid != "" {
 		props = append(props, cbomProperty{Name: "cdx:crypto:signatureAlgorithmOid", Value: e.SignatureAlgorithmOid})
 	}
-	props = append(props, cbomProperty{Name: "cdx:crypto:sourceType", Value: "observed-tls"})
+	props = append(props, cbomProperty{Name: "cdx:crypto:sourceType", Value: source})
 	return b.add(cbomComponent{
 		Type:    "cryptographic-asset",
 		BomRef:  "crypto/certificate/" + encodeURIComponent(e.Name) + "@sha256:" + e.CertSha256,
@@ -474,27 +487,39 @@ func buildCBOM(r *config.CryptoResult) cbomDoc {
 				name = c.Name
 			}
 			props := p.component.CryptoProperties.ProtocolProperties
-			i, ok := p.suites[name]
-			if !ok {
-				i = len(props.CipherSuites)
-				p.suites[name] = i
-				suite := cbomCipherSuite{Name: name}
-				if c.IANAID != 0 {
-					suite.Identifiers = []string{fmt.Sprintf("0x%02X", c.IANAID>>8), fmt.Sprintf("0x%02X", c.IANAID&0xff)}
+			// An entry without a suite name carries no suite of its own: a
+			// fetched chain entry reports the certificates alone, because the
+			// engine's ClientHello is not the workload's.
+			if name != "" {
+				i, ok := p.suites[name]
+				if !ok {
+					i = len(props.CipherSuites)
+					p.suites[name] = i
+					suite := cbomCipherSuite{Name: name}
+					if c.IANAID != 0 {
+						suite.Identifiers = []string{fmt.Sprintf("0x%02X", c.IANAID>>8), fmt.Sprintf("0x%02X", c.IANAID&0xff)}
+					}
+					props.CipherSuites = append(props.CipherSuites, suite)
 				}
-				props.CipherSuites = append(props.CipherSuites, suite)
-			}
-			for _, ref := range refs {
-				if !slices.Contains(props.CipherSuites[i].Algorithms, ref) {
-					props.CipherSuites[i].Algorithms = append(props.CipherSuites[i].Algorithms, ref)
+				for _, ref := range refs {
+					if !slices.Contains(props.CipherSuites[i].Algorithms, ref) {
+						props.CipherSuites[i].Algorithms = append(props.CipherSuites[i].Algorithms, ref)
+					}
 				}
 			}
 
-			// The chain the server presented (TLS ≤ 1.2) becomes certificate
-			// and public-key components linked from this protocol component,
-			// with the server as an occurrence of each, so a distrusted key
-			// leads to the servers that presented it. A key shared by
-			// cross-signed twins is one component.
+			// The chain the server presented (TLS ≤ 1.2 over the tunnel, TLS
+			// 1.3 fetched by the engine after the run) becomes certificate and
+			// public-key components linked from this protocol component, with
+			// the server as an occurrence of each, so a distrusted key leads
+			// to the servers that presented it. A key shared by cross-signed
+			// twins is one component. A fetched chain gets its own occurrence
+			// form: the server can present a different chain to a different
+			// ClientHello, so the CBOM must not claim the workload saw it.
+			location := "tls://" + c.Host
+			if c.ChainSource == "fetched" {
+				location = "fetched-tls://" + c.Host
+			}
 			var chainRefs []string
 			for _, e := range c.Chain {
 				certRef := b.certificate(e)
@@ -504,8 +529,8 @@ func buildCBOM(r *config.CryptoResult) cbomDoc {
 				}
 				keyRef := b.publicKey(e, algRef)
 				if c.Host != "" {
-					b.occur(certRef, "tls://"+c.Host)
-					b.occur(keyRef, "tls://"+c.Host)
+					b.occur(certRef, location)
+					b.occur(keyRef, location)
 				}
 				b.provide(certRef, keyRef)
 				chainRefs = append(chainRefs, certRef, keyRef)
@@ -703,10 +728,10 @@ func keyAlgorithm(key string) (cbomAlgorithm, bool) {
 func writeCBOMFile(path string, cryptoResult *config.CryptoResult) {
 	data, err := json.MarshalIndent(buildCBOM(cryptoResult), "", "  ")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: cbom marshal: %v\n", err)
+		infof("cbom marshal: %v", err)
 		return
 	}
 	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "safer-exec: cbom write: %v\n", err)
+		infof("cbom write: %v", err)
 	}
 }

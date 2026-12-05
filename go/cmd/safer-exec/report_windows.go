@@ -87,3 +87,8 @@ func crtHandle(table []byte, fd int) (windows.Handle, error) {
 	}
 	return h, nil
 }
+
+// adoptReportFd is a no-op on Windows: the engine runs the workload through
+// wxc-exec in one process, and there is no inner engine to hand the channel
+// to.
+func adoptReportFd() {}

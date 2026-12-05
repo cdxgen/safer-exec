@@ -128,6 +128,8 @@ Options:
   --trace-http-urls          Capture HTTPS request URLs/methods via eBPF TLS uprobes (Linux only, requires CAP_BPF)
   --trace-crypto             Enable cryptographic tracing: cipher suites, libraries (on Linux also records HTTP requests)
   --cbom-output=<file>       Write CycloneDX CBOM JSON to file (requires --trace-crypto)
+  --fetch-tls13-chains       Fetch TLS 1.3 chains the proxy could not observe, after
+                             the run, from each allowed TLS 1.3 target (requires --proxy-egress)
   --crypto-probe-mode=<mode> Crypto probe depth: "tls-only" (default) or "operations"
 
   -d, --diff                 Enable filesystem mutation diffing
@@ -253,6 +255,9 @@ function parseCliArgs() {
       },
       'cbom-output': {
         type: 'string',
+      },
+      'fetch-tls13-chains': {
+        type: 'boolean',
       },
       'crypto-probe-mode': {
         type: 'string',
@@ -786,6 +791,9 @@ function buildExec(values, cmd, args) {
   }
   if (values['cbom-output']) {
     exec.cbom(values['cbom-output']);
+  }
+  if (values['fetch-tls13-chains']) {
+    exec.fetchTLS13Chains();
   }
   if (values['allow-cipher']) {
     exec.allowCiphers(values['allow-cipher']);

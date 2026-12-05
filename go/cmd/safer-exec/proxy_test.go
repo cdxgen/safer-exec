@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -1213,5 +1214,307 @@ func TestEgressProxyRecordsUploadHeavyTargets(t *testing.T) {
 		if e.Type == "proxy-upload-heavy" {
 			t.Fatalf("a download was reported as upload-heavy: %+v", e)
 		}
+	}
+}
+
+// fetchPKI builds a root, an intermediate and a leaf, and returns the server
+// certificate presenting leaf and intermediate (the way real servers omit the
+// root), plus the parsed certificates.
+func fetchPKI(t *testing.T) (tls.Certificate, *x509.Certificate, *x509.Certificate, *x509.Certificate) {
+	t.Helper()
+	rootKey, interKey, leafKey := testKey(t), testKey(t), testKey(t)
+	root := testCert(t, "fetch-test-root", true, rootKey, nil, nil)
+	inter := testCert(t, "fetch-test-intermediate", true, interKey, root, rootKey)
+	leaf := testCert(t, "fetch-test-leaf", false, leafKey, inter, interKey)
+	server := tls.Certificate{
+		Certificate: [][]byte{leaf.Raw, inter.Raw},
+		PrivateKey:  leafKey,
+	}
+	return server, leaf, inter, root
+}
+
+// fetchProxy returns a proxy configured for chain fetching with the given
+// test trust store, plus the config its fetches run under.
+func fetchProxy(t *testing.T, root *x509.Certificate, ports []int) (*egressProxy, config.ExecConfig) {
+	t.Helper()
+	cfg := config.ExecConfig{
+		AllowIPs:         []string{"127.0.0.1"},
+		AllowPorts:       ports,
+		TraceCrypto:      true,
+		FetchTLS13Chains: true,
+		EnableAudit:      true,
+	}
+	p, err := startEgressProxy(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	p.rootPool = func() (*x509.CertPool, error) { return roots, nil }
+	return p, cfg
+}
+
+// tunnelThroughProxy sends one request over a TLS 1.3 tunnel of srv through
+// the proxy, as the workload would.
+func tunnelThroughProxy(t *testing.T, p *egressProxy, srvURL string) {
+	t.Helper()
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", p.port))
+	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
+		Proxy:           http.ProxyURL(proxyURL),
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "observe.test"},
+	}}
+	resp, err := client.Get(srvURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(resp.Body)
+	resp.Body.Close()
+}
+
+// A TLS 1.3 tunnel records no chain, so the engine fetches one itself after
+// the run, marked fetched, with the root the chain resolves to marked
+// resolved-root.
+func TestEgressProxyFetchesTLS13Chain(t *testing.T) {
+	serverCert, leaf, inter, root := fetchPKI(t)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}, MaxVersion: tls.VersionTLS13, MinVersion: tls.VersionTLS13}
+	srv.StartTLS()
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+
+	done := withReport(t)
+	p, cfg := fetchProxy(t, root, []int{port})
+	defer p.Close()
+	tunnelThroughProxy(t, p, srv.URL)
+
+	// Before the fetch the tunnel entry carries handshake parameters only.
+	snapshot := p.cipherSnapshot()
+	var observed *config.CipherInfo
+	for i := range snapshot {
+		if snapshot[i].Host == fmt.Sprintf("127.0.0.1:%d", port) {
+			observed = &snapshot[i]
+		}
+	}
+	if observed == nil || observed.Protocol != "TLSv1.3" || len(observed.Chain) != 0 {
+		t.Fatalf("observed TLS 1.3 entry = %+v", observed)
+	}
+
+	p.fetchMissingChains(cfg)
+
+	var fetched *config.CipherInfo
+	for _, c := range p.cipherSnapshot() {
+		if c.Source == "proxy-fetch" && c.Host == fmt.Sprintf("127.0.0.1:%d", port) {
+			e := c
+			fetched = &e
+		}
+	}
+	if fetched == nil {
+		t.Fatal("no fetched chain entry")
+	}
+	if fetched.ChainSource != "fetched" || fetched.Protocol != "TLSv1.3" || fetched.ServerName != "observe.test" {
+		t.Errorf("fetched entry header = %+v", fetched)
+	}
+	want := []*x509.Certificate{leaf, inter, root}
+	if len(fetched.Chain) != len(want) {
+		t.Fatalf("fetched chain = %+v", fetched.Chain)
+	}
+	sources := []string{tlsobserve.FetchedSource, tlsobserve.FetchedSource, tlsobserve.ResolvedRootSource}
+	for i, cert := range want {
+		e := fetched.Chain[i]
+		certSum := sha256.Sum256(cert.Raw)
+		if e.CertSha256 != hex.EncodeToString(certSum[:]) || e.Name != cert.Subject.CommonName {
+			t.Errorf("chain[%d] = %+v (want %s)", i, e, cert.Subject.CommonName)
+		}
+		if e.Source != sources[i] {
+			t.Errorf("chain[%d] source = %q, want %q", i, e.Source, sources[i])
+		}
+	}
+
+	// Every fetch is listed in the report.
+	lines := done()
+	var listed bool
+	for _, line := range lines {
+		var a struct {
+			Audit struct {
+				Type   string `json:"type"`
+				Target string `json:"target"`
+			} `json:"audit"`
+		}
+		if json.Unmarshal([]byte(line), &a) == nil && a.Audit.Type == "tls-fetch" && a.Audit.Target == fmt.Sprintf("127.0.0.1:%d", port) {
+			listed = true
+		}
+	}
+	if !listed {
+		t.Errorf("no tls-fetch audit entry in %q", lines)
+	}
+}
+
+// Fetching never touches a target the proxy did not allow, and a run without
+// the option fetches nothing.
+func TestEgressProxyFetchBounds(t *testing.T) {
+	serverCert, _, _, root := fetchPKI(t)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}, MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13}
+	srv.StartTLS()
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+
+	// The port is not on the allowlist, so the tunnel is denied and the
+	// target never becomes a fetch candidate.
+	cfg := config.ExecConfig{AllowIPs: []string{"127.0.0.1"}, AllowPorts: []int{1}, TraceCrypto: true, FetchTLS13Chains: true, EnableAudit: true}
+	p, err := startEgressProxy(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", p.port))
+	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
+		Proxy:           http.ProxyURL(proxyURL),
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "observe.test"},
+	}}
+	if _, err := client.Get(srv.URL); err == nil {
+		t.Fatal("denied tunnel unexpectedly succeeded")
+	}
+	done := withReport(t)
+	p.fetchMissingChains(cfg)
+	if lines := done(); len(lines) != 0 {
+		t.Errorf("a denied target was fetched: %q", lines)
+	}
+
+	// Learning mode allows every target and must fetch none of them.
+	lp, lcfg := fetchProxy(t, root, []int{port})
+	defer lp.Close()
+	lp.mu.Lock()
+	lp.learn = true
+	lp.mu.Unlock()
+	lp.fetchCandidates[fmt.Sprintf("127.0.0.1:%d", port)] = "observe.test"
+	done = withReport(t)
+	lp.fetchMissingChains(lcfg)
+	if lines := done(); len(lines) != 0 {
+		t.Errorf("a learning run fetched chains: %q", lines)
+	}
+
+	// Without the option the fetch is a no-op, candidates included.
+	wp, _ := fetchProxy(t, root, []int{port})
+	defer wp.Close()
+	wp.mu.Lock()
+	wp.wantFetch = false
+	wp.fetchCandidates[fmt.Sprintf("127.0.0.1:%d", port)] = "observe.test"
+	wp.mu.Unlock()
+	done = withReport(t)
+	wp.fetchMissingChains(config.ExecConfig{TraceCrypto: true, EnableAudit: true})
+	if lines := done(); len(lines) != 0 {
+		t.Errorf("a run without the option fetched chains: %q", lines)
+	}
+}
+
+// An observed TLS 1.2 chain is resolved against the trust store too: the
+// root the server did not send is recorded as resolved-root on the observed
+// entry, so a chain whose only relevant key is the root is still reported.
+func TestEgressProxyResolvesRootOfObservedChain(t *testing.T) {
+	rootKey, interKey, leafKey := testKey(t), testKey(t), testKey(t)
+	root := testCert(t, "observed-test-root", true, rootKey, nil, nil)
+	inter := testCert(t, "observed-test-intermediate", true, interKey, root, rootKey)
+	leaf := testCert(t, "observed-test-leaf", false, leafKey, inter, interKey)
+	serverCert := tls.Certificate{Certificate: [][]byte{leaf.Raw, inter.Raw}, PrivateKey: leafKey}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}, MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}
+	srv.StartTLS()
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+
+	p, cfg := fetchProxy(t, root, []int{port})
+	defer p.Close()
+	tunnelThroughProxy(t, p, srv.URL)
+
+	// Root resolution runs after the workload, with the fetch step, never on
+	// the tunnel's path: before it the entry carries only what was presented.
+	find := func() *config.CipherInfo {
+		for _, c := range p.cipherSnapshot() {
+			if c.Host == fmt.Sprintf("127.0.0.1:%d", port) {
+				e := c
+				return &e
+			}
+		}
+		t.Fatal("no observed entry")
+		return nil
+	}
+	if before := find(); len(before.Chain) != 2 {
+		t.Fatalf("chain before the post-run step = %+v, want the 2 presented certificates", before.Chain)
+	}
+	p.fetchMissingChains(cfg)
+	entry := find()
+	if len(entry.Chain) != 3 {
+		t.Fatalf("observed chain = %+v", entry.Chain)
+	}
+	if got := entry.Chain[2]; got.Name != root.Subject.CommonName || got.Source != tlsobserve.ResolvedRootSource {
+		t.Errorf("resolved root = %+v", got)
+	}
+	if entry.ChainSource != "observed" {
+		t.Errorf("chain source = %q", entry.ChainSource)
+	}
+}
+
+// A target that accepted the workload but refuses the engine's fetch is
+// still listed, with its failure.
+func TestEgressProxyFetchListsFailures(t *testing.T) {
+	serverCert, _, _, root := fetchPKI(t)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}, MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13}
+	srv.StartTLS()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	target := fmt.Sprintf("127.0.0.1:%d", port)
+
+	p, cfg := fetchProxy(t, root, []int{port})
+	defer p.Close()
+	tunnelThroughProxy(t, p, srv.URL)
+	srv.Close() // the server goes away before the engine fetches
+
+	done := withReport(t)
+	p.fetchMissingChains(cfg)
+	lines := done()
+	var failure bool
+	for _, line := range lines {
+		var a struct {
+			Audit struct {
+				Type    string `json:"type"`
+				Target  string `json:"target"`
+				Details string `json:"details"`
+			} `json:"audit"`
+		}
+		if json.Unmarshal([]byte(line), &a) == nil && a.Audit.Type == "tls-fetch" && a.Audit.Target == target &&
+			(strings.Contains(a.Audit.Details, "dial failed") || strings.Contains(a.Audit.Details, "handshake failed")) {
+			failure = true
+		}
+	}
+	if !failure {
+		t.Errorf("no failed tls-fetch entry in %q", lines)
+	}
+}
+
+// Once the fetch's time budget has run out, a target is listed as skipped
+// and nothing is dialed: a finished run must not be turned into a timed-out
+// one by slow servers.
+func TestEgressProxyFetchBudgetSkipsTargets(t *testing.T) {
+	_, _, _, root := fetchPKI(t)
+	done := withReport(t)
+	p, _ := fetchProxy(t, root, []int{443})
+	defer p.Close()
+	before := len(p.cipherSnapshot())
+	p.fetchChain("127.0.0.1:443", "observe.test", time.Now().Add(-time.Second))
+	lines := done()
+	if len(lines) != 1 || !strings.Contains(lines[0], `"tls-fetch"`) || !strings.Contains(lines[0], "budget ran out") {
+		t.Fatalf("report = %q, want one skipped tls-fetch entry", lines)
+	}
+	if after := len(p.cipherSnapshot()); after != before {
+		t.Errorf("cipher entries %d -> %d for a skipped target", before, after)
 	}
 }

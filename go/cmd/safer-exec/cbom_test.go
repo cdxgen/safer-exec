@@ -24,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
+	"github.com/cdxgen/safer-exec/go/internal/tlsobserve"
 )
 
 // cbomFixture covers every source the CBOM is built from: TLS 1.3 and 1.2
@@ -569,6 +570,97 @@ func TestEncodeURIComponent(t *testing.T) {
 // Building the CBOM twice from the same observations yields identical bytes
 // once the metadata timestamp is set aside: no map-iteration order reaches
 // the output.
+// A fetched TLS 1.3 chain is marked fetched-tls, its resolved trust anchor
+// resolved-root, and a fetched occurrence never claims the tunnel's
+// location. The fetched entry names no suite of its own, so the protocol
+// component grows none.
+func TestCBOMFetchedAndResolvedSources(t *testing.T) {
+	chainA, _ := cbomChains(t)
+	fetched := make([]config.CertChainEntry, 0, len(chainA))
+	for i, e := range chainA {
+		if i == len(chainA)-1 {
+			e.Source = tlsobserve.ResolvedRootSource
+		} else {
+			e.Source = tlsobserve.FetchedSource
+		}
+		fetched = append(fetched, e)
+	}
+	r := cbomFixture(t)
+	// The workload's own TLS 1.3 tunnel: parameters, no chain.
+	r.Ciphers = append(r.Ciphers, config.CipherInfo{
+		Name: "TLS_AES_128_GCM_SHA256", IANAName: "TLS_AES_128_GCM_SHA256", Protocol: "TLSv1.3", Host: "shop.example.test:443", Source: "proxy",
+	})
+	// What the engine fetched afterwards, named for no suite.
+	r.Ciphers = append(r.Ciphers, config.CipherInfo{
+		Protocol: "TLSv1.3", Host: "shop.example.test:443", ServerName: "shop.example.test",
+		Chain: fetched, ChainSource: "fetched", Source: "proxy-fetch",
+	})
+	doc := buildCBOM(r)
+	byName := map[string]cbomComponent{}
+	for _, c := range doc.Components {
+		byName[c.Name] = c
+	}
+
+	leaf := byName[fetched[0].Name]
+	if sourceType(leaf) != "fetched-tls" {
+		t.Errorf("fetched leaf sourceType = %q", sourceType(leaf))
+	}
+	root := byName[fetched[len(fetched)-1].Name]
+	if sourceType(root) != "resolved-root" {
+		t.Errorf("resolved root sourceType = %q", sourceType(root))
+	}
+	locations := func(c cbomComponent) []string {
+		var out []string
+		if c.Evidence != nil {
+			for _, o := range c.Evidence.Occurrences {
+				out = append(out, o.Location)
+			}
+		}
+		return out
+	}
+	if got := locations(leaf); !slices.Contains(got, "fetched-tls://shop.example.test:443") || slices.Contains(got, "tls://shop.example.test:443") {
+		t.Errorf("fetched leaf occurrences = %v", got)
+	}
+
+	// The TLS 1.3 protocol component gains no suite from the fetched entry.
+	for _, c := range doc.Components {
+		if c.Name == "TLSv1.3" && c.CryptoProperties != nil && c.CryptoProperties.ProtocolProperties != nil {
+			for _, s := range c.CryptoProperties.ProtocolProperties.CipherSuites {
+				if s.Name == "" {
+					t.Errorf("protocol carries an unnamed suite: %+v", c.CryptoProperties.ProtocolProperties.CipherSuites)
+				}
+			}
+		}
+	}
+
+	schemas := loadCycloneDXSchemas(t)
+	data, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	for _, schema := range []string{"bom-1.6.schema.json", "bom-1.7.schema.json"} {
+		if errs := schemas.validate(schema, decoded); len(errs) > 0 {
+			t.Errorf("fetched-source CBOM does not validate against %s:\n  %s", schema, strings.Join(errs, "\n  "))
+		}
+	}
+}
+
+// sourceType returns a certificate component's cdx:crypto:sourceType.
+func sourceType(c cbomComponent) string {
+	if c.Properties != nil {
+		for _, p := range c.Properties {
+			if p.Name == "cdx:crypto:sourceType" {
+				return p.Value
+			}
+		}
+	}
+	return ""
+}
+
 func TestCBOMDeterministic(t *testing.T) {
 	r := cbomFixture(t)
 	docs := make([][]byte, 2)

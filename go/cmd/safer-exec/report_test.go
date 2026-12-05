@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,5 +151,75 @@ func TestCryptoResultAndCBOM(t *testing.T) {
 		if _, ok := byName[name]; !ok {
 			t.Errorf("CBOM lacks %s: %v", name, doc.Components)
 		}
+	}
+}
+
+func TestEngineMessageRecords(t *testing.T) {
+	done := withReport(t)
+	warnf("could not apply memory limit (RLIMIT_AS): %v", "invalid argument")
+	infof("egress proxy listening on 127.0.0.1:%d", 43125)
+	errorf("sandbox setup failed: %s", "no seatbelt")
+	lines := done()
+
+	want := []string{
+		`{"message":{"level":"warning","text":"could not apply memory limit (RLIMIT_AS): invalid argument"}}`,
+		`{"message":{"level":"info","text":"egress proxy listening on 127.0.0.1:43125"}}`,
+		`{"message":{"level":"error","text":"sandbox setup failed: no seatbelt"}}`,
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("lines = %q", lines)
+	}
+	for i := range want {
+		if lines[i] != want[i] {
+			t.Errorf("line %d = %s, want %s", i, lines[i], want[i])
+		}
+	}
+}
+
+func TestEngineMessageFallback(t *testing.T) {
+	if reportActive() {
+		t.Skip("report channel open")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	warnf("sensitive environment variables detected: %s", "NPM_TOKEN")
+	infof("plain engine line")
+	errorf("terminal error")
+	w.Close()
+	os.Stderr = old
+	out, _ := io.ReadAll(r)
+	r.Close()
+
+	want := "safer-exec: warning: sensitive environment variables detected: NPM_TOKEN\n" +
+		"safer-exec: plain engine line\n" +
+		"safer-exec: terminal error\n"
+	if string(out) != want {
+		t.Errorf("stderr = %q, want %q", out, want)
+	}
+}
+
+// A sealed channel stays shut: the PID 1 reaper seals it before forking the
+// workload, so nothing the reaper (or a workload holding a copy of its
+// descriptors) does afterwards can send a record, and messages are dropped
+// instead of falling back to the stderr the workload shares.
+func TestSealReport(t *testing.T) {
+	done := withReport(t)
+	t.Cleanup(func() { reportSealed = false })
+	warnf("before the seal")
+	sealReport()
+	if reportActive() {
+		t.Fatal("report channel still active after sealReport")
+	}
+	warnf("after the seal")
+	infof("after the seal")
+	emitAuditLine([]byte(`{"type":"lib-load","target":"/x"}`), os.Stderr)
+	reportLine(map[string]string{"forged": "yes"})
+	lines := done()
+	if len(lines) != 1 || !strings.Contains(lines[0], "before the seal") {
+		t.Fatalf("lines = %q, want only the record written before the seal", lines)
 	}
 }

@@ -297,13 +297,22 @@ func TestTLS12CertificateAndKeyExchange(t *testing.T) {
 // an intermediate issued by the root, and a leaf issued by the intermediate.
 func chainPKI(t *testing.T) (root, inter, leaf tls.Certificate) {
 	t.Helper()
-	issue := func(cn string, isCA bool, key *ecdsa.PrivateKey, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) tls.Certificate {
+	now := time.Now()
+	window := [2]time.Time{now.Add(-time.Hour), now.Add(time.Hour)}
+	return chainPKIWindows(t, window, window, window)
+}
+
+// chainPKIWindows is chainPKI with a [NotBefore, NotAfter] window per
+// certificate.
+func chainPKIWindows(t *testing.T, rootW, interW, leafW [2]time.Time) (root, inter, leaf tls.Certificate) {
+	t.Helper()
+	issue := func(cn string, isCA bool, w [2]time.Time, key *ecdsa.PrivateKey, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) tls.Certificate {
 		tmpl := &x509.Certificate{
 			SerialNumber:          big.NewInt(time.Now().UnixNano()),
 			Subject:               pkix.Name{CommonName: cn},
 			DNSNames:              []string{"observe.test"},
-			NotBefore:             time.Now().Add(-time.Hour),
-			NotAfter:              time.Now().Add(time.Hour),
+			NotBefore:             w[0],
+			NotAfter:              w[1],
 			KeyUsage:              x509.KeyUsageDigitalSignature,
 			BasicConstraintsValid: true,
 			IsCA:                  isCA,
@@ -323,17 +332,17 @@ func chainPKI(t *testing.T) (root, inter, leaf tls.Certificate) {
 	rootKey := keygen(t)
 	interKey := keygen(t)
 	leafKey := keygen(t)
-	root = issue("test-root-ca", true, rootKey, nil, nil)
+	root = issue("test-root-ca", true, rootW, rootKey, nil, nil)
 	rootParsed, err := x509.ParseCertificate(root.Certificate[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	inter = issue("test-intermediate", true, interKey, rootParsed, rootKey)
+	inter = issue("test-intermediate", true, interW, interKey, rootParsed, rootKey)
 	interParsed, err := x509.ParseCertificate(inter.Certificate[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	leaf = issue("test-leaf", false, leafKey, interParsed, interKey)
+	leaf = issue("test-leaf", false, leafW, leafKey, interParsed, interKey)
 	return root, inter, leaf
 }
 
@@ -1028,4 +1037,110 @@ func (o oneByte) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	return o.r.Read(p[:1])
+}
+
+// ResolveChainRoot walks a presented chain to its trust anchor, and
+// IsSelfSignedRoot recognizes a chain the server completed with its own
+// root. RawCerts hands back the DER of every certificate the handshake
+// recorded.
+func TestResolveChainRoot(t *testing.T) {
+	certs(t)
+	pemCert := func(c tls.Certificate) *x509.Certificate {
+		t.Helper()
+		cert, err := x509.ParseCertificate(c.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cert
+	}
+	root, inter, leaf := chainPKI(t)
+	rootCert, interCert, leafCert := pemCert(root), pemCert(inter), pemCert(leaf)
+
+	if IsSelfSignedRoot([]*x509.Certificate{leafCert, interCert}) {
+		t.Error("a chain without its root was judged complete")
+	}
+	if !IsSelfSignedRoot([]*x509.Certificate{leafCert, interCert, rootCert}) {
+		t.Error("a chain the server completed with its own root was not recognized")
+	}
+
+	presented := []*x509.Certificate{leafCert, interCert}
+	anchors := x509.NewCertPool()
+	anchors.AddCert(rootCert)
+	resolved, verifiedNow := ResolveChainRoot(presented, anchors)
+	if resolved == nil || !resolved.Equal(rootCert) {
+		t.Fatalf("resolved = %v, want the test root", resolved)
+	}
+	if !verifiedNow {
+		t.Error("a valid chain did not verify at the current time")
+	}
+
+	// An anchor the chain does not reach yields nothing.
+	otherRoot, _, _ := chainPKI(t)
+	strangers := x509.NewCertPool()
+	strangers.AddCert(pemCert(otherRoot))
+	if resolved, _ = ResolveChainRoot(presented, strangers); resolved != nil {
+		t.Errorf("resolved to a stranger root: %v", resolved.Subject.CommonName)
+	}
+	if resolved, _ = ResolveChainRoot(nil, anchors); resolved != nil {
+		t.Error("an empty chain resolved to a root")
+	}
+
+	// An expired chain still names the anchor it was issued under, and
+	// reports that it no longer verifies today.
+	past := func(from, to time.Duration) [2]time.Time {
+		now := time.Now()
+		return [2]time.Time{now.Add(from), now.Add(to)}
+	}
+	eRoot, eInter, eLeaf := chainPKIWindows(t, past(-72*time.Hour, 72*time.Hour), past(-48*time.Hour, -2*time.Hour), past(-24*time.Hour, -time.Hour))
+	expired := []*x509.Certificate{pemCert(eLeaf), pemCert(eInter)}
+	eAnchors := x509.NewCertPool()
+	eAnchors.AddCert(pemCert(eRoot))
+	if got, now := ResolveChainRoot(expired, eAnchors); got == nil || !got.Equal(pemCert(eRoot)) {
+		t.Errorf("expired chain resolved to %v, want its root", got)
+	} else if now {
+		t.Error("an expired chain verified at the current time")
+	}
+
+	// An intermediate issued well after the leaf's NotBefore (a reissued
+	// intermediate) must not hide the anchor.
+	sRoot, sInter, sLeaf := chainPKIWindows(t, past(-72*time.Hour, 72*time.Hour), past(-time.Hour, 48*time.Hour), past(-48*time.Hour, 24*time.Hour))
+	sAnchors := x509.NewCertPool()
+	sAnchors.AddCert(pemCert(sRoot))
+	if got, _ := ResolveChainRoot([]*x509.Certificate{pemCert(sLeaf), pemCert(sInter)}, sAnchors); got == nil {
+		t.Error("a chain with a later-issued intermediate did not resolve")
+	}
+
+	// Certificates whose lifetimes never overlapped cannot have been valid
+	// together; nothing resolves.
+	dRoot, dInter, dLeaf := chainPKIWindows(t, past(-72*time.Hour, 72*time.Hour), past(-48*time.Hour, -24*time.Hour), past(-2*time.Hour, 2*time.Hour))
+	dAnchors := x509.NewCertPool()
+	dAnchors.AddCert(pemCert(dRoot))
+	if got, _ := ResolveChainRoot([]*x509.Certificate{pemCert(dLeaf), pemCert(dInter)}, dAnchors); got != nil {
+		t.Error("a chain with disjoint lifetimes resolved")
+	}
+
+	// A real TLS 1.2 handshake through the observer records the DER of each
+	// presented certificate.
+	hs, ok := handshake(t,
+		&tls.Config{InsecureSkipVerify: true, MaxVersion: tls.VersionTLS12},
+		&tls.Config{
+			Certificates:     []tls.Certificate{{Certificate: [][]byte{leafCert.Raw, interCert.Raw}, PrivateKey: leaf.PrivateKey}},
+			CipherSuites:     []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
+			CurvePreferences: []tls.CurveID{tls.CurveP256},
+		}, 0)
+	if !ok {
+		t.Fatal("no handshake reported")
+	}
+	if len(hs.Chain) != 2 {
+		t.Fatalf("chain = %+v, want the presented leaf and intermediate", hs.Chain)
+	}
+	raw := hs.RawCerts()
+	if len(raw) != 2 || !bytes.Equal(raw[0], leafCert.Raw) || !bytes.Equal(raw[1], interCert.Raw) {
+		t.Errorf("raw certificates = %d entries, want the presented DER", len(raw))
+	}
+	for i, e := range hs.Chain {
+		if e.Source != "" {
+			t.Errorf("chain[%d] source = %q, want the observed default", i, e.Source)
+		}
+	}
 }
