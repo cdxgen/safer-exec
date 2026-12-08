@@ -1391,7 +1391,7 @@ const result = await new SaferExec()
 
 ### CBOM Output
 
-When `--cbom-output` / `.cbom(path)` is set, the engine writes a [CycloneDX](https://cyclonedx.org/specification/overview/) CBOM that validates against both the 1.6 and 1.7 schemas (`specVersion` is `1.7`):
+When `--cbom-output` / `.cbom(path)` is set, the engine writes a [CycloneDX](https://cyclonedx.org/specification/overview/) CBOM that validates against both the 1.6 and 1.7 schemas (`specVersion` is `1.7`). The engine has no spec-version option, so every field it emits must be one both schemas accept; a field only 1.7 allows, such as `relatedCryptographicAssets` on a certificate, stays out until 1.6 support is dropped (1.7 deprecates `subjectPublicKeyRef`, so that is when the public-key link should move):
 
 - **Crypto libraries** are `library` components (`crypto/library/<name>@<version>`), with the paths they were loaded from as `evidence.occurrences`.
 - **Algorithms** are `cryptographic-asset` components named the CycloneDX way (`AES-128-GCM`, `ChaCha20-Poly1305`, `SHA-256`, `x25519`, `ML-KEM-768`, `RSA-2048`) with their `oid`, which is also part of the bom-ref (`crypto/algorithm/AES-128-GCM@2.16.840.1.101.3.4.1.6`). Each negotiated suite contributes its cipher, hash, key-exchange group and server key; traced operations add their algorithm.
