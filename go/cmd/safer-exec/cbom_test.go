@@ -364,9 +364,10 @@ func TestCBOMCertificateAndPublicKeyComponents(t *testing.T) {
 			NotValidBefore:      e.NotValidBefore,
 			NotValidAfter:       e.NotValidAfter,
 			SubjectPublicKeyRef: keyRef(e),
+			RelatedCryptoAssets: []cbomRelatedAsset{{Type: "publicKey", Ref: keyRef(e)}},
 			CertificateFormat:   "X.509",
 		}
-		if *cp.CertificateProperties != want {
+		if !reflect.DeepEqual(*cp.CertificateProperties, want) {
 			t.Errorf("chainA[%d] certificateProperties = %+v, want %+v", i, *cp.CertificateProperties, want)
 		}
 		for name, want := range map[string]string{
