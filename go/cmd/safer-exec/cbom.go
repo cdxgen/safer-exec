@@ -73,20 +73,12 @@ type cbomCryptoProps struct {
 // (1.7 adds serialNumber, the fingerprint object and certificateExtensions,
 // which the hashes in version, the bom-ref and the properties stand in for).
 type cbomCertProps struct {
-	SubjectName         string             `json:"subjectName,omitempty"`
-	IssuerName          string             `json:"issuerName,omitempty"`
-	NotValidBefore      string             `json:"notValidBefore,omitempty"`
-	NotValidAfter       string             `json:"notValidAfter,omitempty"`
-	SubjectPublicKeyRef string             `json:"subjectPublicKeyRef,omitempty"`
-	RelatedCryptoAssets []cbomRelatedAsset `json:"relatedCryptographicAssets,omitempty"`
-	CertificateFormat   string             `json:"certificateFormat,omitempty"`
-}
-
-// cbomRelatedAsset links a certificate to another component by bom-ref, the
-// shape cdxgen writes its relatedCryptographicAssets in.
-type cbomRelatedAsset struct {
-	Type string `json:"type"`
-	Ref  string `json:"ref,omitempty"`
+	SubjectName         string `json:"subjectName,omitempty"`
+	IssuerName          string `json:"issuerName,omitempty"`
+	NotValidBefore      string `json:"notValidBefore,omitempty"`
+	NotValidAfter       string `json:"notValidAfter,omitempty"`
+	SubjectPublicKeyRef string `json:"subjectPublicKeyRef,omitempty"`
+	CertificateFormat   string `json:"certificateFormat,omitempty"`
 }
 
 // cbomRelatedMaterialProps describes a public key by SPKI.
@@ -268,14 +260,17 @@ func (b *cbomBuilder) library(name, version, path string) string {
 // and returns its bom-ref, crypto/certificate/<name>@sha256:<certSha256>.
 // The whole-DER hash doubles as the version and the cdx:crypto:fingerprint
 // property; the SPKI hash is what distrust lists (Go's CVE-2026-111943 set)
+// and pins match on. The serial number and extensions have no 1.6 field and
+// are left out.
+// certificate adds a presented chain certificate as a certificate component
+// and returns its bom-ref, crypto/certificate/<name>@sha256:<certSha256>.
+// The whole-DER hash doubles as the version and the cdx:crypto:fingerprint
+// property; the SPKI hash is what distrust lists (Go's CVE-2026-111943 set)
 // and pins match on. The sourceType property tells how the certificate
 // reached the report: presented over an observed tunnel (observed-tls),
 // presented to the engine's own handshake (fetched-tls), or resolved from
-// the trust store (resolved-root). The key travels both as
-// subjectPublicKeyRef and as a publicKey entry in
-// relatedCryptographicAssets, the shape cdxgen reads and writes, so an
-// audit rule can follow the key whichever producer wrote the BOM. The
-// serial number and extensions have no 1.6 field and are left out.
+// the trust store (resolved-root). The serial number and extensions have no
+// 1.6 field and are left out.
 func (b *cbomBuilder) certificate(e config.CertChainEntry) string {
 	source := e.Source
 	if source == "" {
@@ -311,7 +306,6 @@ func (b *cbomBuilder) certificate(e config.CertChainEntry) string {
 				NotValidBefore:      e.NotValidBefore,
 				NotValidAfter:       e.NotValidAfter,
 				SubjectPublicKeyRef: publicKeyRef(e),
-				RelatedCryptoAssets: []cbomRelatedAsset{{Type: "publicKey", Ref: publicKeyRef(e)}},
 				CertificateFormat:   "X.509",
 			},
 		},
