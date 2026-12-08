@@ -1,0 +1,25 @@
+go/cmd/safer-exec/cbom_test.go
+  s_3d6c949e7e1791::t_5fffcf2404023e 370
+  s_3d6c949e7e1791::t_381049067442a3 367
+go/cmd/safer-exec/cbom.go
+  s_3d6c949e7e1791::t_18b30091e7527e 76-80
+  s_3d6c949e7e1791::t_7006816169f6e1 81-89
+  s_3d6c949e7e1791::t_c97e00788d8c07 314
+  s_3d6c949e7e1791::t_c0edf0f9c255f3 274-278
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f598bf865efe4ec73d97a4601f1a2dc43d9668bd",
+  "prompts": {},
+  "sessions": {
+    "s_3d6c949e7e1791": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "sess_9bf120d6-7ec5-4c91-8388-7b0a82274d7e",
+        "model": "GLM-5.3"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
