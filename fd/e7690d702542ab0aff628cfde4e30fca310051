@@ -1,0 +1,55 @@
+docs/_sidebar.md
+  s_0a1bfd2004daf9::t_405e4a5e2a7770 1-15
+docs/_coverpage.md
+  s_0a1bfd2004daf9::t_bdca2835dd2889 1-12
+docs/crypto-tracing.md
+  s_0a1bfd2004daf9::t_23612e06644754 1-55
+docs/field-guide.md
+  s_0a1bfd2004daf9::t_16e6ef2fe19c16 1-56
+docs/index.html
+  s_0a1bfd2004daf9::t_eec099b0a52bd5 1-177
+docs/observability.md
+  s_0a1bfd2004daf9::t_81c90e7a82cf6e 1-54
+docs/platform-linux.md
+  s_0a1bfd2004daf9::t_fb070555b3e6ac 1-72
+docs/policies.md
+  s_0a1bfd2004daf9::t_4574d5a5f9f762 1-59
+docs/egress-control.md
+  s_0a1bfd2004daf9::t_50d45dffe59338 38
+  s_0a1bfd2004daf9::t_05a3b6fac77ec4 1-33,37,39-48
+  s_0a1bfd2004daf9::t_c28216f2d05696 34-36
+docs/platform-windows.md
+  s_0a1bfd2004daf9::t_b03cae18552c4f 1-6,17-55
+  s_0a1bfd2004daf9::t_e35153a61615dc 7-16
+docs/README.md
+  s_0a1bfd2004daf9::t_09275897655a40 1-56
+docs/security-model.md
+  s_0a1bfd2004daf9::t_843d7f44fe6700 1-54
+docs/platform-matrix.md
+  s_0a1bfd2004daf9::t_2ea1c9fece641a 1-9,12-13,17-18,21-22,24-90
+  s_0a1bfd2004daf9::t_8f6ad8891abb68 10-11,14-16,19-20,23
+docs/platform-macos.md
+  s_0a1bfd2004daf9::t_bb0f971852e214 1-64
+docs/platform-openbsd.md
+  s_0a1bfd2004daf9::t_2c3b6c3ae8e6c5 1-23
+docs/agentic-hooks.md
+  s_0a1bfd2004daf9::t_5ea6cb7b1e0eb0 1-86
+docs/architecture.md
+  s_0a1bfd2004daf9::t_b674b0b1e4347b 1-73
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fde7690d702542ab0aff628cfde4e30fca310051",
+  "prompts": {},
+  "sessions": {
+    "s_0a1bfd2004daf9": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "sess_c16eb99b-7bc6-4762-80dc-c198bfc4edf2",
+        "model": "GLM-5.3"
+      },
+      "human_author": "Prabhu Subramanian <prabhu@appthreat.com>"
+    }
+  }
+}
