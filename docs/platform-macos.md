@@ -1,0 +1,64 @@
+# Sandboxing on macOS
+
+The macOS engine enforces confinement with Seatbelt, Apple's sandbox policy compiler exposed through `sandbox-exec`, plus `setrlimit` quotas. Everything is policy text: the engine translates the JSON ExecConfig into a Seatbelt profile at run time, writes it to a temp file, and launches the target under `sandbox-exec -f <profile>`. Nothing installs kernel extensions, needs root, or modifies the host.
+
+## Profile structure
+
+Every generated profile starts from deny default and imports Apple's base system rules, then layers the run's grants and hardening denies on top. This is a real profile captured from `safer-exec --json --validate-profile --disable-network -- cat sample.txt` on macOS 27.2:
+
+```lisp
+(version 1)
+(deny default)
+(import "system.sb")
+(allow signal)
+(allow mach-lookup (global-name "com.apple.trustd"))
+(allow mach-lookup (global-name "com.apple.trustd.agent"))
+(allow mach-lookup (global-name "com.apple.SystemConfiguration.configd"))
+(allow process-fork)
+(allow process-exec)
+(deny process-exec (literal "/Users/me/work/cdxgen/safer-exec/go/bin/safer-exec-rt"))
+(deny process-exec (literal "/bin/safer-exec")) ...
+(allow file-read* (subpath "/System"))
+(allow file-read* (subpath "/usr/lib"))
+(allow file-read* (subpath "/bin")) ...
+(allow file-read* (subpath "/private/tmp/demo"))
+(allow file-write* (subpath "/tmp"))
+(allow user-preference-read)
+(allow file-read-metadata)
+(deny file-read* (regex #"/\.[^/]+"))
+(deny file-write* (regex #"/\.[^/]+"))
+(deny file-read* file-write* (subpath "/Users/me/Library/Keychains")) ...
+(deny network-outbound)
+```
+
+Several properties of this text are worth reading closely.
+
+**Deny default is the base.** An operation with no matching allow rule fails. The profile never contains a blanket file or network allow; every readable path appears as its own subpath rule, which is what makes `readPaths` per-path rather than advisory.
+
+**The engine denies itself.** The resolved binary path, plus any `safer-exec-rt` found on PATH, is denied for exec, so a sandboxed process cannot start a second engine with a different configuration. The same self-blocking happens on Linux through the block list.
+
+**Metadata travels with subpaths.** For each granted directory the profile adds `file-read-metadata` rules for the parent chain (`/`, `/private`, `/private/tmp`), because path resolution fails without the ability to stat the ancestors. Hidden files are denied by regex (`/\.[^/]+`) unless `allowHidden` is set, so a broad `/tmp` grant still hides dotfiles.
+
+**Sensitive locations are denied explicitly.** Even inside an allowed subpath, Keychains, the TCC database, browser profiles, cookies, `master.passwd`, sudo state and the directory service database get explicit read and write denies. The persistence-write option denies LaunchAgents, plugin loaders and `/usr/local/bin` the same way.
+
+**Trustd is allowed, securityd is not.** The baseline permits `mach-lookup` to `com.apple.trustd`, the certificate trust endpoint that TLS validation needs, but not `com.apple.SecurityServer`, the keychain endpoint. The opt-in `allowSecurityServices` adds securityd and the directory service lookups; the nuget policy is the only built-in that sets it, because .NET's TLS stack talks to securityd.
+
+**Network is rule-expressed.** `deny network-outbound` appears with `disableNetwork`. Host and port grants become `(allow network-outbound (remote tcp-socket ...))` rules with literal endpoints, and under `proxyEgress` the profile confines all egress to the proxy's loopback port alone.
+
+## Resource limits
+
+Three `setrlimit` calls apply the quotas: `RLIMIT_AS` for the address-space cap, `RLIMIT_CPU` for CPU seconds, `RLIMIT_NPROC` for the process count. Not every host accepts every limit; this machine, for instance, rejected `RLIMIT_AS` with EINVAL, and the engine degraded with an explicit warning in `result.messages` ("could not apply memory limit (RLIMIT_AS): invalid argument, memory will not be capped on this host") rather than failing the run. Under `--strict` that degradation becomes a hard error. One real limitation: Seatbelt cannot filter syscalls, so the Linux-only `blockJIT` option has no macOS counterpart, and process control beyond exec rules is not available.
+
+## Violation auditing and dry-run
+
+With `--audit` the engine collects Seatbelt denial reports from the unified log: it queries `log show` from the run's start time with a predicate on sandbox messages and parses lines of the form `Sandbox: <name>(<pid>) deny(<n>) <op> <detail>`. Only deny verbs count, and noisy operation classes (mach-lookup, sysctl-read, user-preference-read, ipc, iokit, system-socket) are dropped. Because `sandbox-exec` execs in place, the launcher PID is the target's PID and attribution uses `pid >= rootPID`, so child attempts are captured too.
+
+`--dry-run` builds a deny-all variant of the profile and collects the same reports, producing the attempted-operations list documented in [observability](observability.md). `--validate-profile` writes the profile to disk and asks `sandbox-exec` to parse it, returning `{valid, profile, errors}`: the profile text in the result is the exact text that would run.
+
+## Learning mode
+
+Learning runs the target under a permissive profile whose interesting rules are `(trace file-read*)`, `(trace file-write*)`, `(trace network-outbound)` and `(trace process-exec)`. Every traced operation lands in the unified log, where the trace parser extracts paths, `IP:PORT` targets from `network-outbound to "..."` lines, and bind targets into listen permissions, then synthesizes the policy. The hardening flags of the learning run (dieWithParent, setUpDev and peers) are preserved into the learned policy so a learn-then-enforce transition does not silently drop them.
+
+## What macOS cannot express
+
+Seatbelt is a policy compiler, not a syscall filter. It has no destination-host condition for outbound traffic (hence the proxy for hostname enforcement), no W^X filtering (hence no `blockJIT`), and no mount-namespace-style filesystem replacement (denial depends on the profile, so a path both allowed by one rule and denied by a more specific rule resolves by Seatbelt's own precedence, which the generator avoids producing). Interpreters and sampling tools that can execute in-memory payload are handled at the exec-policy layer: `blockInterpreters` denies tclsh, wish, perl, the system python, ruby and the sampling tools outright and starves their Tcl/Tk/Ffidl library reads, with `allowWritableDylibLoad` as the documented relaxation for loading dylibs from writable directories.
