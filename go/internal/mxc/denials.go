@@ -63,12 +63,20 @@ func VerboseSibling(path string) string {
 	return path + ".verbose.json"
 }
 
+// loaderNoiseFiles are files the console and input stacks open with write
+// intent while a process starts inside a BaseContainer, independent of the
+// workload. IMM32.DLL is the Input Method Manager; windows-11 hosts open
+// it for every console process.
+var loaderNoiseFiles = map[string]bool{
+	"IMM32.DLL": true,
+}
+
 // IsBaselineNoise reports whether a denial is one every console process
 // produces while starting inside a BaseContainer, independent of what the
-// workload does: a write-intent open of %SystemRoot% itself, a read of the
-// per-user console settings key, and the Win32k GUI conversion that the UI
-// lockdown refuses. Reporting them on every run would only bury real
-// findings.
+// workload does: a write-intent open of %SystemRoot% itself or of the
+// loader files the console stack touches, a read of the per-user console
+// settings key, and the Win32k GUI conversion that the UI lockdown refuses.
+// Reporting them on every run would only bury real findings.
 func IsBaselineNoise(d Denial, systemRoot string) bool {
 	switch d.ResourceType {
 	case "ui":
@@ -77,7 +85,14 @@ func IsBaselineNoise(d Denial, systemRoot string) bool {
 		r := strings.ToUpper(d.Resource)
 		return strings.HasPrefix(r, `\REGISTRY\USER\`) && strings.HasSuffix(r, `\CONSOLE`)
 	case "file":
-		return d.AccessType == "write" && systemRoot != "" && WinIsAbs(d.Resource) && WinEqual(d.Resource, systemRoot)
+		if d.AccessType != "write" || systemRoot == "" || !WinIsAbs(d.Resource) {
+			return false
+		}
+		if WinEqual(d.Resource, systemRoot) {
+			return true
+		}
+		return WinHasPrefix(d.Resource, systemRoot) &&
+			loaderNoiseFiles[strings.ToUpper(WinBase(d.Resource))]
 	}
 	return false
 }
