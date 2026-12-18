@@ -1,0 +1,24 @@
+go/internal/mxc/denials.go
+  s_0a1bfd2004daf9::t_e82529f89e5f80 66-73,76-79,88-95
+go/internal/mxc/denials_test.go
+  s_0a1bfd2004daf9::t_6e0e9cf343b862 25
+  s_0a1bfd2004daf9::t_43fa5c2fddbf10 81-82,92-98,100
+  s_0a1bfd2004daf9::t_f4979c159cc9e5 17
+  s_0a1bfd2004daf9::t_931de27b659d8e 99
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "40b31afe67e81642b1ced9d06abeb621e82a2626",
+  "prompts": {},
+  "sessions": {
+    "s_0a1bfd2004daf9": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "sess_c16eb99b-7bc6-4762-80dc-c198bfc4edf2",
+        "model": "GLM-5.3"
+      },
+      "human_author": "Prabhu Subramanian <prabhu@appthreat.com>"
+    }
+  }
+}
