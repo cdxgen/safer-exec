@@ -48,7 +48,10 @@ async function withTempFile(path, content, fn) {
 /** Node script that GETs a single URL and exits. */
 const nodeScript = (url) => `
 import https from 'node:https';
-https.get('${url}', (res) => { res.resume(); });
+https.get('${url}', (res) => {
+  try { res.socket.getCipher(); } catch {}
+  res.resume();
+});
 `;
 
 /**
