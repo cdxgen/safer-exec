@@ -14,6 +14,7 @@ const sampleReport = `{
     {"resource": "C:\\WINDOWS", "resourceType": "file", "accessType": "write", "pid": 1, "filetime": "1"},
     {"resource": "\\REGISTRY\\USER\\S-1-5-21-1-2-3-1000\\Console", "resourceType": "other", "accessType": "read", "pid": 1, "filetime": "2"},
     {"resource": "ConvertToGui", "resourceType": "ui", "accessType": "unknown", "pid": 1, "filetime": "3"},
+    {"resource": "C:\\Windows\\system32\\IMM32.DLL", "resourceType": "file", "accessType": "write", "pid": 1, "filetime": "3b"},
     {"resource": "C:\\work\\proj\\ro\\out.txt", "resourceType": "file", "accessType": "write", "pid": 2, "filetime": "4"},
     {"resource": "C:\\secrets\\key.pem", "resourceType": "file", "accessType": "read", "pid": 2, "filetime": "5"},
     {"resource": "C:\\tools\\helper.exe", "resourceType": "file", "accessType": "execute", "pid": 2, "filetime": "6"},
@@ -21,7 +22,7 @@ const sampleReport = `{
     {"resource": "93.184.215.14:443", "resourceType": "network", "accessType": "unknown", "pid": 2, "filetime": "8"},
     {"resource": "Handles", "resourceType": "ui", "accessType": "unknown", "pid": 2, "filetime": "9"}
   ],
-  "summary": {"exitCode": 1, "totalDenials": 9, "deniedResourcesTruncated": false}
+  "summary": {"exitCode": 1, "totalDenials": 10, "deniedResourcesTruncated": false}
 }`
 
 func loadSample(t *testing.T) *DenialReport {
@@ -77,6 +78,8 @@ func TestDenialReportDryRunEvents(t *testing.T) {
 func TestIsBaselineNoiseIsNarrow(t *testing.T) {
 	keep := []Denial{
 		{Resource: `C:\Windows\System32\drivers\etc\hosts`, ResourceType: "file", AccessType: "write"},
+		{Resource: `C:\Windows\System32\plant.dll`, ResourceType: "file", AccessType: "write"},
+		{Resource: `C:\work\IMM32.DLL`, ResourceType: "file", AccessType: "write"},
 		{Resource: `C:\Windows`, ResourceType: "file", AccessType: "read"},
 		{Resource: `\REGISTRY\USER\S-1\Software`, ResourceType: "other", AccessType: "read"},
 		{Resource: "Clipboard", ResourceType: "ui"},
@@ -84,6 +87,15 @@ func TestIsBaselineNoiseIsNarrow(t *testing.T) {
 	for _, d := range keep {
 		if IsBaselineNoise(d, `C:\Windows`) {
 			t.Errorf("%+v classified as noise", d)
+		}
+	}
+	noise := []Denial{
+		{Resource: `C:\Windows\system32\IMM32.DLL`, ResourceType: "file", AccessType: "write"},
+		{Resource: `C:\WINDOWS\System32\imm32.dll`, ResourceType: "file", AccessType: "write"},
+	}
+	for _, d := range noise {
+		if !IsBaselineNoise(d, `C:\Windows`) {
+			t.Errorf("%+v not classified as noise", d)
 		}
 	}
 }
