@@ -152,23 +152,29 @@ func TestTLS13HybridKeyExchange(t *testing.T) {
 
 func TestTLS13HelloRetryRequest(t *testing.T) {
 	certs(t)
-	// The client's first key share (X25519) is not acceptable to the server,
-	// which asks for P-384; the observer must follow the retry and its
-	// compatibility ChangeCipherSpec to the real ServerHello.
+	// The client offers three groups but shares only one: the first by
+	// configured order before Go 1.27, the first by the canonical
+	// strength order (P-384) in Go 1.27 and later. The server's pick
+	// (P-256) is therefore never pre-shared on any release, and a
+	// HelloRetryRequest always happens. The observer must follow the
+	// retry and its compatibility ChangeCipherSpec to the real
+	// ServerHello.
 	hs, ok := handshake(t,
-		&tls.Config{InsecureSkipVerify: true, CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP384}},
-		&tls.Config{Certificates: []tls.Certificate{ecCert}, CurvePreferences: []tls.CurveID{tls.CurveP384}}, 0)
-	if !ok || hs.Version != 0x0304 || hs.Group != 0x0018 {
+		&tls.Config{InsecureSkipVerify: true, CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384}},
+		&tls.Config{Certificates: []tls.Certificate{ecCert}, CurvePreferences: []tls.CurveID{tls.CurveP256}}, 0)
+	if !ok || hs.Version != 0x0304 || hs.Group != 0x0017 {
 		t.Fatalf("handshake = %+v (reported %v)", hs, ok)
 	}
 	if !hs.HelloRetry {
 		t.Errorf("HelloRetryRequest not kept on the result: %+v", hs)
 	}
-	if want := []uint16{0x001D, 0x0018}; !equalGroups(hs.OfferedGroups, want) {
-		t.Errorf("first hello offer = %v, want %v", hs.OfferedGroups, want)
+	// All three offered groups appear; their order follows the Go
+	// release's preference logic, so only the set is asserted.
+	if want := []uint16{0x001D, 0x0017, 0x0018}; !sameGroupSet(hs.OfferedGroups, want) {
+		t.Errorf("first hello offer = %v, want the set %v", hs.OfferedGroups, want)
 	}
 	// The second hello carries the key share the server asked for.
-	if want := []uint16{0x0018}; !equalGroups(hs.RetryKeyShareGroups, want) {
+	if want := []uint16{0x0017}; !equalGroups(hs.RetryKeyShareGroups, want) {
 		t.Errorf("retry key share = %v, want %v", hs.RetryKeyShareGroups, want)
 	}
 	if hs.ClientHelloBytes <= 0 || hs.ClientHelloBytes > clientLimit {
@@ -207,9 +213,17 @@ func TestTLS13DefaultClientOffer(t *testing.T) {
 	if hs.Group != hs.OfferedGroups[0] {
 		t.Errorf("negotiated %#04x, most preferred offer %#04x", hs.Group, hs.OfferedGroups[0])
 	}
-	if !equalGroups(hs.KeyShareGroups, []uint16{hs.OfferedGroups[0], 0x001D}) &&
-		!equalGroups(hs.KeyShareGroups, []uint16{hs.OfferedGroups[0]}) {
+	// The first share targets the most preferred offer, and every share
+	// targets an offered group. Which fallback groups are shared alongside
+	// it follows the release: X25519 before Go 1.27, P-384 with the
+	// demoted-256-bit-ECC default of Go 1.27.
+	if len(hs.KeyShareGroups) == 0 || hs.KeyShareGroups[0] != hs.OfferedGroups[0] {
 		t.Errorf("key shares %v for offer %v", hs.KeyShareGroups, hs.OfferedGroups[0])
+	}
+	for _, g := range hs.KeyShareGroups {
+		if !containsGroup(hs.OfferedGroups, g) {
+			t.Errorf("key share %#04x is not an offered group", g)
+		}
 	}
 	if got := PQOutcome(hs); got != "negotiated" {
 		t.Errorf("PQOutcome = %q, want negotiated (offered %v, negotiated %s)",
@@ -227,17 +241,24 @@ func TestTLS13ClassicalClientOffer(t *testing.T) {
 	if !ok {
 		t.Fatal("no handshake reported")
 	}
-	// P-256 and P-384, in this order in every release: the order of
-	// CurvePreferences is the default order filtered to the enabled set, and
-	// both put secp256r1 first.
-	if want := []uint16{0x0017, 0x0018}; !equalGroups(hs.OfferedGroups, want) {
-		t.Errorf("offer = %v, want %v", hs.OfferedGroups, want)
+	// P-256 and P-384 are offered; which comes first follows the release's
+	// preference order (configured order before Go 1.27, strength order
+	// with P-384 first in Go 1.27 and later), so the set is asserted and
+	// the rest stays relative to the observed offer. The server (the same
+	// crypto/tls) accepts the client's most preferred group.
+	if want := []uint16{0x0017, 0x0018}; !sameGroupSet(hs.OfferedGroups, want) {
+		t.Errorf("offer = %v, want the set %v", hs.OfferedGroups, want)
 	}
-	if want := []uint16{0x0017}; !equalGroups(hs.KeyShareGroups, want) {
-		t.Errorf("key shares = %v, want %v", hs.KeyShareGroups, want)
+	if len(hs.KeyShareGroups) == 0 || hs.KeyShareGroups[0] != hs.OfferedGroups[0] {
+		t.Errorf("key shares = %v (offered %v)", hs.KeyShareGroups, hs.OfferedGroups)
 	}
-	if hs.Group != 0x0017 {
-		t.Errorf("negotiated %#04x, want 0x0017", hs.Group)
+	for _, g := range hs.KeyShareGroups {
+		if !containsGroup(hs.OfferedGroups, g) {
+			t.Errorf("key share %#04x is not an offered group", g)
+		}
+	}
+	if hs.Group != hs.OfferedGroups[0] {
+		t.Errorf("negotiated %#04x, most preferred offer %#04x", hs.Group, hs.OfferedGroups[0])
 	}
 	if got := PQOutcome(hs); got != "not-offered" {
 		t.Errorf("PQOutcome = %q, want not-offered", got)
@@ -250,6 +271,29 @@ func equalGroups(got, want []uint16) bool {
 	}
 	for i := range got {
 		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func containsGroup(groups []uint16, want uint16) bool {
+	for _, g := range groups {
+		if g == want {
+			return true
+		}
+	}
+	return false
+}
+
+// sameGroupSet compares groups the way release-independent assertions need:
+// the same members, in any order.
+func sameGroupSet(got, want []uint16) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for _, g := range want {
+		if !containsGroup(got, g) {
 			return false
 		}
 	}
