@@ -1,0 +1,19 @@
+tests/httptrace.test.js
+  s_0a1bfd2004daf9::t_9856a3989e24ae 51-54
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b4d9ee00423dfc93a5b55c0937a15e6c6e3f823a",
+  "prompts": {},
+  "sessions": {
+    "s_0a1bfd2004daf9": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "sess_c16eb99b-7bc6-4762-80dc-c198bfc4edf2",
+        "model": "GLM-5.3"
+      },
+      "human_author": "Prabhu Subramanian <prabhu@appthreat.com>"
+    }
+  }
+}
