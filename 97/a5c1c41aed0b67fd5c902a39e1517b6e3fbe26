@@ -1,0 +1,22 @@
+go/internal/tlsobserve/tlsobserve_test.go
+  s_0a1bfd2004daf9::t_295ec6e427e5d4 216-220,223-226
+  s_0a1bfd2004daf9::t_5f0e7aa630e6b7 155-161,163-165,171-174,177
+  s_0a1bfd2004daf9::t_ac73f794826143 244-250,252-253,255-261
+  s_0a1bfd2004daf9::t_39cca37c966803 227,280-302
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "97a5c1c41aed0b67fd5c902a39e1517b6e3fbe26",
+  "prompts": {},
+  "sessions": {
+    "s_0a1bfd2004daf9": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "sess_c16eb99b-7bc6-4762-80dc-c198bfc4edf2",
+        "model": "GLM-5.3"
+      },
+      "human_author": "Prabhu Subramanian <prabhu@appthreat.com>"
+    }
+  }
+}
