@@ -564,8 +564,8 @@ func attachCommandProbes(tracer httptrace.Tracer, cfg config.ExecConfig) {
 
 		// Resolve shebang if the command is a script
 		if data, err := os.ReadFile(cmdPath); err == nil && len(data) > 2 && data[0] == '#' && data[1] == '!' {
-			shebang := string(data[:bytes.IndexByte(data, '\n')])
-			parts := strings.Fields(shebang[2:])
+			shebang, _, _ := bytes.Cut(data[2:], []byte{'\n'})
+			parts := strings.Fields(string(shebang))
 			if len(parts) > 0 {
 				interp := parts[0]
 				if strings.HasSuffix(interp, "/env") && len(parts) > 1 {
