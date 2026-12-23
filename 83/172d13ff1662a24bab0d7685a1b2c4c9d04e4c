@@ -1,0 +1,29 @@
+.github/tmp/e2e.mjs
+  s_145e8a11342662::t_1adec8187073aa 1-78
+.github/workflows/actions.lock
+  s_145e8a11342662::t_b3d0b0c7c4926a 7-11,13-18,21-30,33,38,43,48,53,58,63,68,73,78,83,88
+.github/workflows/binary-builds.yml
+  s_145e8a11342662::t_69d58bf42da913 55,60,67,254,263
+.github/workflows/ci.yml
+  s_145e8a11342662::t_2fd194cfbab05a 42,47,72,98,105,116,135,140,146,177,200,205,259,264,279,326,331,337,343,384,389,395,401
+.github/workflows/publish-image.yml
+  s_145e8a11342662::t_dbf350380baeea 23,28,31,34,42,54
+.github/workflows/tmp-trace-scope.yml
+  s_145e8a11342662::t_ae2b7b4ae5b1d9 1-60
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "83172d13ff1662a24bab0d7685a1b2c4c9d04e4c",
+  "prompts": {},
+  "sessions": {
+    "s_145e8a11342662": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9cf35589-d87d-46a1-a345-bc044ab7949b",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
