@@ -326,66 +326,7 @@ func run(cfg config.ExecConfig) error {
 				}
 			}
 
-			// Resolve command path to attach static uprobes to target binary
-			var cmdPath string
-			if filepath.IsAbs(cfg.Cmd) {
-				cmdPath = cfg.Cmd
-			} else if cfg.WorkingDir != "" {
-				cmdPath = filepath.Join(cfg.WorkingDir, cfg.Cmd)
-				if _, err := os.Stat(cmdPath); err != nil {
-					cmdPath, _ = exec.LookPath(cfg.Cmd)
-				}
-			} else {
-				cmdPath, _ = exec.LookPath(cfg.Cmd)
-			}
-			if cmdPath == "" {
-				cmdPath = cfg.Cmd
-			}
-
-			// Collect all candidate binary paths and deduplicate before
-			// attaching uprobes, to avoid attaching the same probe twice.
-			probeTargets := make(map[string]bool)
-			if cmdPath != "" {
-				probeTargets[cmdPath] = true
-
-				// Resolve shebang if the command is a script
-				if data, err := os.ReadFile(cmdPath); err == nil && len(data) > 2 && data[0] == '#' && data[1] == '!' {
-					shebang := string(data[:bytes.IndexByte(data, '\n')])
-					parts := strings.Fields(shebang[2:])
-					if len(parts) > 0 {
-						interp := parts[0]
-						if strings.HasSuffix(interp, "/env") && len(parts) > 1 {
-							interp = parts[1]
-						}
-						if interpPath, err := exec.LookPath(interp); err == nil {
-							probeTargets[interpPath] = true
-						}
-					}
-				}
-				// Add well-known interpreter paths for package managers
-				switch filepath.Base(cmdPath) {
-				case "npm", "npx", "yarn", "pnpm", "corepack":
-					if nodePath, err := exec.LookPath("node"); err == nil {
-						probeTargets[nodePath] = true
-					}
-				case "bun":
-					if bunPath, err := exec.LookPath("bun"); err == nil {
-						probeTargets[bunPath] = true
-					}
-				case "deno":
-					if denoPath, err := exec.LookPath("deno"); err == nil {
-						probeTargets[denoPath] = true
-					}
-				case "pip", "pip3", "pipenv", "poetry", "uv":
-					if pythonPath, err := exec.LookPath("python3"); err == nil {
-						probeTargets[pythonPath] = true
-					}
-				}
-			}
-			for p := range probeTargets {
-				_ = httpTracer.AttachStaticOpenSSL(p)
-				_ = httpTracer.AttachGoTLS(p)
-			}
+			attachCommandProbes(tr, cfg)
 		} else {
 			warnf("http-trace: %v", err2)
 		}
@@ -596,6 +537,71 @@ func run(cfg config.ExecConfig) error {
 	return nil
 }
 
+// attachCommandProbes attaches uprobes to the command's own executable, and to
+// the interpreter that runs it, for the TLS libraries they are linked with
+// statically.
+func attachCommandProbes(tracer httptrace.Tracer, cfg config.ExecConfig) {
+	var cmdPath string
+	if filepath.IsAbs(cfg.Cmd) {
+		cmdPath = cfg.Cmd
+	} else if cfg.WorkingDir != "" {
+		cmdPath = filepath.Join(cfg.WorkingDir, cfg.Cmd)
+		if _, err := os.Stat(cmdPath); err != nil {
+			cmdPath, _ = exec.LookPath(cfg.Cmd)
+		}
+	} else {
+		cmdPath, _ = exec.LookPath(cfg.Cmd)
+	}
+	if cmdPath == "" {
+		cmdPath = cfg.Cmd
+	}
+
+	// Collect all candidate binary paths and deduplicate before
+	// attaching uprobes, to avoid attaching the same probe twice.
+	probeTargets := make(map[string]bool)
+	if cmdPath != "" {
+		probeTargets[cmdPath] = true
+
+		// Resolve shebang if the command is a script
+		if data, err := os.ReadFile(cmdPath); err == nil && len(data) > 2 && data[0] == '#' && data[1] == '!' {
+			shebang := string(data[:bytes.IndexByte(data, '\n')])
+			parts := strings.Fields(shebang[2:])
+			if len(parts) > 0 {
+				interp := parts[0]
+				if strings.HasSuffix(interp, "/env") && len(parts) > 1 {
+					interp = parts[1]
+				}
+				if interpPath, err := exec.LookPath(interp); err == nil {
+					probeTargets[interpPath] = true
+				}
+			}
+		}
+		// Add well-known interpreter paths for package managers
+		switch filepath.Base(cmdPath) {
+		case "npm", "npx", "yarn", "pnpm", "corepack":
+			if nodePath, err := exec.LookPath("node"); err == nil {
+				probeTargets[nodePath] = true
+			}
+		case "bun":
+			if bunPath, err := exec.LookPath("bun"); err == nil {
+				probeTargets[bunPath] = true
+			}
+		case "deno":
+			if denoPath, err := exec.LookPath("deno"); err == nil {
+				probeTargets[denoPath] = true
+			}
+		case "pip", "pip3", "pipenv", "poetry", "uv":
+			if pythonPath, err := exec.LookPath("python3"); err == nil {
+				probeTargets[pythonPath] = true
+			}
+		}
+	}
+	for p := range probeTargets {
+		_ = tracer.AttachStaticOpenSSL(p)
+		_ = tracer.AttachGoTLS(p)
+	}
+}
+
 // traceDescendants has the tracer follow every process started from now on by
 // this one, and reports whether it can. Without that the callers select
 // processes from /proc, or record all of them.
@@ -762,6 +768,7 @@ func runLearn(cfg config.ExecConfig) error {
 			if !traceDescendants(tr) {
 				_ = tr.SetTraceAll(true)
 			}
+			attachCommandProbes(tr, cfg)
 			done := make(chan struct{})
 			httpEntriesDone = done
 			go func() {
