@@ -25,6 +25,7 @@ import (
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
 	"golang.org/x/net/http2/hpack"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -236,14 +237,16 @@ var drainTimeout = 5 * time.Second
 
 // linuxTracer is the Linux eBPF implementation of Tracer.
 type linuxTracer struct {
-	mu        sync.Mutex
-	objs      bpfObjects
-	links     []link.Link
-	reader    ringReader
-	eventsCh  chan HTTPEvent
-	readDone  chan struct{} // closed when readLoop has returned
-	done      chan struct{} // closed to abandon a drain nobody is reading
-	closeOnce sync.Once
+	mu    sync.Mutex
+	objs  bpfObjects
+	links []link.Link
+	// perfEvents are the descriptors openTracepointEvents returned.
+	perfEvents []int
+	reader     ringReader
+	eventsCh   chan HTTPEvent
+	readDone   chan struct{} // closed when readLoop has returned
+	done       chan struct{} // closed to abandon a drain nobody is reading
+	closeOnce  sync.Once
 
 	// hpackMu protects hpackDecoders.
 	hpackMu       sync.Mutex
@@ -743,6 +746,10 @@ func (t *linuxTracer) detach() {
 		l.Close()
 	}
 	t.links = nil
+	for _, fd := range t.perfEvents {
+		_ = unix.Close(fd)
+	}
+	t.perfEvents = nil
 }
 
 func (t *linuxTracer) release() {
@@ -1023,78 +1030,7 @@ func (t *linuxTracer) EnableCryptoTracing() error {
 	}
 
 	// Attach unified socket tracepoints if compiled
-	if t.objs.TraceSysEnterRead != nil {
-		l, err := link.Tracepoint("syscalls", "sys_enter_read", t.objs.TraceSysEnterRead, nil)
-		if err == nil {
-			t.mu.Lock()
-			t.links = append(t.links, l)
-			t.mu.Unlock()
-		}
-	}
-	if t.objs.TraceSysExitRead != nil {
-		l, err := link.Tracepoint("syscalls", "sys_exit_read", t.objs.TraceSysExitRead, nil)
-		if err == nil {
-			t.mu.Lock()
-			t.links = append(t.links, l)
-			t.mu.Unlock()
-		}
-	}
-	if t.objs.TraceSysEnterWrite != nil {
-		l, err := link.Tracepoint("syscalls", "sys_enter_write", t.objs.TraceSysEnterWrite, nil)
-		if err == nil {
-			t.mu.Lock()
-			t.links = append(t.links, l)
-			t.mu.Unlock()
-		}
-	}
-	if t.objs.TraceSysExitWrite != nil {
-		l, err := link.Tracepoint("syscalls", "sys_exit_write", t.objs.TraceSysExitWrite, nil)
-		if err == nil {
-			t.mu.Lock()
-			t.links = append(t.links, l)
-			t.mu.Unlock()
-		}
-	}
-	if t.objs.TraceSysEnterSendto != nil {
-		l, err := link.Tracepoint("syscalls", "sys_enter_sendto", t.objs.TraceSysEnterSendto, nil)
-		if err == nil {
-			t.mu.Lock()
-			t.links = append(t.links, l)
-			t.mu.Unlock()
-		}
-	}
-	if t.objs.TraceSysExitSendto != nil {
-		l, err := link.Tracepoint("syscalls", "sys_exit_sendto", t.objs.TraceSysExitSendto, nil)
-		if err == nil {
-			t.mu.Lock()
-			t.links = append(t.links, l)
-			t.mu.Unlock()
-		}
-	}
-	if t.objs.TraceSysEnterRecvfrom != nil {
-		l, err := link.Tracepoint("syscalls", "sys_enter_recvfrom", t.objs.TraceSysEnterRecvfrom, nil)
-		if err == nil {
-			t.mu.Lock()
-			t.links = append(t.links, l)
-			t.mu.Unlock()
-		}
-	}
-	if t.objs.TraceSysExitRecvfrom != nil {
-		l, err := link.Tracepoint("syscalls", "sys_exit_recvfrom", t.objs.TraceSysExitRecvfrom, nil)
-		if err == nil {
-			t.mu.Lock()
-			t.links = append(t.links, l)
-			t.mu.Unlock()
-		}
-	}
-	if t.objs.TraceSysEnterConnect != nil {
-		l, err := link.Tracepoint("syscalls", "sys_enter_connect", t.objs.TraceSysEnterConnect, nil)
-		if err == nil {
-			t.mu.Lock()
-			t.links = append(t.links, l)
-			t.mu.Unlock()
-		}
-	}
+	t.attachSyscallTracepoints()
 
 	// Attach cryptographic operations uprobes
 	libcryptoPaths := []string{
@@ -1159,6 +1095,92 @@ func (t *linuxTracer) EnableCryptoTracing() error {
 
 	go t.readCipherLoop()
 	return nil
+}
+
+// attachSyscallTracepoints attaches the socket-level programs to their syscall
+// tracepoints. A failed attachment is reported and the others still go ahead.
+func (t *linuxTracer) attachSyscallTracepoints() {
+	for _, tp := range []struct {
+		name string
+		prog *ebpf.Program
+	}{
+		{"sys_enter_read", t.objs.TraceSysEnterRead},
+		{"sys_exit_read", t.objs.TraceSysExitRead},
+		{"sys_enter_write", t.objs.TraceSysEnterWrite},
+		{"sys_exit_write", t.objs.TraceSysExitWrite},
+		{"sys_enter_sendto", t.objs.TraceSysEnterSendto},
+		{"sys_exit_sendto", t.objs.TraceSysExitSendto},
+		{"sys_enter_recvfrom", t.objs.TraceSysEnterRecvfrom},
+		{"sys_exit_recvfrom", t.objs.TraceSysExitRecvfrom},
+		{"sys_enter_connect", t.objs.TraceSysEnterConnect},
+	} {
+		if tp.prog == nil {
+			continue
+		}
+		l, err := link.Tracepoint("syscalls", tp.name, tp.prog, nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "safer-exec: warning: failed to attach tracepoint %s: %v\n", tp.name, err)
+			continue
+		}
+		t.mu.Lock()
+		t.links = append(t.links, l)
+		t.mu.Unlock()
+		if !strings.HasPrefix(tp.name, "sys_enter_") {
+			continue
+		}
+		events, err := openTracepointEvents(tp.name)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "safer-exec: warning: tracepoint %s may miss system calls made off CPU 0: %v\n", tp.name, err)
+		}
+		t.mu.Lock()
+		t.perfEvents = append(t.perfEvents, events...)
+		t.mu.Unlock()
+	}
+}
+
+// openTracepointEvents opens a perf event for a syscall entry tracepoint on every
+// online CPU but CPU 0, and returns their descriptors, which have to stay open
+// for as long as the program is attached.
+//
+// link.Tracepoint opens one perf event, on CPU 0. That is normally enough,
+// because an attached program runs on every CPU. Some stable kernels (7.1.6, and
+// Ubuntu's 7.0) carry a backport that leaves the syscall entry tracepoint early
+// on a CPU without a perf event, before any program runs, when the kernel copies
+// user memory into the trace record, as it does for write. These events have no
+// program and take no samples, so the program still runs once per system call.
+func openTracepointEvents(name string) ([]int, error) {
+	var raw []byte
+	var err error
+	for _, tracefs := range []string{"/sys/kernel/tracing", "/sys/kernel/debug/tracing"} {
+		if raw, err = os.ReadFile(filepath.Join(tracefs, "events/syscalls", name, "id")); err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	id, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	cpus, err := ebpf.PossibleCPU()
+	if err != nil {
+		return nil, err
+	}
+
+	var events []int
+	for cpu := 1; cpu < cpus; cpu++ {
+		attr := unix.PerfEventAttr{Type: unix.PERF_TYPE_TRACEPOINT, Config: id}
+		fd, err := unix.PerfEventOpen(&attr, -1, cpu, -1, unix.PERF_FLAG_FD_CLOEXEC)
+		if errors.Is(err, unix.ENODEV) {
+			continue // the CPU is offline
+		}
+		if err != nil {
+			return events, fmt.Errorf("open perf event on CPU %d: %w", cpu, err)
+		}
+		events = append(events, fd)
+	}
+	return events, nil
 }
 
 // attachLibProbe probes known library paths and attaches
