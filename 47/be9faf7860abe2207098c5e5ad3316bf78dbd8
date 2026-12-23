@@ -1,0 +1,19 @@
+go/cmd/safer-exec/engine_linux.go
+  s_145e8a11342662::t_441f28251eb0da 567-568
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "47be9faf7860abe2207098c5e5ad3316bf78dbd8",
+  "prompts": {},
+  "sessions": {
+    "s_145e8a11342662": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9cf35589-d87d-46a1-a345-bc044ab7949b",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
