@@ -1,0 +1,97 @@
+npm/src/policies/cdxgen.js
+  s_0006fa0aacffc5::t_66c70973a08249 40-42
+SKILL.md
+  s_0006fa0aacffc5::t_0a185ca90da426 55-56
+npm/src/policies/pypi.js
+  s_0006fa0aacffc5::t_66c70973a08249 45-47
+npm/src/policies/yarn.js
+  s_0006fa0aacffc5::t_66c70973a08249 33-35
+  s_0006fa0aacffc5::t_9d36ac6d4737b8 74-75
+go/internal/mxc/translate_test.go
+  s_0006fa0aacffc5::t_0ea241201bacc1 816-832
+npm/src/policies/npm.js
+  s_0006fa0aacffc5::t_66c70973a08249 34-36
+npm/src/registry-settings.test.js
+  s_0006fa0aacffc5::t_fdfa7133748a6a 1-289,295,297-317,328-375,378-402,406-483,488-585
+  s_0006fa0aacffc5::t_4dfe5075c9d13a 403-405,484-487
+  s_0006fa0aacffc5::t_72bccd4707cb03 376-377
+  s_0006fa0aacffc5::t_80b64523e756b2 290-294,296
+  s_0006fa0aacffc5::t_c44bd67a293307 318-327
+docs/policies.md
+  s_0006fa0aacffc5::t_0a185ca90da426 32-35
+go/internal/config/env.go
+  s_0006fa0aacffc5::t_66c70973a08249 72-75,84-88,100-101
+  s_0006fa0aacffc5::t_19d0d9736e9434 102-103
+npm/src/policies/uv.js
+  s_0006fa0aacffc5::t_66c70973a08249 72-74
+npm/src/policies/nuget.js
+  s_0006fa0aacffc5::t_66c70973a08249 61-63
+npm/src/index.js
+  s_0006fa0aacffc5::t_66c70973a08249 61-65,256,272-280,555-558,603-643,647,649-653,716-718,753-756,1041,2153,2156,2209-2210,2254,2363-2367,2372,2414-2436,2438-2439,2442-2445,2451-2455,2503,2505,2507-2527,2548-2550,2552,2626
+  s_0006fa0aacffc5::t_80b64523e756b2 644-646,648
+npm/src/policies/bun.js
+  s_0006fa0aacffc5::t_66c70973a08249 41-43
+go/internal/config/settings_env_test.go
+  s_0006fa0aacffc5::t_e6ffe8c065d5b6 1-29
+npm/src/policies/rubygems.js
+  s_0006fa0aacffc5::t_66c70973a08249 49-51
+go/cmd/safer-exec/engine_darwin.go
+  s_0006fa0aacffc5::t_66c70973a08249 1211-1215,1404-1418
+  s_0006fa0aacffc5::t_2ba4e96fabb833 1419-1420
+README.md
+  s_0006fa0aacffc5::t_9d36ac6d4737b8 957
+  s_0006fa0aacffc5::t_0a185ca90da426 421,480,925-956,958-961
+  s_0006fa0aacffc5::t_41476a78be346a 962
+npm/src/policies/composer.js
+  s_0006fa0aacffc5::t_66c70973a08249 45-47
+npm/src/policies/gomod.js
+  s_0006fa0aacffc5::t_66c70973a08249 28-30
+npm/src/policies/pnpm.js
+  s_0006fa0aacffc5::t_9d36ac6d4737b8 145-146
+  s_0006fa0aacffc5::t_66c70973a08249 103-105
+npm/src/policies/registrySettings.js
+  s_0006fa0aacffc5::t_9d36ac6d4737b8 613,630
+  s_0006fa0aacffc5::t_3cfb06315f9d3d 1-612,614-629,631-702
+npm/src/policies/cargo.js
+  s_0006fa0aacffc5::t_66c70973a08249 30-32
+go/cmd/safer-exec/seatbelt_settings_test.go
+  s_0006fa0aacffc5::t_e6ffe8c065d5b6 1-41
+go/cmd/safer-exec/main.go
+  s_0006fa0aacffc5::t_66c70973a08249 122
+npm/src/policies/maven.js
+  s_0006fa0aacffc5::t_66c70973a08249 34-36
+THREAT-MODEL.md
+  s_0006fa0aacffc5::t_0a185ca90da426 60-61,244-279
+  s_0006fa0aacffc5::t_f72b0d9c47daf5 280
+go/cmd/safer-exec/engine_linux.go
+  s_0006fa0aacffc5::t_9d36ac6d4737b8 2334
+  s_0006fa0aacffc5::t_66c70973a08249 2322-2333,2335-2342
+  s_0006fa0aacffc5::t_9a11cc4c9b8442 17,2343-2344
+go/internal/config/config.go
+  s_0006fa0aacffc5::t_66c70973a08249 6-7,335-344,892-894
+  s_0006fa0aacffc5::t_47108c4f496e34 895
+go/internal/config/merge.go
+  s_0006fa0aacffc5::t_06aa3e8559e6d7 52-56
+go/internal/mxc/translate.go
+  s_0006fa0aacffc5::t_0a288af85d77a3 346-351
+npm/src/cli.js
+  s_0006fa0aacffc5::t_d6cb7c4f300afa 144-145,398-403,478,562-574
+npm/src/visibility.js
+  s_0006fa0aacffc5::t_5b1af227ad901d 339-340,381,417,465-466,486
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2006c4b69f91677009334ea42c746583ad7936ca",
+  "prompts": {},
+  "sessions": {
+    "s_0006fa0aacffc5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d3c4075b-78ba-4fe0-9c8d-5a3ae8ca2085",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
