@@ -1,0 +1,41 @@
+go/internal/httptrace/cipher_correlation_test.go
+  s_145e8a11342662::t_9de33ecbd23d26 174-175,182-187
+  s_145e8a11342662::t_03da431fead6da 173,176-181,188-224,230-231,238-239
+  s_145e8a11342662::t_71ff47394b1e5f 225-229,232-237
+  s_145e8a11342662::t_623d2e497be7c1 17,37,39-40
+go/cmd/safer-exec/engine_linux.go
+  s_145e8a11342662::t_be8f3ee27f7cfa 266,299,733,778,1055,1158-1159,1161,1173
+  s_145e8a11342662::t_03da431fead6da 289,495,595-633,646-659,665,668-673,676-677,679-680,748-749,751,806,1160
+docs/crypto-tracing.md
+  s_145e8a11342662::t_40168fac466cce 30-31
+go/cmd/safer-exec/crypto_result_linux_test.go
+  s_145e8a11342662::t_9de33ecbd23d26 1-70
+.github/workflows/ci.yml
+  s_145e8a11342662::t_5679f88b486e1c 225-231
+go/internal/httptrace/httptrace_linux.go
+  s_145e8a11342662::t_0a8f275cb27992 1474-1481,1484-1486,1488-1489,1492
+  s_145e8a11342662::t_623d2e497be7c1 223-236,242,244-245,254,256,261-264,377,383,695-697,700-702,707,712-741,745-749,778,780,786,1209-1212,1216-1248,1250,1338,1350-1352,1354-1357,1359-1380,1382,1384-1388,1391,1393-1397,1399-1401,1407-1408,1410-1412,1414-1416,1418-1447,1450-1472,1482-1483,1487,1490
+go/internal/httptrace/close_linux_test.go
+  s_145e8a11342662::t_03da431fead6da 1-133,137-148,151-152,174-175
+  s_145e8a11342662::t_9de33ecbd23d26 134-136,149-150,153-173
+go/internal/httptrace/httptrace.go
+  s_145e8a11342662::t_623d2e497be7c1 114-116,128-133
+  s_145e8a11342662::t_331c458d4cdc84 134-135
+  s_145e8a11342662::t_03da431fead6da 108-113
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fbe794c315d499695231e0069c7d69b597225d70",
+  "prompts": {},
+  "sessions": {
+    "s_145e8a11342662": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9cf35589-d87d-46a1-a345-bc044ab7949b",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
