@@ -42,6 +42,9 @@ export function pypiPolicy() {
   const { pythonBin, pythonLib } = getPythonPaths();
 
   return {
+    // Caller and file settings that route packages to a registry.
+    registrySettings: ['python'],
+
     allowHosts: [
       'pypi.org',
       'files.pythonhosted.org',

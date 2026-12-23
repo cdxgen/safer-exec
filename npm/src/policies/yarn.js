@@ -30,6 +30,9 @@ export function yarnPolicy() {
   const cwd = process.cwd();
 
   return {
+    // Caller and file settings that route packages to a registry.
+    registrySettings: ['yarn'],
+
     allowHosts: [
       'registry.npmjs.org',
       'registry.yarnpkg.com',
@@ -68,6 +71,8 @@ export function yarnPolicy() {
       npm_config_loglevel: 'warn',
       npm_config_ignore_scripts: 'true',
       YARN_ENABLE_SCRIPTS: 'false',
+      // A project .yarnrc.yml may set yarnPath, which runs that file as Yarn.
+      YARN_IGNORE_PATH: '1',
     },
 
     blockFork: true,

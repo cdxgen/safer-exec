@@ -31,6 +31,9 @@ export function mavenPolicy() {
   const jdkPath = resolveJdkPath();
 
   return {
+    // Caller and file settings that route packages to a registry.
+    registrySettings: ['maven', 'gradle'],
+
     allowHosts: [
       'repo.maven.apache.org',
       'repo1.maven.org',

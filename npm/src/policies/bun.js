@@ -38,6 +38,9 @@ export function bunPolicy() {
   const { bunBin, bunInstall } = resolveBunPaths(home);
 
   return {
+    // Caller and file settings that route packages to a registry.
+    registrySettings: ['bun'],
+
     allowHosts: [
       'registry.npmjs.org',
       'jsr.io',

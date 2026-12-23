@@ -49,6 +49,11 @@ func MergePolicies(base, observed *PolicyFile) *PolicyFile {
 		merged.Extends = observed.Extends
 	}
 
+	merged.RegistrySettings = base.RegistrySettings
+	if len(merged.RegistrySettings) == 0 {
+		merged.RegistrySettings = observed.RegistrySettings
+	}
+
 	// Filesystem — union, dedup
 	merged.ReadPaths = unionStrings(base.ReadPaths, observed.ReadPaths)
 	merged.WritePaths = unionStrings(base.WritePaths, observed.WritePaths)

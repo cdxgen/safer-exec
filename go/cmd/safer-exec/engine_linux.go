@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2315,6 +2316,29 @@ func setupFilesystem(cfg config.ExecConfig) error {
 			}
 			warnf("bind mount %s: %v", sourcePath, err)
 			continue
+		}
+	}
+
+	// Registry settings files stay read-only even inside a writable mount, so
+	// they are bound again on top of the write paths.
+	for _, path := range cfg.SettingsPaths {
+		if !slices.Contains(cfg.ReadPaths, path) {
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			continue
+		}
+		target := filepath.Join(newRoot, path)
+		if err := bindMount(resolved, target, bindUseFd); err == nil {
+			err = remountReadOnly(target)
+			if err != nil {
+				return fmt.Errorf("remount %s read-only: %w", path, err)
+			}
+		} else if cfg.Strict {
+			return fmt.Errorf("bind mount %s: %w", path, err)
+		} else {
+			warnf("bind mount %s: %v", path, err)
 		}
 	}
 

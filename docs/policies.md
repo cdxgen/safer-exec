@@ -29,6 +29,10 @@ The execution posture is deliberately hostile toward install scripts. Most polic
 
 Two design choices recur and are worth naming. First, install scripts never run with the ability to start arbitrary programs: the package managers themselves are the allowed executables, and their script hooks are disabled through environment variables where the manager supports it. Second, the nuget policy is the only one that opts into `allowSecurityServices` on macOS, because .NET's TLS stack talks to securityd; cert validation through trustd needs no such grant, which is why the others do not carry it.
 
+## Registry settings
+
+The package-tool policies keep the caller's registry variables and configuration files for their own tool, so that a sandboxed install reaches the same private registry as an unsandboxed one instead of the public default. The files are read-only, only routing variables are admitted, and each policy receives only its own family. The preset is on by default and can carry registry credentials into the sandbox. Turn it off with `--no-registry-settings`, `registrySettings(false)` or `"registrySettings": false` in a policy file. The [README](https://github.com/cdxgen/safer-exec#registry-settings-registry-settings) lists the variables and files per tool, and the [threat model](https://github.com/cdxgen/safer-exec/blob/main/THREAT-MODEL.md) lists the credentials exposed.
+
 ## Policy files
 
 A policy file is JSON with the same fields the fluent API accepts. `extends` names a built-in policy as the base; your fields are merged over it with set-union for lists, object merge for environment variables, and positive-boolean OR for flags, so an explicit user choice wins over the preset. Paths expand `~`, `$HOME`, `$PWD`, `$CWD`, `$TMPDIR` and `$TEMP` before use.

@@ -69,6 +69,9 @@ export function uvPolicy() {
   }
 
   return {
+    // Caller and file settings that route packages to a registry.
+    registrySettings: ['python'],
+
     allowHosts: [
       'pypi.org',
       'files.pythonhosted.org',

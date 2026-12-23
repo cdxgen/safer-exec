@@ -1208,6 +1208,11 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 		sb.WriteString("(deny file-write* (regex #\"/\\.[^/]+\"))\n")
 	}
 
+	// Registry configuration files are usually hidden, so these allows come
+	// after the hidden-path denies. The write denies keep them read-only even
+	// inside a write grant. The sensitive-location denies below still win.
+	writeSettingsRules(&sb, cfg.SettingsPaths)
+
 	// The default system read paths above (/Library, /private/var, /private/etc)
 	// are broad so that ordinary tooling can resolve DNS, load frameworks, and
 	// read CA certificates. Several well-known locations under those trees hold
@@ -1394,6 +1399,23 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 	}
 
 	return sb.String()
+}
+
+// writeSettingsRules grants read-only access to each registry settings path:
+// a whole subtree for a directory, the single file otherwise. Tools resolve
+// these paths component by component, so their parents stay visible to stat.
+func writeSettingsRules(sb *strings.Builder, paths []string) {
+	for _, p := range paths {
+		filter := "literal"
+		if info, err := os.Stat(p); err == nil && info.IsDir() {
+			filter = "subpath"
+		}
+		sb.WriteString(fmt.Sprintf("(allow file-read* (%s %q))\n", filter, p))
+		sb.WriteString(fmt.Sprintf("(deny file-write* (%s %q))\n", filter, p))
+		for dir := filepath.Dir(p); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+			sb.WriteString(fmt.Sprintf("(allow file-read-metadata (literal %q))\n", dir))
+		}
+	}
 }
 
 // dedupeStrings returns the input with duplicate entries removed, preserving

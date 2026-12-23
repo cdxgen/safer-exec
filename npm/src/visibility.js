@@ -336,6 +336,8 @@ function darwinView(input, fs) {
   }
   view.deniedRoots = uniq(denies.map(norm).flatMap((p) => [p, norm(tryRealpath(fs, p))]));
   view.denyHidden = !input.allowHidden;
+  // Registry settings files are readable even when hidden.
+  view.settingsRoots = uniq((input.settingsPaths || []).map(norm));
   return view;
 }
 
@@ -376,6 +378,7 @@ function baseView(input) {
     deniedRoots: [],
     deniedDylibTrees: [],
     denyHidden: false,
+    settingsRoots: [],
     caseInsensitive: false,
   };
 }
@@ -411,7 +414,7 @@ export function buildFilesystemView(input, fs = defaultFs) {
     view.readRoots = collapseRoots(view.platform, view.readRoots);
     view.writeRoots = collapseRoots(view.platform, view.writeRoots);
   }
-  for (const key of ['readRoots', 'writeRoots', 'deniedRoots', 'deniedDylibTrees']) {
+  for (const key of ['readRoots', 'writeRoots', 'deniedRoots', 'deniedDylibTrees', 'settingsRoots']) {
     Object.freeze(view[key]);
   }
   return Object.freeze(view);
@@ -459,7 +462,8 @@ export function resolveVisiblePathInView(view, path, fs = defaultFs) {
   if (underAny(platform, p, view.deniedRoots)) {
     return null;
   }
-  if (view.denyHidden && p.split('/').some((part) => part.length > 1 && part.startsWith('.'))) {
+  if (view.denyHidden && !underAny(platform, p, view.settingsRoots || [])
+    && p.split('/').some((part) => part.length > 1 && part.startsWith('.'))) {
     return null;
   }
   if (view.deniedDylibTrees.length && p.endsWith('.dylib')
@@ -479,5 +483,6 @@ export function resolveVisiblePathInView(view, path, fs = defaultFs) {
  * @property {ReadonlyArray<string>} deniedRoots - Subtrees removed from the read roots
  * @property {ReadonlyArray<string>} deniedDylibTrees - Trees in which `.dylib` files were unreadable (macOS `.blockInterpreters()`)
  * @property {boolean} denyHidden - Whether any path component starting with a dot was unreadable (macOS without `.allowHidden()`)
+ * @property {ReadonlyArray<string>} settingsRoots - Registry settings files and directories that stay readable although hidden (macOS)
  * @property {boolean} caseInsensitive - Whether the roots are lower-cased for comparison (Windows)
  */

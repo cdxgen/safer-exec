@@ -37,6 +37,9 @@ export function cdxgenPolicy() {
   const cwd = process.cwd();
 
   return {
+    // Caller and file settings that route packages to a registry.
+    registrySettings: ['npm', 'pnpm', 'yarn', 'bun', 'python', 'maven', 'gradle', 'go', 'cargo', 'nuget', 'rubygems', 'composer'],
+
     // 1. NETWORK RESTRICTIONS
     allowHosts: [
       'registry.npmjs.org',

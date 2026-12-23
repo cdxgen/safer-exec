@@ -813,3 +813,20 @@ func TestTranslateProtectedPathsMatchShortNames(t *testing.T) {
 		}
 	}
 }
+
+func TestTranslateSettingsPathInsideWriteGrantIsBroadened(t *testing.T) {
+	file := `C:\work\proj\package.json`
+	outside := mustTranslate(t, config.ExecConfig{Cmd: "cmd", ReadPaths: []string{file}, SettingsPaths: []string{file}}, Options{})
+	if hasSubstring(outside.Broadened, "registry settings path") {
+		t.Errorf("broadened outside a write grant: %v", outside.Broadened)
+	}
+	if !slices.Contains(outside.ReadPaths, file) {
+		t.Errorf("settings file is not a read grant: %v", outside.ReadPaths)
+	}
+	inside := mustTranslate(t, config.ExecConfig{
+		Cmd: "cmd", WritePaths: []string{`C:\work\proj`}, ReadPaths: []string{file}, SettingsPaths: []string{file},
+	}, Options{})
+	if !hasSubstring(inside.Broadened, "registry settings path") {
+		t.Errorf("not reported as broadened: %v", inside.Broadened)
+	}
+}

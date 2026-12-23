@@ -25,6 +25,9 @@ export function gomodPolicy() {
   const { goPath, goRoot } = resolveGoPaths();
 
   return {
+    // Caller and file settings that route packages to a registry.
+    registrySettings: ['go'],
+
     allowHosts: [
       'proxy.golang.org',
       'sum.golang.org',

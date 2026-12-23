@@ -27,6 +27,9 @@ export function cargoPolicy() {
   const { rustupHome, cargoHome } = resolveRustPaths();
 
   return {
+    // Caller and file settings that route packages to a registry.
+    registrySettings: ['cargo'],
+
     allowHosts: [
       'crates.io',
       'static.crates.io',
