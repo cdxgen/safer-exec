@@ -1,0 +1,35 @@
+.github/workflows/actions.lock
+  s_145e8a11342662::t_b0a17bc1b5d3f8 7-11,13-18,21-29,32,37,42,47,52,57,62,67,72,77,82,87
+.github/workflows/binary-builds.yml
+  s_145e8a11342662::t_64281f1fdb1a9d 55,60,67,254,263
+.github/workflows/ci.yml
+  s_145e8a11342662::t_9565f2761f3eb0 42,47,72,98,105,116,135,140,146,177,200,205,259,264,279,326,331,337,343,384,389,395,401
+.github/workflows/publish-image.yml
+  s_145e8a11342662::t_af683028edd26d 23,28,31,34,42,54
+.github/workflows/tmp-trace-attach.yml
+  s_0399ca7e2d8658::t_4ca759cfdbf517 1-49
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cf9b8d5da35cb1592eb063a4ff01a0f1e9092ebd",
+  "prompts": {},
+  "sessions": {
+    "s_0399ca7e2d8658": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "58ee56d6-5953-4f5e-a28d-986521d32ae1",
+        "model": "unknown"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    },
+    "s_145e8a11342662": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9cf35589-d87d-46a1-a345-bc044ab7949b",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
