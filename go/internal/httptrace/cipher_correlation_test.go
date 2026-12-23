@@ -188,6 +188,44 @@ func makeServerHelloRaw(pid uint32, suite uint16) []byte {
 	return makeCipherEventRaw(pid, 3, 0x7f00_0000_1000, uint32(len(hello)), string(hello))
 }
 
+// TestServerHello_VersionAndKeyBits checks that the TLS version comes from the
+// suite or else from legacy_version, and the key size from the suite.
+func TestServerHello_VersionAndKeyBits(t *testing.T) {
+	for _, tc := range []struct {
+		suite, legacy uint16
+		version       string
+		bits          int
+	}{
+		{0x1301, 0x0303, "TLSv1.3", 128},
+		{0x1302, 0x0303, "TLSv1.3", 256},
+		{0x1303, 0x0303, "TLSv1.3", 256}, // ChaCha20
+		{0x1304, 0x0303, "TLSv1.3", 128},
+		{0x1305, 0x0303, "TLSv1.3", 128},
+		{0xC02F, 0x0303, "TLSv1.2", 128},
+		{0xC030, 0x0303, "TLSv1.2", 256},
+		{0xCCA8, 0x0303, "TLSv1.2", 256},
+		{0x003C, 0x0302, "TLSv1.1", 128},
+		{0x003D, 0x0301, "TLSv1", 256},
+	} {
+		hello := serverHello(tc.suite)
+		binary.BigEndian.PutUint16(hello[9:11], tc.legacy)
+		tr := newTestTracer()
+		tr.simulateCipherEvent(makeCipherEventRaw(testPID, 3, testSSLPtr, uint32(len(hello)), string(hello)))
+		// The library's name of the same suite has neither detail and must
+		// keep both.
+		name, _ := CipherNameByID(tc.suite)
+		tr.simulateCipherEvent(makeCipherEventRaw(testPID, 0, testSSLPtr+1, testCipherPtr, ""))
+		tr.simulateCipherEvent(makeCipherEventRaw(testPID, 0, uint64(testCipherPtr), 0, name))
+		for _, connID := range []uint64{testSSLPtr, 0} {
+			cr, ok := tr.CipherForConnID(connID, testPID)
+			if !ok || cr.Name != name || cr.Protocol != tc.version || cr.Bits != tc.bits {
+				t.Errorf("suite 0x%04X, legacy_version 0x%04X: conn %#x = %+v, %v; want %s with %d bits",
+					tc.suite, tc.legacy, connID, cr, ok, tc.version, tc.bits)
+			}
+		}
+	}
+}
+
 // TestCipherForConnID_ConnectIsNoCipher verifies that a connection still being
 // set up has no cipher, and that opening another one keeps the known cipher.
 func TestCipherForConnID_ConnectIsNoCipher(t *testing.T) {

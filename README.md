@@ -1268,6 +1268,8 @@ await exec.run("node", ["index.js"]);
 
 Each captured request emits a `{"type":"http-request","method":"...","host":"...","path":"...","protocol":"...","port":...,"query":"...","body":"...","source":"...","pid":...}` JSON line to stderr (audit log). In `--learn` mode, deduplicated entries are also written to the `httpAccess` array in the generated policy file.
 
+On Linux only the requests of the command and of the processes it starts are recorded, not those of other processes on the host. Where the kernel cannot follow forks (no BTF), the engine warns that the report may include other processes' requests; see [Which processes are recorded](docs/crypto-tracing.md#which-processes-are-recorded).
+
 | Source value       | TLS library intercepted                |
 | ------------------ | -------------------------------------- |
 | `ssl_write_uprobe` | OpenSSL / BoringSSL (`libssl.so`)      |

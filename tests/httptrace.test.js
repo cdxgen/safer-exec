@@ -1,6 +1,8 @@
 import { describe, it, before } from 'node:test';
 import strict from 'node:assert/strict';
-import { writeFileSync, unlinkSync, copyFileSync, existsSync } from 'node:fs';
+import { writeFileSync, unlinkSync, copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { createServer } from 'node:https';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SaferExec as OriginalSaferExec } from '../npm/src/index.js';
@@ -1552,5 +1554,73 @@ describe('SaferExec Cryptographic Tracing Integration', { skip: !isLinux || !isR
         strict.ok(result.crypto.libraries.some(l => l.name === 'OpenSSL' || l.name === 'Go crypto/tls'));
       }
     });
+  });
+});
+
+describe('Trace scope', { skip: !isLinux || !isRoot }, () => {
+  // Needs no network beyond loopback. An unrelated client runs all along, and
+  // two sandboxed runs trace at the same time.
+  it('[Node] records only the requests of its own command', async (t) => {
+    const dir = mkdtempSync('/tmp/sx-scope-');
+    const clientPath = join(dir, 'client.mjs');
+    let server;
+    let unrelated;
+    try {
+      execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+        '-subj', '/CN=localhost', '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem')], { stdio: 'ignore' });
+      const seen = new Set();
+      server = createServer(
+        { key: readFileSync(join(dir, 'key.pem')), cert: readFileSync(join(dir, 'cert.pem')) },
+        (req, res) => { seen.add(req.url); res.end('ok'); },
+      );
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address();
+      writeFileSync(clientPath, `
+import https from 'node:https';
+const [path, count] = process.argv.slice(2);
+for (let i = 0; i < Number(count); i++) {
+  await new Promise((resolve, reject) => https.get(
+    { host: 'localhost', port: ${port}, path, rejectUnauthorized: false, agent: false },
+    (res) => { res.resume(); res.on('end', resolve); }).on('error', reject));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+}
+`);
+      unrelated = spawn(process.execPath, [clientPath, '/unrelated', '100000'], { stdio: 'ignore' });
+
+      const run = async (path) => {
+        const cbom = join(dir, `${path.slice(1)}.cbom.json`);
+        const exec = new SaferExec()
+          .binaryPath('/usr/local/bin/safer-exec-rt')
+          .readPaths(process.execPath)
+          .allowHosts('localhost')
+          .allowPorts(port)
+          .traceCrypto()
+          .cbom(cbom)
+          .enableAudit();
+        const { events } = collectAudit(exec);
+        const result = await exec.run(process.execPath, [clientPath, path, '5']);
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        return { path, result, events, cbom };
+      };
+      const runs = await Promise.all([run('/first'), run('/second')]);
+      strict.ok(seen.has('/unrelated'), 'the unrelated client should have run');
+
+      for (const { path, result, events, cbom } of runs) {
+        strict.equal(result.exitCode, 0, `exit code: ${result.exitCode}\nstderr: ${result.stderr}`);
+        if (result.stderr.includes('http-trace:')) {
+          t.skip('the kernel cannot follow the processes of a traced command');
+          return;
+        }
+        strict.deepEqual([...new Set(events.map((e) => e.path))], [path]);
+        const components = JSON.parse(readFileSync(cbom, 'utf8')).components;
+        const kinds = new Set(components.map((c) => c.cryptoProperties?.assetType));
+        strict.ok(kinds.has('algorithm') && kinds.has('protocol'), `CBOM asset types: ${[...kinds]}`);
+      }
+    } finally {
+      unrelated?.kill('SIGKILL');
+      server?.closeAllConnections();
+      server?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

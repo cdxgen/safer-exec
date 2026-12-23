@@ -9,11 +9,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/cilium/ebpf/ringbuf"
+	"golang.org/x/sys/unix"
 )
 
 // fakeRing is a ring buffer whose reader has not started on its records when
@@ -131,25 +134,44 @@ func TestClose_WithoutConsumer(t *testing.T) {
 	}
 }
 
+// requireEBPF is set where the kernel tests have to run, so that a failure to
+// load or attach the programs fails them instead of skipping them.
+const requireEBPF = "SAFER_EXEC_TEST_EBPF"
+
+// skipWithoutEBPF skips a test whose probes the kernel or the test's
+// privileges do not allow.
+func skipWithoutEBPF(t *testing.T, what string, err error) {
+	t.Helper()
+	if os.Getenv(requireEBPF) != "" {
+		t.Fatalf("%s: %v", what, err)
+	}
+	t.Skipf("%s: %v", what, err)
+}
+
+// newKernelTracer returns a tracer with real probes attached. The test closes
+// it to read the results, and it is closed in any case when the test ends.
+func newKernelTracer(t *testing.T) *linuxTracer {
+	t.Helper()
+	tracer, err := New()
+	if err != nil {
+		skipWithoutEBPF(t, "eBPF tracing unavailable", err)
+	}
+	t.Cleanup(func() { tracer.Close() })
+	if err := tracer.EnableCryptoTracing(); err != nil {
+		skipWithoutEBPF(t, "crypto tracing unavailable", err)
+	}
+	return tracer.(*linuxTracer)
+}
+
 // TestClose_KernelRingBuffer checks the same with real probes and ring buffers:
 // the last handshake a process read before it exited is known once Close
 // returns.
 func TestClose_KernelRingBuffer(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("needs root to load eBPF programs")
-	}
 	dd, err := exec.LookPath("dd")
 	if err != nil {
 		t.Skip("needs dd")
 	}
-	tracer, err := New()
-	if err != nil {
-		t.Skipf("eBPF tracing unavailable: %v", err)
-	}
-	defer tracer.Close()
-	if err := tracer.EnableCryptoTracing(); err != nil {
-		t.Skipf("crypto tracing unavailable: %v", err)
-	}
+	tracer := newKernelTracer(t)
 	if err := tracer.SetTraceAll(true); err != nil {
 		t.Fatal(err)
 	}
@@ -170,10 +192,101 @@ func TestClose_KernelRingBuffer(t *testing.T) {
 	tracer.Close()
 
 	// The events carry PIDs of the initial namespace, which the test may not be in.
-	for _, cr := range tracer.(*linuxTracer).cipherMap {
+	for _, cr := range tracer.cipherMap {
 		if cr.IANAID == 0x1304 {
 			return
 		}
 	}
 	t.Error("the last ServerHello that dd read is unknown after Close")
 }
+
+// countingRing counts the raw handshake events of one buffer.
+type countingRing struct {
+	ringReader
+	connID uint64
+	seen   int // only the event loop writes it, until cipherDone is closed
+}
+
+func (r *countingRing) Read() (ringbuf.Record, error) {
+	rec, err := r.ringReader.Read()
+	if ev := decodeCipherEvent(rec.RawSample); ev != nil && ev.Source == 3 && ev.ConnID == r.connID {
+		r.seen++
+	}
+	return rec, err
+}
+
+// TestSyscallTracepoints_OtherCPU checks that the syscall tracepoints capture
+// on a CPU other than 0, and record a system call once, not once for every
+// perf event that is open for the tracepoint.
+func TestSyscallTracepoints_OtherCPU(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var allowed unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &allowed); err != nil {
+		t.Fatal(err)
+	}
+	cpu := 1
+	for cpu < len(allowed)*64 && !allowed.IsSet(cpu) {
+		cpu++
+	}
+	if !allowed.IsSet(cpu) {
+		t.Skip("needs a CPU other than 0")
+	}
+
+	tracer := newKernelTracer(t)
+	if err := tracer.SetTraceAll(true); err != nil {
+		t.Fatal(err)
+	}
+
+	// The buffer's address is the connection ID, so it must not move with the
+	// stack: passing it through a package variable keeps it on the heap.
+	heapHello = serverHello(0x1304)
+	connID := uint64(uintptr(unsafe.Pointer(&heapHello[0])))
+
+	// Replace the event loop with one that reads through a counter.
+	_ = tracer.cipherReader.Close()
+	<-tracer.cipherDone
+	reader, err := ringbuf.NewReader(tracer.objs.CipherEvents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counter := &countingRing{ringReader: reader, connID: connID}
+	tracer.cipherReader, tracer.cipherDone = counter, make(chan struct{})
+	go tracer.readCipherLoop()
+
+	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	var pinned unix.CPUSet
+	pinned.Set(cpu)
+	if err := unix.SchedSetaffinity(0, &pinned); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.SchedSetaffinity(0, &allowed) }()
+	if _, err := unix.Write(int(null.Fd()), heapHello); err != nil {
+		t.Fatal(err)
+	}
+	tracer.Close()
+
+	// Close releases the perf events that were held on the other CPUs.
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range fds {
+		if target, _ := os.Readlink("/proc/self/fd/" + fd.Name()); target == "anon_inode:[perf_event]" {
+			t.Errorf("perf event descriptor %s is still open after Close", fd.Name())
+		}
+	}
+
+	if cr, ok := tracer.cipherMap[connID]; !ok || cr.IANAID != 0x1304 {
+		t.Errorf("cipher of the buffer written on CPU %d = %+v, %v; want suite 0x1304", cpu, cr, ok)
+	}
+	if counter.seen != 1 {
+		t.Errorf("the write on CPU %d was recorded %d times, want once", cpu, counter.seen)
+	}
+}
+
+var heapHello []byte
