@@ -119,7 +119,7 @@ func main() {
 	}
 
 	// Sanitize environment variables by default
-	cfg.Env = config.SanitizeEnv(cfg.Env, cfg.AllowEnvs)
+	cfg.Env = config.SanitizeEnv(cfg.Env, cfg.AllowEnvs, cfg.SettingsEnvs...)
 
 	// Detect and warn about sensitive environment variables prior to execution
 	checkSensitiveEnv(cfg.Env)

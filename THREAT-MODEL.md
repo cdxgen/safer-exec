@@ -57,6 +57,8 @@ The Node.js layer serializes an `ExecConfig` object to JSON. The Go struct expec
 | `traceExec`              | boolean  | Log child processes                     |
 | `strict`                 | boolean  | Treat warnings as hard errors           |
 | `allowEnvs`              | string[] | Allowed host env vars                   |
+| `settingsEnvs`           | string[] | Registry variables of the preset (§3.5.1) |
+| `settingsPaths`          | string[] | Read-only registry config paths         |
 | `allowHidden`            | boolean  | Allow hidden paths read/write           |
 | `traceCrypto`            | boolean  | Capture TLS & non-TLS operations        |
 | `cbomOutputPath`         | string   | Write CycloneDX CBOM JSON file          |
@@ -238,6 +240,43 @@ A key listed in `allowEnvs()` bypasses **both** filters — it is the single, de
 **Windows:** Names are compared case-insensitively, the inherited baseline adds the variables Windows programs need to start (`SystemRoot`, `PATHEXT`, the profile folders), and the engine additionally strips variables that load code into .NET or PowerShell processes. See §3.18.
 
 **Residual risk:** PATH, HOME, and other safe defaults are inherited even when a custom environment is set. The filter inspects key names, not values. Allow-listing a loader-control variable (e.g. for an instrumentation harness) re-enables its injection capability by design; this is an explicit operator decision. macOS additionally strips `DYLD_*` for SIP-protected/restricted target binaries at the kernel level regardless of this layer.
+
+### 3.5.1 Registry settings (`registry-settings`)
+
+**Threat:** Without its registry configuration a package tool asks the public registry about internal names, which discloses them and lets whoever registers such a name publicly supply the package. Keeping the configuration gives the sandboxed tool, and any project code it runs, the credentials in it.
+
+**Choice:** The preset is on by default in the package-tool policies. Turned off, the failure is silent and in the unsafe direction, while the credentials it passes are ones the same tool reads when run without the sandbox. Callers that run untrusted projects and need no private registry should turn it off with `registrySettings(false)` or `--no-registry-settings`.
+
+**Credentials the sandboxed tool can read when the preset is on:**
+
+| Family | Credentials |
+| --- | --- |
+| npm (also read by pnpm, Yarn and Bun) | `_authToken`, `_auth`, `username` and `_password` in `.npmrc` files and `npm_config_//host/:*` variables; client keys named by `keyfile`, `certfile` or `key`; credentials in registry URLs |
+| pnpm | the npm entries, and tokens in pnpm's `rc`, `auth.ini` and `config.yaml` |
+| Yarn | `npmAuthToken`, `npmAuthIdent` and per-scope credentials in `.yarnrc.yml`, `.yarnrc`, `YARN_NPM_AUTH_TOKEN`, `YARN_NPM_AUTH_IDENT`, the HTTPS key file |
+| Bun | `BUN_CONFIG_TOKEN`, `NPM_CONFIG_TOKEN`, tokens and passwords in `bunfig.toml` and `.npmrc` |
+| pip | passwords and tokens in index URLs (`PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, `pip.conf`), the client certificate and key of `PIP_CLIENT_CERT` |
+| uv | `UV_INDEX_*_PASSWORD` and usernames, credentials in index URLs and `uv.toml` |
+| Poetry, PDM, Pipenv | `auth.toml` (passwords and publish tokens), `POETRY_HTTP_BASIC_*`, `PDM_PYPI_PASSWORD` and PDM's `config.toml`, credentials in mirror URLs |
+| Python, Go | the netrc file named by `NETRC`, with every host in it |
+| Maven | passwords, passphrases and HTTP headers in `settings.xml`, the master password in `settings-security.xml`, `MVNW_PASSWORD`, proxy and trust store passwords in `MAVEN_OPTS` |
+| Gradle | everything in `gradle.properties` (including signing and publishing secrets kept there), init scripts, matching `ORG_GRADLE_PROJECT_*` values |
+| Go | credentials in `GOPROXY` URLs, in the variable or the `go env -w` file |
+| Cargo | every token in `credentials.toml` (including the crates.io publish token), `CARGO_REGISTRIES_*_TOKEN` and `_SECRET_KEY` |
+| NuGet | `ClearTextPassword` and encrypted passwords and API keys in `NuGet.Config`, `NuGetPackageSourceCredentials_*` |
+| RubyGems, Bundler | per-host credentials in Bundler config and `BUNDLE_*` variables, `gem.push_key` if stored there, credentials in gemrc source URLs |
+| Composer | `auth.json` (basic, bearer, GitHub and GitLab tokens) and `COMPOSER_AUTH` |
+
+The `cdxgen` policy runs all of these tools and exposes all of the rows.
+
+**Limits on the grant:** Variables are admitted by explicit name or pattern, and loader-control variables are never admitted; the engine applies the loader filter to preset names as well. Values that could run a program or load code are removed (see the README). Files are granted individually, or as a named configuration directory, never a home directory. A file reached through a path in the working directory must resolve inside it. A user file that is a symbolic link is not followed when the workload can write the directory holding the link. Values are not written to audit logs, learned policies or CBOM documents; the sensitive-variable warning prints names only, and names can contain registry hosts.
+
+**Residual risk:**
+
+- On macOS and Linux without `proxyEgress`, egress is restricted by port only (§3.3), so a tool that runs project code (Gradle build scripts, Maven plugins, MSBuild targets, lifecycle scripts under `pnpmInstall`) can send what it reads to any host.
+- A project's own configuration file can name a registry to which an admitted credential is then sent, as it can without the sandbox. Only hosts from the caller's variables are added to the allow list, which refuses other hosts under `proxyEgress` and on Windows.
+- On macOS the files are read-only, including inside a write grant. Linux does the same with a second read-only bind mount in full isolation, but in reduced isolation Landlock cannot narrow a write grant (the working directory among them). Windows cannot either, and reports the case as a broadened grant, which `strict` rejects.
+- The Linux engine passes its configuration, values included, to its own setup process through a `0600` temporary file or an environment variable, as it does for every `env` entry.
 
 ### 3.6 Seatbelt Profile Construction (macOS)
 

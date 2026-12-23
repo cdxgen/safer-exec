@@ -58,6 +58,9 @@ export function nugetPolicy() {
   writePaths.push(join(cwd, 'artifacts'));
 
   return {
+    // Caller and file settings that route packages to a registry.
+    registrySettings: ['nuget'],
+
     allowHosts: [
       'api.nuget.org',
       'globalcdn.nuget.org',

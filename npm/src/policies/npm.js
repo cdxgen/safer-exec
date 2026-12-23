@@ -31,6 +31,9 @@ export function npmPolicy() {
   const cwd = process.cwd();
 
   return {
+    // Caller and file settings that route packages to a registry.
+    registrySettings: ['npm'],
+
     allowHosts: [
       'registry.npmjs.org',
       'registry.yarnpkg.com',

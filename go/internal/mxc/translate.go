@@ -343,6 +343,12 @@ func Translate(cfg config.ExecConfig, host Host, opts Options) (*Plan, error) {
 	}
 
 	p.ReadPaths, p.WritePaths = readPaths, writePaths
+	// A grant cannot be narrowed below a write grant that contains it.
+	for _, raw := range cfg.SettingsPaths {
+		if WinIsAbs(raw) && host.Exists(WinClean(raw)) && coveredBy(canon(WinClean(raw)), writePaths) {
+			p.Broadened = append(p.Broadened, fmt.Sprintf("registry settings path %s is inside a write grant, so the workload can modify it", raw))
+		}
+	}
 	if len(p.Skipped) > 0 {
 		sort.Strings(p.Skipped)
 	}

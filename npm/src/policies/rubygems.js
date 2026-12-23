@@ -46,6 +46,9 @@ export function rubygemsPolicy() {
   const { rubyBin, rubyLib, rubyGemLib, gemHome } = resolveRubyPaths();
 
   return {
+    // Caller and file settings that route packages to a registry.
+    registrySettings: ['rubygems'],
+
     allowHosts: [
       'rubygems.org',
       'api.rubygems.org',

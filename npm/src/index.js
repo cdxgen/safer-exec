@@ -58,6 +58,11 @@ import { tmpdir } from 'node:os';
 import { EventEmitter } from 'node:events';
 import { resolveHosts } from './net.js';
 import { stripDangerousEnv } from './env.js';
+import {
+  APPENDED_SETTINGS,
+  parseRegistrySetting,
+  resolveRegistrySettings,
+} from './policies/registrySettings.js';
 import { run as runBinary, runPipe as runBinaryPipe } from './runner.js';
 import { buildFilesystemView, resolveVisiblePathInView } from './visibility.js';
 import { npmPolicy } from './policies/npm.js';
@@ -248,6 +253,7 @@ export class SaferExec extends EventEmitter {
    * @param {boolean} [options.enableLearn] - Enable behavioral auto-profiling (learning mode)
    * @param {boolean} [options.resolveSymlinks] - Resolve target command symlink in PATH
    * @param {string[]} [options.allowEnvs] - Host environment variables allowed to pass through
+   * @param {boolean|string[]} [options.registrySettings] - The registry-settings preset; see registrySettings()
    */
   constructor(options = {}) {
     super();
@@ -262,6 +268,15 @@ export class SaferExec extends EventEmitter {
 
     /** @type {Object<string, string>} */
     this._env = options.env || {};
+
+    /** @type {boolean|string[]|undefined} undefined follows the policies */
+    this._registrySettings = parseRegistrySetting(options.registrySettings);
+
+    /** @type {Set<string>} Families named by the applied policies */
+    this._policyRegistryFamilies = new Set();
+
+    /** @type {Set<string>} Names in _env that hold a policy's default value */
+    this._policyEnvKeys = new Set();
 
     /** @type {boolean} */
     this._disableNetwork = options.disableNetwork || false;
@@ -537,7 +552,10 @@ export class SaferExec extends EventEmitter {
     this._writePaths = [...new Set([...(policy.writePaths || []), ...this._writePaths])];
 
     // Merge env (user env takes precedence)
-    this._env = { ...(policy.env || {}), ...this._env };
+    this._mergePolicyEnv(policy.env);
+    for (const family of policy.registrySettings || []) {
+      this._policyRegistryFamilies.add(family);
+    }
 
     // Merge exec/fork restrictions (user settings take precedence)
     if (policy.allowExec && policy.allowExec.length > 0) {
@@ -580,6 +598,57 @@ export class SaferExec extends EventEmitter {
     }
 
     return this;
+  }
+
+  _mergePolicyEnv(env) {
+    for (const key of Object.keys(env || {})) {
+      if (this._env[key] === undefined) {
+        this._policyEnvKeys.add(key);
+      }
+    }
+    this._env = { ...(env || {}), ...this._env };
+  }
+
+  /**
+   * Control the `registry-settings` preset, which keeps the environment
+   * variables and configuration files that route packages to a private
+   * registry. Built-in package-tool policies enable it for their own tools.
+   * Configuration files are granted read-only.
+   *
+   * The settings can carry registry credentials, which the sandboxed tool can
+   * then read. See THREAT-MODEL.md for the list per tool.
+   *
+   * @param {boolean|string[]} [setting=true] - `true` follows the applied
+   *   policies, `false` turns the preset off, and a list such as
+   *   `['npm', 'python']` selects exactly those families.
+   * @returns {SaferExec} This instance for chaining
+   * @throws {Error} On an unknown family
+   *
+   * @example
+   * new SaferExec().applyPolicy('npm').registrySettings(false);
+   */
+  registrySettings(setting = true) {
+    this._registrySettings = parseRegistrySetting(setting);
+    return this;
+  }
+
+  _resolveRegistrySettings() {
+    const families = Array.isArray(this._registrySettings)
+      ? this._registrySettings
+      : this._registrySettings === false
+        ? []
+        : [...this._policyRegistryFamilies];
+    if (families.length === 0) {
+      return null;
+    }
+    // Variables set through env() relocate configuration files too. A
+    // policy's default values must not hide the caller's.
+    const explicit = Object.entries(this._env).filter(([key]) => !this._policyEnvKeys.has(key));
+    return resolveRegistrySettings(families, {
+      env: { ...process.env, ...Object.fromEntries(explicit) },
+      cwd: this._workingDir,
+      writePaths: this._writePaths,
+    });
   }
 
   /**
@@ -644,8 +713,9 @@ export class SaferExec extends EventEmitter {
       if (Array.isArray(basePolicy.allowHosts)) {
         this._allowHosts = [...new Set([...basePolicy.allowHosts, ...this._allowHosts])];
       }
-      if (basePolicy.env) {
-        this._env = { ...basePolicy.env, ...this._env };
+      this._mergePolicyEnv(basePolicy.env);
+      for (const family of basePolicy.registrySettings || []) {
+        this._policyRegistryFamilies.add(family);
       }
       if (Array.isArray(basePolicy.allowListen)) {
         this._allowListen = [...new Set([...basePolicy.allowListen, ...this._allowListen])];
@@ -678,6 +748,10 @@ export class SaferExec extends EventEmitter {
     }
     if (Array.isArray(raw.allowListen) && raw.allowListen.length > 0) {
       this.allowListen(raw.allowListen);
+    }
+
+    if (raw.registrySettings !== undefined) {
+      this.registrySettings(raw.registrySettings);
     }
 
     // Environment — prefer env map; fall back to envVars list
@@ -964,6 +1038,7 @@ export class SaferExec extends EventEmitter {
    * @returns {SaferExec} This instance for chaining
    */
   env(key, value) {
+    this._policyEnvKeys.delete(key);
     this._env[key] = value;
     return this;
   }
@@ -2075,9 +2150,10 @@ export class SaferExec extends EventEmitter {
    * @param {string} cmd - The command as sent to the engine
    * @returns {Object}
    */
-  _filesystemViewInput(readPaths, writePaths, cmd) {
+  _filesystemViewInput(readPaths, writePaths, cmd, settingsPaths = []) {
     return {
       platform: process.platform,
+      settingsPaths,
       readPaths,
       writePaths,
       cmd: cmd || '',
@@ -2130,8 +2206,8 @@ export class SaferExec extends EventEmitter {
     if (this._lastFilesystemView) {
       return this._lastFilesystemView;
     }
-    const { readPaths, writePaths } = this._effectivePaths();
-    return buildFilesystemView(this._filesystemViewInput(readPaths, writePaths, ''));
+    const { readPaths, writePaths, settingsPaths } = this._effectivePaths();
+    return buildFilesystemView(this._filesystemViewInput(readPaths, writePaths, '', settingsPaths));
   }
 
   /**
@@ -2175,7 +2251,7 @@ export class SaferExec extends EventEmitter {
    * runtime directories, without paths that do not exist and, unless hidden
    * paths are allowed, without hidden ones.
    *
-   * @returns {{ readPaths: string[], writePaths: string[] }}
+   * @returns {{ readPaths: string[], writePaths: string[], settingsPaths: string[] }}
    */
   _effectivePaths() {
     let effectiveReadPaths = [...this._readPaths];
@@ -2284,11 +2360,16 @@ export class SaferExec extends EventEmitter {
       effectiveWritePaths = effectiveWritePaths.filter(p => !hiddenRegex.test(p));
     }
 
+    // Registry configuration files are granted after the hidden-path filter,
+    // because most of them are hidden. The engine keeps them read-only.
+    const settingsPaths = this._resolveRegistrySettings()?.paths ?? [];
+    effectiveReadPaths.push(...settingsPaths);
+
     // Deduplicate
     effectiveReadPaths = Array.from(new Set(effectiveReadPaths));
     effectiveWritePaths = Array.from(new Set(effectiveWritePaths));
 
-    return { readPaths: effectiveReadPaths, writePaths: effectiveWritePaths };
+    return { readPaths: effectiveReadPaths, writePaths: effectiveWritePaths, settingsPaths };
   }
 
   /**
@@ -2330,19 +2411,48 @@ export class SaferExec extends EventEmitter {
    * @returns {Promise<{ config: object, binaryPath: string, effectiveTimeout: number }>}
    */
   async _buildConfig(cmd, args) {
+    const settings = this._resolveRegistrySettings();
+
+    // A registry named by one of the caller's variables joins an existing
+    // allow list. Hosts named only in configuration files never do.
+    let allowHosts = this._allowHosts;
+    let allowPorts = this._allowPorts;
+    const settingsHosts = new Set();
+    if (settings && allowHosts.length > 0 && !this._disableNetwork) {
+      for (const host of settings.hosts) {
+        if (!allowHosts.includes(host)) {
+          settingsHosts.add(host);
+        }
+      }
+      allowHosts = [...allowHosts, ...settingsHosts];
+      // The egress proxy dials the registry itself, and on Linux an explicit
+      // port list would stop confining the workload to the proxy.
+      const extraPorts = settings.ports.filter((p) => p !== 80 && p !== 443);
+      if (extraPorts.length > 0 && !this._proxyEgress) {
+        const base = allowPorts.length > 0 ? allowPorts : [80, 443];
+        allowPorts = [...new Set([...base, ...extraPorts])];
+      }
+    }
+
     // Resolve hostnames to IPs
-    if (this._allowHosts.length > 0) {
-      const { ips, failures } = await resolveHosts(this._allowHosts);
+    if (allowHosts.length > 0) {
+      const { ips, failures } = await resolveHosts(allowHosts);
       this._allowIPs = ips;
 
-      if (failures.length > 0) {
-        const hostList = failures.map((f) => f.host).join(', ');
+      // Names taken from a variable's value are not printed.
+      const reported = failures.filter((f) => !settingsHosts.has(f.host));
+      if (reported.length > 0) {
+        const hostList = reported.map((f) => f.host).join(', ');
         console.warn(
           `safer-exec: could not resolve hosts: ${hostList}`
         );
       }
     }
-    const { readPaths: effectiveReadPaths, writePaths: effectiveWritePaths } = this._effectivePaths();
+    const {
+      readPaths: effectiveReadPaths,
+      writePaths: effectiveWritePaths,
+      settingsPaths,
+    } = this._effectivePaths();
 
     const effectiveBlockExec = [...this._blockExec];
     // Forbid the sandboxed command from re-running safer-exec itself. Not on
@@ -2390,9 +2500,31 @@ export class SaferExec extends EventEmitter {
     const finalEnv = {
       ...this._env,
     };
+    const defaults = new Set(this._policyEnvKeys);
     for (const name of this._allowEnvs) {
-      if (process.env[name] !== undefined && finalEnv[name] === undefined) {
+      if (process.env[name] !== undefined && (finalEnv[name] === undefined || defaults.has(name))) {
         finalEnv[name] = process.env[name];
+        defaults.delete(name);
+      }
+    }
+
+    // Order of precedence: env(), allowEnvs(), the caller's registry
+    // settings, then the policy's defaults.
+    const settingsEnvs = [];
+    if (settings) {
+      for (const name of settings.fileDefined) {
+        if (defaults.has(name)) {
+          delete finalEnv[name];
+        }
+      }
+      for (const [name, value] of Object.entries(settings.env)) {
+        if (this._allowEnvs.includes(name) || (finalEnv[name] !== undefined && !defaults.has(name))) {
+          continue;
+        }
+        finalEnv[name] = defaults.has(name) && APPENDED_SETTINGS.has(name) && finalEnv[name] !== undefined
+          ? `${finalEnv[name]} ${value}`
+          : value;
+        settingsEnvs.push(name);
       }
     }
     // Strip loader-control variables (DYLD_*, LD_*, NODE_OPTIONS, ...) before
@@ -2413,9 +2545,11 @@ export class SaferExec extends EventEmitter {
       env: finalEnv,
       readPaths: effectiveReadPaths,
       writePaths: effectiveWritePaths,
-      allowHosts: this._allowHosts,
+      settingsPaths,
+      settingsEnvs,
+      allowHosts,
       allowIPs: this._allowIPs,
-      allowPorts: this._allowPorts,
+      allowPorts,
       disableNetwork: this._disableNetwork,
       allowLoopback: this._allowLoopback,
       maxMemoryMB: this._maxMemoryMB,
@@ -2489,7 +2623,7 @@ export class SaferExec extends EventEmitter {
     // Recorded before the engine starts, so the workload cannot influence how
     // the roots resolve.
     this._lastFilesystemView = buildFilesystemView(
-      this._filesystemViewInput(config.readPaths, config.writePaths, config.cmd)
+      this._filesystemViewInput(config.readPaths, config.writePaths, config.cmd, config.settingsPaths)
     );
 
     const effectiveTimeout = this._timeoutMs;

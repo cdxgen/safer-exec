@@ -42,6 +42,9 @@ export function composerPolicy() {
   const { phpBin, phpLib, phpExtDir } = resolvePhpPaths();
 
   return {
+    // Caller and file settings that route packages to a registry.
+    registrySettings: ['composer'],
+
     allowHosts: [
       'packagist.org',
       'repo.packagist.org',

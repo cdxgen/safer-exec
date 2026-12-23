@@ -3,6 +3,8 @@
 // resolves (hosts → IPs, paths, env) before handing off to the OS engine.
 package config
 
+import "encoding/json"
+
 // AllowURLRule specifies a fine-grained URL access rule for outbound HTTP/HTTPS
 // requests observed via eBPF TLS uprobes (TraceHTTPURLs). Rules are matched
 // against captured HTTP requests in real-time and violations are emitted as
@@ -329,6 +331,16 @@ type ExecConfig struct {
 	// loader-control variables (DYLD_*, LD_*, NODE_OPTIONS, DEVELOPER_DIR,
 	// ...); the latter are stripped unless their exact name is listed here.
 	AllowEnvs []string `json:"allowEnvs"`
+
+	// SettingsEnvs names registry variables of the registry-settings preset.
+	// They pass the credential-name filter, never the loader-control one,
+	// and unlike AllowEnvs they are not written into learned policies.
+	SettingsEnvs []string `json:"settingsEnvs,omitempty"`
+
+	// SettingsPaths lists registry configuration files and directories of the
+	// registry-settings preset. They are readable even when hidden and are
+	// never writable. The Node layer also lists them in ReadPaths.
+	SettingsPaths []string `json:"settingsPaths,omitempty"`
 
 	// BlockInterpreters, when true, denies execution of preinstalled
 	// Apple-signed scripting engines and sampling tools that carry
@@ -876,6 +888,10 @@ type PolicyFile struct {
 	// The base policy is loaded first, then this policy's fields are overlaid.
 	// This enables structured policy composition without duplication.
 	Extends string `json:"extends,omitempty"`
+
+	// RegistrySettings is the registry-settings preset selection (a boolean or
+	// a list of families), read by the Node layer and preserved on merge.
+	RegistrySettings json.RawMessage `json:"registrySettings,omitempty"`
 
 	// Observability
 	TraceExec   bool `json:"traceExec,omitempty"`

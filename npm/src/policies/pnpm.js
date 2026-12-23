@@ -100,6 +100,9 @@ export function pnpmPolicy() {
   const temp = join(home, '.pnpm-store', 'tmp');
 
   return {
+    // Caller and file settings that route packages to a registry.
+    registrySettings: ['pnpm'],
+
     resolveSymlinks: true,
 
     // 1. NETWORK RESTRICTIONS
@@ -139,6 +142,8 @@ export function pnpmPolicy() {
     env: {
       npm_config_loglevel: 'warn',
       npm_config_ignore_scripts: 'true',
+      // A project .npmrc may name a pnpmfile, which is code.
+      npm_config_ignore_pnpmfile: 'true',
     },
 
     // 5. EXECUTION CONTROLS

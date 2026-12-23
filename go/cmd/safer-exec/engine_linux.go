@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2266,7 +2267,7 @@ func setupFilesystem(cfg config.ExecConfig) error {
 			warnf("bind mount %s: %v", sourcePath, err)
 			continue
 		}
-		_ = syscall.Mount("", target, "", syscall.MS_REMOUNT|syscall.MS_BIND|syscall.MS_RDONLY, "")
+		_ = remountReadOnly(target)
 	}
 	for _, path := range cfg.WritePaths {
 		if path == "/" {
@@ -2315,6 +2316,29 @@ func setupFilesystem(cfg config.ExecConfig) error {
 			}
 			warnf("bind mount %s: %v", sourcePath, err)
 			continue
+		}
+	}
+
+	// Registry settings files stay read-only even inside a writable mount, so
+	// they are bound again on top of the write paths.
+	for _, path := range cfg.SettingsPaths {
+		if !slices.Contains(cfg.ReadPaths, path) {
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			continue
+		}
+		target := filepath.Join(newRoot, path)
+		if err := bindMount(resolved, target, bindUseFd); err == nil {
+			err = remountReadOnly(target)
+			if err != nil {
+				return fmt.Errorf("remount %s read-only: %w", path, err)
+			}
+		} else if cfg.Strict {
+			return fmt.Errorf("bind mount %s: %w", path, err)
+		} else {
+			warnf("bind mount %s: %v", path, err)
 		}
 	}
 
@@ -2382,6 +2406,41 @@ func bindMount(source, target string, useFd bool) error {
 	return nil
 }
 
+// Mount options as statfs reports them, with the matching mount flags. The
+// kernel locks these on a mount that comes from another user namespace.
+var lockedMountFlags = []struct {
+	statfs int64
+	mount  uintptr
+}{
+	{0x2, syscall.MS_NOSUID},
+	{0x4, syscall.MS_NODEV},
+	{0x8, syscall.MS_NOEXEC},
+	{0x400, syscall.MS_NOATIME},
+	{0x800, syscall.MS_NODIRATIME},
+	{0x1000, syscall.MS_RELATIME},
+}
+
+func readOnlyRemountFlags(statfsFlags int64) uintptr {
+	flags := uintptr(syscall.MS_REMOUNT | syscall.MS_BIND | syscall.MS_RDONLY)
+	for _, f := range lockedMountFlags {
+		if statfsFlags&f.statfs != 0 {
+			flags |= f.mount
+		}
+	}
+	return flags
+}
+
+// remountReadOnly makes a bind mount read-only and keeps the options it has.
+// Leaving out a locked one, such as the nosuid and nodev many systems put on
+// /home, makes the kernel refuse the remount, and the mount stays writable.
+func remountReadOnly(target string) error {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(target, &st); err != nil {
+		return err
+	}
+	return syscall.Mount("", target, "", readOnlyRemountFlags(int64(st.Flags)), "")
+}
+
 // bindMountFd bind-mounts a file descriptor (from the parent namespace) to
 // a target path inside the sandbox. The fd must already be opened. This is
 // used for privilege-separated FD handoff where a privileged parent opens
@@ -2393,7 +2452,7 @@ func bindMountFd(fd int, target string, readOnly bool) error {
 		return err
 	}
 	if readOnly {
-		return syscall.Mount("", target, "", syscall.MS_REMOUNT|syscall.MS_BIND|syscall.MS_RDONLY, "")
+		return remountReadOnly(target)
 	}
 	return nil
 }
@@ -2453,7 +2512,7 @@ func enforceAllSubmountsReadOnly(readPaths []string) {
 		for _, rp := range readPaths {
 			if mp == rp || strings.HasPrefix(mp, rp+"/") {
 				seen[mp] = true
-				syscall.Mount("", mp, "", syscall.MS_REMOUNT|syscall.MS_BIND|syscall.MS_RDONLY, "")
+				remountReadOnly(mp)
 				break
 			}
 		}
@@ -2476,7 +2535,7 @@ func enforceSubmountReadOnly(target string) {
 		}
 		mp := unescapeMountField(fields[4])
 		if mp == target || strings.HasPrefix(mp, target+"/") {
-			syscall.Mount("", mp, "", syscall.MS_REMOUNT|syscall.MS_BIND|syscall.MS_RDONLY, "")
+			remountReadOnly(mp)
 		}
 	}
 }
@@ -2577,7 +2636,7 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 		for _, dp := range dangerousProcs {
 			if _, err := os.Stat(dp); err == nil {
 				syscall.Mount(dp, dp, "", syscall.MS_BIND|syscall.MS_REC, "")
-				syscall.Mount(dp, dp, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY, "")
+				remountReadOnly(dp)
 			}
 		}
 	}

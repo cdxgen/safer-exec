@@ -69,13 +69,21 @@ func IsDangerousEnv(key string) bool {
 // is listed in allowEnvs, which is the single opt-in for passing either class
 // of variable through. Loader-control variables carry a code-injection risk,
 // so allow-list them only deliberately.
-func SanitizeEnv(env map[string]string, allowEnvs []string) map[string]string {
+//
+// Names in settingsEnvs carry registry credentials the caller asked to keep:
+// they skip the credential filter only.
+func SanitizeEnv(env map[string]string, allowEnvs []string, settingsEnvs ...string) map[string]string {
 	if len(env) == 0 {
 		return env
 	}
 	allowMap := make(map[string]bool)
 	for _, ae := range allowEnvs {
 		allowMap[ae] = true
+	}
+
+	settingsMap := make(map[string]bool, len(settingsEnvs))
+	for _, se := range settingsEnvs {
+		settingsMap[se] = true
 	}
 
 	result := make(map[string]string, len(env))
@@ -87,6 +95,10 @@ func SanitizeEnv(env map[string]string, allowEnvs []string) map[string]string {
 			continue
 		}
 		if IsDangerousEnv(k) {
+			continue
+		}
+		if settingsMap[k] {
+			result[k] = v
 			continue
 		}
 		uk := strings.ToUpper(k)

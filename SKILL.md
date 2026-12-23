@@ -52,6 +52,8 @@ safer-exec [OPTIONS] -- COMMAND [ARGS...]
 
 Available: `npm`, `pnpm`, `yarn`, `pypi`, `maven`, `cargo`, `rubygems`, `composer`, `deno`, `gomod`, `bun`
 
+Package-tool policies keep the caller's private registry variables and config files (read-only, possibly with credentials) for their own tool. Use `--no-registry-settings` to drop them, or `--registry-settings=<families>` to choose (npm, pnpm, yarn, bun, python, maven, gradle, go, cargo, nuget, rubygems, composer). Add registry hosts that appear only in config files with `--allow-host`.
+
 Each policy configures registry hosts, SSL cert paths, cache directories, and build directories for the ecosystem on macOS and Linux. On Windows the policies' POSIX paths are skipped, so add the Windows locations (for example `%LOCALAPPDATA%\npm-cache`) with `--read-path`/`--write-path` or a policy file.
 
 ## Use Cases

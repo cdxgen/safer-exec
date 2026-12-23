@@ -141,6 +141,8 @@ Options:
       --audit-output-file=<f> Write audit log to file (implies audit)
   -s, --strict               Treat sandbox setup warnings as errors
       --allow-envs=<vars>     Comma-separated host env vars to pass through (sanitized by default; also the opt-in for loader-control vars like DYLD_*, LD_*, NODE_OPTIONS)
+      --registry-settings=<list> Keep the registry variables and config files of these tool families (npm, pnpm, yarn, bun, python, maven, gradle, go, cargo, nuget, rubygems, composer); package-tool policies keep their own by default
+      --no-registry-settings  Do not keep any registry variables or config files
       --allow-hidden          Allow access to hidden files and directories (blocked by default)
       --allow-listen=<list>   Comma-separated list of IP addresses or ip:port strings to allow listening on (blocked by default)
       --no-set-up-dev         Disable minimal /dev setup (default: enabled, Linux only)
@@ -393,6 +395,12 @@ function parseCliArgs() {
         type: 'boolean',
         short: 's',
       },
+      'registry-settings': {
+        type: 'string',
+      },
+      'no-registry-settings': {
+        type: 'boolean',
+      },
       'allow-envs': {
         type: 'string',
         multiple: true,
@@ -467,6 +475,7 @@ function parseCliArgs() {
     withValue: [
       'policy',
       'policy-file',
+      'registry-settings',
       'max-memory',
       'max-cpu',
       'max-processes',
@@ -548,6 +557,19 @@ function buildExec(values, cmd, args) {
       process.stderr.write(`[safer-exec] Error loading policy file: ${err.message}\n`);
       process.exit(1);
     }
+  }
+
+  // Registry settings (override the policy and the policy file)
+  if (values['registry-settings'] !== undefined) {
+    try {
+      exec.registrySettings(values['registry-settings']);
+    } catch (err) {
+      process.stderr.write(`[safer-exec] Error: ${err.message}\n`);
+      process.exit(1);
+    }
+  }
+  if (values['no-registry-settings']) {
+    exec.registrySettings(false);
   }
 
   // Resource limits
