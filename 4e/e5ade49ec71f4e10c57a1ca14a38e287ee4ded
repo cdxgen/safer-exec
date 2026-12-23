@@ -1,0 +1,29 @@
+.github/workflows/actions.lock
+  s_f5236e75b374b6::t_850796eca6dfa4 7-11,13-18,21-30,33,38,43,48,53,58,63,68,73,78,83,88
+repro.mjs
+  s_145e8a11342662::t_c121cb17ba96ce 1-32
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4ee5ade49ec71f4e10c57a1ca14a38e287ee4ded",
+  "prompts": {},
+  "sessions": {
+    "s_145e8a11342662": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9cf35589-d87d-46a1-a345-bc044ab7949b",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    },
+    "s_f5236e75b374b6": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "sess_dwf-dwfrun-762b1b17-74d9-4cb7-8589-feaadd54f154-actor_7_7",
+        "model": "GLM-5.3-Flash"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
