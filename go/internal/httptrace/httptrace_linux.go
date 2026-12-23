@@ -9,6 +9,7 @@ package httptrace
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cdxgen/safer-exec/go/internal/tlsobserve"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
@@ -1414,11 +1416,14 @@ func (t *linuxTracer) handleCipherEvent(ev *cipherEventRaw) {
 							cr.PID = ev.PID
 							cr.IANAName = IANACipherName(cname)
 							cr.IANAID = cipherID
-							cr.Protocol = "TLSv1.2"
-							if payload[9] == 3 && payload[10] == 4 {
-								cr.Protocol = "TLSv1.3"
+							// TLS 1.3 leaves legacy_version at TLS 1.2, and its
+							// suites (0x13xx) exist in no other version.
+							version := binary.BigEndian.Uint16(payload[9:11])
+							if cipherID>>8 == 0x13 {
+								version = tls.VersionTLS13
 							}
-							cr.Bits = 256
+							cr.Protocol = tlsobserve.VersionName(version)
+							cr.Bits = DecomposeCipherName(cname).EncryptionBits
 
 							t.recordCipher(ev.ConnID, ev.PID, cr)
 						}
