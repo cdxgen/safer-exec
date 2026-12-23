@@ -19,9 +19,6 @@ import (
 // the caller starts are recorded, also those that live very briefly or lose
 // their parent, and that the caller and other processes are not.
 func TestTraceDescendants_KernelProbes(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("needs root to load eBPF programs")
-	}
 	for _, tool := range []string{"sh", "dd"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("needs %s", tool)
@@ -51,14 +48,7 @@ func TestTraceDescendants_KernelProbes(t *testing.T) {
 		return "dd if=" + hello(suite) + " of=/dev/null bs=100 2>/dev/null"
 	}
 
-	tracer, err := New()
-	if err != nil {
-		t.Skipf("eBPF tracing unavailable: %v", err)
-	}
-	defer tracer.Close()
-	if err := tracer.EnableCryptoTracing(); err != nil {
-		t.Skipf("crypto tracing unavailable: %v", err)
-	}
+	tracer := newKernelTracer(t)
 
 	// Started before the registration, so neither it nor the dd it starts
 	// later is a followed process.
@@ -72,7 +62,7 @@ func TestTraceDescendants_KernelProbes(t *testing.T) {
 	}
 
 	if err := tracer.TraceDescendants(); err != nil {
-		t.Skipf("fork tracing unavailable: %v", err)
+		skipWithoutEBPF(t, "fork tracing unavailable", err)
 	}
 
 	// Threads created after the registration must not be added.
@@ -139,11 +129,10 @@ func TestTraceDescendants_KernelProbes(t *testing.T) {
 
 	// Only the caller is left in the filter: exited processes are removed and
 	// no thread was added.
-	lt := tracer.(*linuxTracer)
 	var pid uint32
 	var state uint8
 	var states []uint8
-	for it := lt.objs.PidFilter.Iterate(); it.Next(&pid, &state); {
+	for it := tracer.objs.PidFilter.Iterate(); it.Next(&pid, &state); {
 		states = append(states, state)
 	}
 	if len(states) != 1 || states[0] != pidFollowOnly {
@@ -160,7 +149,7 @@ func TestTraceDescendants_KernelProbes(t *testing.T) {
 	tracer.Close()
 
 	seen := make(map[uint16]bool)
-	for _, cr := range lt.cipherMap {
+	for _, cr := range tracer.cipherMap {
 		seen[cr.IANAID] = true
 	}
 	for name, suite := range map[string]uint16{

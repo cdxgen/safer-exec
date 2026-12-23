@@ -134,25 +134,44 @@ func TestClose_WithoutConsumer(t *testing.T) {
 	}
 }
 
+// requireEBPF is set where the kernel tests have to run, so that a failure to
+// load or attach the programs fails them instead of skipping them.
+const requireEBPF = "SAFER_EXEC_TEST_EBPF"
+
+// skipWithoutEBPF skips a test whose probes the kernel or the test's
+// privileges do not allow.
+func skipWithoutEBPF(t *testing.T, what string, err error) {
+	t.Helper()
+	if os.Getenv(requireEBPF) != "" {
+		t.Fatalf("%s: %v", what, err)
+	}
+	t.Skipf("%s: %v", what, err)
+}
+
+// newKernelTracer returns a tracer with real probes attached. The test closes
+// it to read the results, and it is closed in any case when the test ends.
+func newKernelTracer(t *testing.T) *linuxTracer {
+	t.Helper()
+	tracer, err := New()
+	if err != nil {
+		skipWithoutEBPF(t, "eBPF tracing unavailable", err)
+	}
+	t.Cleanup(func() { tracer.Close() })
+	if err := tracer.EnableCryptoTracing(); err != nil {
+		skipWithoutEBPF(t, "crypto tracing unavailable", err)
+	}
+	return tracer.(*linuxTracer)
+}
+
 // TestClose_KernelRingBuffer checks the same with real probes and ring buffers:
 // the last handshake a process read before it exited is known once Close
 // returns.
 func TestClose_KernelRingBuffer(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("needs root to load eBPF programs")
-	}
 	dd, err := exec.LookPath("dd")
 	if err != nil {
 		t.Skip("needs dd")
 	}
-	tracer, err := New()
-	if err != nil {
-		t.Skipf("eBPF tracing unavailable: %v", err)
-	}
-	defer tracer.Close()
-	if err := tracer.EnableCryptoTracing(); err != nil {
-		t.Skipf("crypto tracing unavailable: %v", err)
-	}
+	tracer := newKernelTracer(t)
 	if err := tracer.SetTraceAll(true); err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +192,7 @@ func TestClose_KernelRingBuffer(t *testing.T) {
 	tracer.Close()
 
 	// The events carry PIDs of the initial namespace, which the test may not be in.
-	for _, cr := range tracer.(*linuxTracer).cipherMap {
+	for _, cr := range tracer.cipherMap {
 		if cr.IANAID == 0x1304 {
 			return
 		}
@@ -200,9 +219,6 @@ func (r *countingRing) Read() (ringbuf.Record, error) {
 // on a CPU other than 0, and record a system call once, not once for every
 // perf event that is open for the tracepoint.
 func TestSyscallTracepoints_OtherCPU(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("needs root to load eBPF programs")
-	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	var allowed unix.CPUSet
@@ -217,14 +233,7 @@ func TestSyscallTracepoints_OtherCPU(t *testing.T) {
 		t.Skip("needs a CPU other than 0")
 	}
 
-	tracer, err := New()
-	if err != nil {
-		t.Skipf("eBPF tracing unavailable: %v", err)
-	}
-	defer tracer.Close()
-	if err := tracer.EnableCryptoTracing(); err != nil {
-		t.Skipf("crypto tracing unavailable: %v", err)
-	}
+	tracer := newKernelTracer(t)
 	if err := tracer.SetTraceAll(true); err != nil {
 		t.Fatal(err)
 	}
@@ -235,16 +244,15 @@ func TestSyscallTracepoints_OtherCPU(t *testing.T) {
 	connID := uint64(uintptr(unsafe.Pointer(&heapHello[0])))
 
 	// Replace the event loop with one that reads through a counter.
-	lt := tracer.(*linuxTracer)
-	_ = lt.cipherReader.Close()
-	<-lt.cipherDone
-	reader, err := ringbuf.NewReader(lt.objs.CipherEvents)
+	_ = tracer.cipherReader.Close()
+	<-tracer.cipherDone
+	reader, err := ringbuf.NewReader(tracer.objs.CipherEvents)
 	if err != nil {
 		t.Fatal(err)
 	}
 	counter := &countingRing{ringReader: reader, connID: connID}
-	lt.cipherReader, lt.cipherDone = counter, make(chan struct{})
-	go lt.readCipherLoop()
+	tracer.cipherReader, tracer.cipherDone = counter, make(chan struct{})
+	go tracer.readCipherLoop()
 
 	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err != nil {
@@ -273,7 +281,7 @@ func TestSyscallTracepoints_OtherCPU(t *testing.T) {
 		}
 	}
 
-	if cr, ok := lt.cipherMap[connID]; !ok || cr.IANAID != 0x1304 {
+	if cr, ok := tracer.cipherMap[connID]; !ok || cr.IANAID != 0x1304 {
 		t.Errorf("cipher of the buffer written on CPU %d = %+v, %v; want suite 0x1304", cpu, cr, ok)
 	}
 	if counter.seen != 1 {
