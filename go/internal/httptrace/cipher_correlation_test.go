@@ -14,6 +14,7 @@ func newTestTracer() *linuxTracer {
 		cipherMap:       make(map[uint64]CipherResult),
 		cipherNameMap:   make(map[uint32]string),
 		cipherPtrToConn: make(map[uint32]uint64),
+		opCounts:        make(map[uint32]map[uint32]int),
 	}
 }
 
@@ -33,80 +34,10 @@ func makeCipherEventRaw(pid uint32, source uint32, connID uint64, bits uint32, n
 	return buf
 }
 
-// simulateCipherEvent feeds a raw byte slice through decodeCipherEvent and then
-// applies the same branch logic used in readCipherLoop, operating directly on
-// the tracer's maps (no goroutine / ring buffer needed).
+// simulateCipherEvent decodes a raw event and applies it as readCipherLoop does.
 func (t *linuxTracer) simulateCipherEvent(raw []byte) {
-	ev := decodeCipherEvent(raw)
-	if ev == nil {
-		return
-	}
-	name := ""
-	for i, b := range ev.Name {
-		if b == 0 {
-			name = string(ev.Name[:i])
-			break
-		}
-	}
-	if name == "" {
-		// check if whole array is non-zero (shouldn't happen, but be safe)
-		for _, b := range ev.Name {
-			if b != 0 {
-				name = string(ev.Name[:])
-				break
-			}
-		}
-	}
-
-	t.cipherMu.Lock()
-	defer t.cipherMu.Unlock()
-
-	if ev.Bits > 0 && name == "" && ev.ConnID > 0xFFFFFFFF {
-		// SSL_get_current_cipher: connID = ssl*, bits = lower32(cipher*)
-		cipherPtr := uint32(ev.Bits)
-		t.cipherPtrToConn[cipherPtr] = ev.ConnID
-		if cipherName, ok := t.cipherNameMap[cipherPtr]; ok {
-			cr := t.cipherMap[ev.ConnID]
-			cr.ConnID = ev.ConnID
-			cr.PID = ev.PID
-			cr.Name = cipherName
-			cr.IANAName = IANACipherName(cipherName)
-			cr.IANAID, _ = knownIANACipher(cipherName)
-			t.cipherMap[ev.ConnID] = cr
-			t.cipherMap[uint64(ev.PID)] = cr
-		} else {
-			t.cipherMap[ev.ConnID] = CipherResult{ConnID: ev.ConnID, PID: ev.PID}
-		}
-	} else if ev.Bits > 0 && name == "" && ev.ConnID < 0x100000000 {
-		// SSL_CIPHER_get_bits: connID lower32 = cipher*, bits = secret bits
-		cipherPtr := uint32(ev.ConnID)
-		if sslConn, ok := t.cipherPtrToConn[cipherPtr]; ok {
-			if cr, ok := t.cipherMap[sslConn]; ok {
-				cr.Bits = int(ev.Bits)
-				t.cipherMap[sslConn] = cr
-				t.cipherMap[uint64(ev.PID)] = cr
-			}
-		}
-	} else if name != "" && ev.Bits == 0 && ev.ConnID > 0xFFFFFFFF {
-		// SSL_get_version: connID = ssl*, name = version string
-		if existing, ok := t.cipherMap[ev.ConnID]; ok {
-			existing.Protocol = name
-			t.cipherMap[ev.ConnID] = existing
-			t.cipherMap[uint64(ev.PID)] = existing
-		}
-	} else if name != "" && ev.ConnID < 0x100000000 {
-		// SSL_CIPHER_get_name: connID lower32 = cipher*, name = cipher suite string
-		cipherPtr := uint32(ev.ConnID)
-		t.cipherNameMap[cipherPtr] = name
-		if sslConn, ok := t.cipherPtrToConn[cipherPtr]; ok {
-			cr := t.cipherMap[sslConn]
-			cr.ConnID = sslConn
-			cr.Name = name
-			cr.IANAName = IANACipherName(name)
-			cr.IANAID, _ = knownIANACipher(name)
-			t.cipherMap[sslConn] = cr
-			t.cipherMap[uint64(ev.PID)] = cr
-		}
+	if ev := decodeCipherEvent(raw); ev != nil {
+		t.handleCipherEvent(ev)
 	}
 }
 
@@ -237,5 +168,72 @@ func TestCipherCorrelation_MultipleConnections(t *testing.T) {
 	}
 	if crB.Name != "ECDHE-ECDSA-AES128-GCM-SHA256" {
 		t.Errorf("B.Name = %q, want ECDHE-ECDSA-AES128-GCM-SHA256", crB.Name)
+	}
+}
+
+// serverHello is the start of a TLS record with a ServerHello choosing suite.
+func serverHello(suite uint16) []byte {
+	hello := make([]byte, 100)
+	hello[0], hello[1], hello[2] = 0x16, 0x03, 0x03 // handshake record
+	hello[5] = 0x02                                 // ServerHello
+	hello[9], hello[10] = 0x03, 0x03                // legacy_version
+	hello[43] = 32                                  // session ID length
+	binary.BigEndian.PutUint16(hello[76:78], suite)
+	return hello
+}
+
+// makeServerHelloRaw is the raw-handshake event of serverHello(suite).
+func makeServerHelloRaw(pid uint32, suite uint16) []byte {
+	hello := serverHello(suite)
+	return makeCipherEventRaw(pid, 3, 0x7f00_0000_1000, uint32(len(hello)), string(hello))
+}
+
+// TestCipherForConnID_ConnectIsNoCipher verifies that a connection still being
+// set up has no cipher, and that opening another one keeps the known cipher.
+func TestCipherForConnID_ConnectIsNoCipher(t *testing.T) {
+	connect := makeCipherEventRaw(testPID, 3, 21, 0xffff, "\x04\x7f\x00\x00\x01\xbb\x01")
+	tr := newTestTracer()
+	tr.simulateCipherEvent(connect)
+	if cr, ok := tr.CipherForConnID(testSSLPtr, testPID); ok {
+		t.Fatalf("cipher %+v reported before any handshake", cr)
+	}
+	tr.simulateCipherEvent(makeServerHelloRaw(testPID, 0x1302))
+	tr.simulateCipherEvent(connect)
+	if cr, ok := tr.CipherForConnID(testSSLPtr, testPID); !ok || cr.Name != "TLS_AES_256_GCM_SHA384" || cr.IANAID != 0x1302 {
+		t.Errorf("CipherForConnID = %+v, %v; want TLS_AES_256_GCM_SHA384", cr, ok)
+	}
+}
+
+// TestOperationsForPID verifies that the primitives a handshake calls are
+// counted without replacing the negotiated suite.
+func TestOperationsForPID(t *testing.T) {
+	tr := newTestTracer()
+	tr.simulateCipherEvent(makeServerHelloRaw(testPID, 0x1302))
+	tr.simulateCipherEvent(makeCipherEventRaw(testPID, 4, 0, 3, ""))
+	tr.simulateCipherEvent(makeCipherEventRaw(testPID, 4, 0, 3, ""))
+	if cr, ok := tr.CipherForConnID(0, testPID); !ok || cr.Name != "TLS_AES_256_GCM_SHA384" {
+		t.Errorf("CipherForConnID = %+v, %v; want TLS_AES_256_GCM_SHA384", cr, ok)
+	}
+	want := CryptoOperation{Type: "digest", Algorithm: "SHA-256", Count: 2}
+	if ops := tr.OperationsForPID(testPID); len(ops) != 1 || ops[0] != want {
+		t.Errorf("OperationsForPID = %+v, want [%+v]", ops, want)
+	}
+	if ops := tr.OperationsForPID(testPID + 1); len(ops) != 0 {
+		t.Errorf("OperationsForPID of another process = %+v, want none", ops)
+	}
+}
+
+// TestCipherForConnID_KeepsVersion verifies that asking OpenSSL for the suite's
+// name, which reports no TLS version, keeps the version and key size of the
+// ServerHello, whose event has another connection ID.
+func TestCipherForConnID_KeepsVersion(t *testing.T) {
+	tr := newTestTracer()
+	tr.simulateCipherEvent(makeServerHelloRaw(testPID, 0x1302))
+	want, _ := tr.CipherForConnID(0, testPID)
+	tr.simulateCipherEvent(makeCipherEventRaw(testPID, 0, testSSLPtr, testCipherPtr, ""))
+	tr.simulateCipherEvent(makeCipherEventRaw(testPID, 0, uint64(testCipherPtr), 0, "TLS_AES_256_GCM_SHA384"))
+	cr, ok := tr.CipherForConnID(0, testPID)
+	if !ok || cr.Protocol == "" || cr.Protocol != want.Protocol || cr.Bits != want.Bits {
+		t.Errorf("CipherForConnID = %+v, %v; want the version and bits of %+v", cr, ok, want)
 	}
 }

@@ -263,6 +263,7 @@ func run(cfg config.ExecConfig) error {
 	// in both full and reduced isolation mode. Loading BPF takes ~10-50ms.
 	var httpTracer httptrace.Tracer
 	var httpEvents []config.HTTPAccessEntry
+	var httpEventsDone <-chan struct{} // closed when httpEvents is complete
 	var stopPIDRefresh chan struct{}
 	var cryptoResult *config.CryptoResult
 
@@ -285,7 +286,7 @@ func run(cfg config.ExecConfig) error {
 			return
 		}
 		if httpTracer != nil {
-			cryptoResult = buildCryptoResult(httpTracer, httpEvents)
+			cryptoResult = buildCryptoResult(httpTracer, httpEvents, cfg.CryptoProbeMode == "operations")
 		}
 		if proxy != nil {
 			proxy.fetchMissingChains(cfg)
@@ -295,7 +296,7 @@ func run(cfg config.ExecConfig) error {
 	}
 	// reduced runs the command in reduced isolation and reports its results.
 	reduced := func() error {
-		err := runReduced(cfg, cfgJSON, selfPath, proxy, httpTracer, &httpEvents, &stopPIDRefresh)
+		err := runReduced(cfg, cfgJSON, selfPath, proxy, httpTracer, &httpEvents, &httpEventsDone, &stopPIDRefresh)
 		if err == nil {
 			emitDiff()
 		}
@@ -472,7 +473,6 @@ func run(cfg config.ExecConfig) error {
 		go monitorMaps(cmd.Process.Pid, stopMonitor)
 	}
 
-	var httpEventsDone chan struct{}
 	if httpTracer != nil {
 		rootPID := uint32(cmd.Process.Pid)
 		_ = httpTracer.AddPID(rootPID)
@@ -492,34 +492,7 @@ func run(cfg config.ExecConfig) error {
 			}
 		}()
 
-		httpEventsDone = make(chan struct{})
-		go func() {
-			defer close(httpEventsDone)
-			for ev := range httpTracer.Events() {
-				entry := config.HTTPAccessEntry{
-					Method:               ev.Method,
-					Host:                 ev.Host,
-					Path:                 ev.Path,
-					Protocol:             ev.Protocol,
-					Port:                 ev.Port,
-					Query:                ev.Query,
-					Body:                 ev.Body,
-					Source:               ev.Source.String(),
-					PID:                  ev.PID,
-					Cipher:               ev.CipherName,
-					CipherIANAName:       httptrace.IANACipherName(ev.CipherName),
-					CipherIANAID:         ev.CipherSuite,
-					TLSVersion:           ev.TLSVersion,
-					CipherBits:           ev.CipherBits,
-					CryptoLibrary:        ev.CryptoLibrary,
-					CryptoLibraryVersion: ev.CryptoLibraryVersion,
-				}
-				if cfg.EnableAudit {
-					logAuditHTTPEntry(entry)
-				}
-				httpEvents = append(httpEvents, entry)
-			}
-		}()
+		httpEventsDone = collectHTTPEvents(httpTracer, cfg.EnableAudit, &httpEvents)
 	}
 
 	// closeHTTPTracer shuts down HTTP tracing and waits for the event goroutine
@@ -529,7 +502,6 @@ func run(cfg config.ExecConfig) error {
 		if httpTracer == nil {
 			return
 		}
-		time.Sleep(100 * time.Millisecond)
 		httpTracer.Close()
 		if httpEventsDone != nil {
 			<-httpEventsDone
@@ -620,9 +592,45 @@ func run(cfg config.ExecConfig) error {
 	return nil
 }
 
-// buildCryptoResult aggregates detected libraries, cipher suites, and operations
-// from the tracer and HTTP events into a CryptoResult.
-func buildCryptoResult(tracer httptrace.Tracer, httpEvents []config.HTTPAccessEntry) *config.CryptoResult {
+// collectHTTPEvents appends the tracer's HTTP events to entries, and with audit
+// also reports each as it arrives. The returned channel is closed once the
+// tracer has been closed and entries holds every event.
+func collectHTTPEvents(tracer httptrace.Tracer, audit bool, entries *[]config.HTTPAccessEntry) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ev := range tracer.Events() {
+			entry := config.HTTPAccessEntry{
+				Method:               ev.Method,
+				Host:                 ev.Host,
+				Path:                 ev.Path,
+				Protocol:             ev.Protocol,
+				Port:                 ev.Port,
+				Query:                ev.Query,
+				Body:                 ev.Body,
+				Source:               ev.Source.String(),
+				PID:                  ev.PID,
+				Cipher:               ev.CipherName,
+				CipherIANAName:       httptrace.IANACipherName(ev.CipherName),
+				CipherIANAID:         ev.CipherSuite,
+				TLSVersion:           ev.TLSVersion,
+				CipherBits:           ev.CipherBits,
+				CryptoLibrary:        ev.CryptoLibrary,
+				CryptoLibraryVersion: ev.CryptoLibraryVersion,
+			}
+			if audit {
+				logAuditHTTPEntry(entry)
+			}
+			*entries = append(*entries, entry)
+		}
+	}()
+	return done
+}
+
+// buildCryptoResult aggregates detected libraries, cipher suites and, with
+// operations, the primitives called by the processes that made requests. Call
+// it after closing the tracer: only then has every handshake been processed.
+func buildCryptoResult(tracer httptrace.Tracer, httpEvents []config.HTTPAccessEntry, operations bool) *config.CryptoResult {
 	result := &config.CryptoResult{Platform: "linux"}
 
 	// Collect libraries from tracer
@@ -635,57 +643,43 @@ func buildCryptoResult(tracer httptrace.Tracer, httpEvents []config.HTTPAccessEn
 		})
 	}
 
-	// Retroactively populate missing cipher info on HTTP events
-	if cl, ok := tracer.(interface {
-		CipherForConnID(uint64, uint32) (httptrace.CipherResult, bool)
-	}); ok {
-		for i := range httpEvents {
-			e := &httpEvents[i]
-			if e.Cipher == "" {
-				if cr, found := cl.CipherForConnID(0, e.PID); found {
-					e.Cipher = cr.Name
-					e.CipherIANAName = cr.IANAName
-					e.CipherIANAID = cr.IANAID
-					e.TLSVersion = cr.Protocol
-					e.CipherBits = cr.Bits
-				}
-			}
+	// A client may hand its request to SSL_write before the handshake has
+	// finished, and the two kinds of event travel through separate ring buffers,
+	// so a request can be reported before its cipher is known. Fill it in now.
+	for i := range httpEvents {
+		e := &httpEvents[i]
+		if e.Cipher != "" {
+			continue
+		}
+		if cr, found := tracer.CipherForConnID(0, e.PID); found {
+			e.Cipher = cr.Name
+			e.CipherIANAName = cr.IANAName
+			e.CipherIANAID = cr.IANAID
+			e.TLSVersion = cr.Protocol
+			e.CipherBits = cr.Bits
 		}
 	}
 
 	// Deduplicate ciphers and collect operations
 	seenCiphers := make(map[string]bool)
-	seenOps := make(map[string]*config.CryptoOperation)
+	seenPIDs := make(map[uint32]bool)
 
 	for _, e := range httpEvents {
+		if operations && !seenPIDs[e.PID] {
+			seenPIDs[e.PID] = true
+			for _, op := range tracer.OperationsForPID(e.PID) {
+				result.Operations = append(result.Operations, config.CryptoOperation{
+					Type:      op.Type,
+					Algorithm: op.Algorithm,
+					Library:   "OpenSSL/Go internal",
+					PID:       e.PID,
+					Count:     uint64(op.Count),
+				})
+			}
+		}
 		if e.Cipher == "" {
 			continue
 		}
-		// Check for crypto operation entries
-		if e.Cipher == "MD5" || e.Cipher == "SHA-1" || e.Cipher == "SHA-256" || e.Cipher == "SHA-512" || e.Cipher == "AES" || e.Cipher == "SHA-224" || e.Cipher == "SHA-384" {
-			opType := "digest"
-			if e.Cipher == "AES" {
-				if e.CipherBits == 6 {
-					opType = "decrypt"
-				} else {
-					opType = "encrypt"
-				}
-			}
-			key := opType + ":" + e.Cipher
-			if op, exists := seenOps[key]; exists {
-				op.Count++
-			} else {
-				seenOps[key] = &config.CryptoOperation{
-					Type:      opType,
-					Algorithm: e.Cipher,
-					Library:   "OpenSSL/Go internal",
-					PID:       e.PID,
-					Count:     1,
-				}
-			}
-			continue
-		}
-
 		key := e.Cipher + ":" + e.CryptoLibrary
 		if seenCiphers[key] {
 			continue
@@ -709,10 +703,6 @@ func buildCryptoResult(tracer httptrace.Tracer, httpEvents []config.HTTPAccessEn
 			LibraryVersion: e.CryptoLibraryVersion,
 			PID:            e.PID,
 		})
-	}
-
-	for _, op := range seenOps {
-		result.Operations = append(result.Operations, *op)
 	}
 
 	if result.Libraries == nil {
@@ -740,6 +730,7 @@ func runLearn(cfg config.ExecConfig) error {
 	// Set up eBPF HTTP tracer if requested
 	var httpTracer httptrace.Tracer
 	var httpEntries []config.HTTPAccessEntry
+	var httpEntriesDone <-chan struct{}
 	if cfg.TraceHTTPURLs {
 		if tr, err := httptrace.New(); err == nil {
 			httpTracer = tr
@@ -754,7 +745,10 @@ func runLearn(cfg config.ExecConfig) error {
 			// In learn mode with strace, we set trace-all because we don't
 			// know child PIDs ahead of time; strace spawns them itself.
 			_ = tr.SetTraceAll(true)
+			done := make(chan struct{})
+			httpEntriesDone = done
 			go func() {
+				defer close(done)
 				for ev := range tr.Events() {
 					httpEntries = append(httpEntries, config.HTTPAccessEntry{
 						Method:               ev.Method,
@@ -781,6 +775,7 @@ func runLearn(cfg config.ExecConfig) error {
 
 	if httpTracer != nil {
 		httpTracer.Close()
+		<-httpEntriesDone
 	}
 
 	if err != nil {
@@ -808,7 +803,7 @@ func runLearn(cfg config.ExecConfig) error {
 
 	// Build and emit crypto result if tracing was enabled
 	if cfg.TraceCrypto && httpTracer != nil {
-		cryptoResult := buildCryptoResult(httpTracer, httpEntries)
+		cryptoResult := buildCryptoResult(httpTracer, httpEntries, cfg.CryptoProbeMode == "operations")
 		policy.CryptoCiphers = cryptoResult.Ciphers
 		policy.CryptoLibraries = cryptoResult.Libraries
 		policy.CryptoOperations = cryptoResult.Operations
@@ -1057,7 +1052,7 @@ func deduplicateHTTPAccess(entries []config.HTTPAccessEntry) []config.HTTPAccess
 // runReduced executes the target command with reduced isolation when user namespaces
 // are unavailable. It spawns self with --init-reduced, which applies seccomp-bpf and
 // Landlock network confinement without any namespace or filesystem isolation.
-func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *egressProxy, httpTracer httptrace.Tracer, httpEvents *[]config.HTTPAccessEntry, stopPIDRefresh *chan struct{}) error {
+func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *egressProxy, httpTracer httptrace.Tracer, httpEvents *[]config.HTTPAccessEntry, httpEventsDone *<-chan struct{}, stopPIDRefresh *chan struct{}) error {
 	// Filesystem diffing requires OverlayFS (mount namespace). Skip and warn.
 	if cfg.EnableDiff {
 		warnf("--diff requires mount namespace isolation; skipped in reduced isolation mode")
@@ -1140,7 +1135,6 @@ func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *e
 	// SetTraceAll is used here because in reduced mode there is no PID namespace
 	// isolation, and the PID filter may not correctly resolve child PIDs on some
 	// kernels (e.g. OrbStack, custom VMM kernels).
-	var httpEventsDone chan struct{}
 	if httpTracer != nil {
 		rootPID := uint32(cmd.Process.Pid)
 		_ = httpTracer.AddPID(rootPID)
@@ -1161,27 +1155,10 @@ func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *e
 			}
 		}()
 
-		httpEventsDone = make(chan struct{})
-		go func() {
-			defer close(httpEventsDone)
-			for ev := range httpTracer.Events() {
-				entry := config.HTTPAccessEntry{
-					Method:   ev.Method,
-					Host:     ev.Host,
-					Path:     ev.Path,
-					Protocol: ev.Protocol,
-					Port:     ev.Port,
-					Query:    ev.Query,
-					Body:     ev.Body,
-					Source:   ev.Source.String(),
-					PID:      ev.PID,
-				}
-				if cfg.EnableAudit {
-					logAuditHTTPEntry(entry)
-				}
-				*httpEvents = append(*httpEvents, entry)
-			}
-		}()
+		// After a failed full-isolation attempt the collector is already running.
+		if *httpEventsDone == nil {
+			*httpEventsDone = collectHTTPEvents(httpTracer, cfg.EnableAudit, httpEvents)
+		}
 	}
 
 	waitErr := cmd.Wait()
@@ -1192,11 +1169,8 @@ func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *e
 		close(stopMonitor)
 	}
 	if httpTracer != nil {
-		time.Sleep(100 * time.Millisecond)
 		httpTracer.Close()
-		if httpEventsDone != nil {
-			<-httpEventsDone
-		}
+		<-*httpEventsDone
 	}
 
 	if waitErr != nil {

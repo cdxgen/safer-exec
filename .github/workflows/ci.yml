@@ -222,6 +222,13 @@ jobs:
           cd go
           go test ./...
 
+      # The eBPF tests skip themselves without root.
+      - name: Run HTTP tracing tests as root (Linux)
+        if: contains(matrix.os, 'ubuntu')
+        run: |
+          cd go
+          sudo env "PATH=$PATH" go test -count=5 ./internal/httptrace/
+
       - name: Verify --trace-http-urls graceful degradation (no CAP_BPF on runner)
         if: contains(matrix.os, 'ubuntu')
         run: |

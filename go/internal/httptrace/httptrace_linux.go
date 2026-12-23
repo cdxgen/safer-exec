@@ -220,14 +220,29 @@ func (o *bpfObjects) Close() {
 	}
 }
 
+// ringReader is the part of *ringbuf.Reader the event loops use.
+type ringReader interface {
+	Read() (ringbuf.Record, error)
+	// Flush makes Read return the records already in the ring buffer and then
+	// ringbuf.ErrFlushed.
+	Flush() error
+	Close() error
+}
+
+// drainTimeout bounds how long Close waits for the events already in the ring
+// buffers to be delivered, so that a caller that does not read Events() cannot
+// block it for good.
+var drainTimeout = 5 * time.Second
+
 // linuxTracer is the Linux eBPF implementation of Tracer.
 type linuxTracer struct {
 	mu        sync.Mutex
 	objs      bpfObjects
 	links     []link.Link
-	reader    *ringbuf.Reader
+	reader    ringReader
 	eventsCh  chan HTTPEvent
-	done      chan struct{}
+	readDone  chan struct{} // closed when readLoop has returned
+	done      chan struct{} // closed to abandon a drain nobody is reading
 	closeOnce sync.Once
 
 	// hpackMu protects hpackDecoders.
@@ -236,13 +251,17 @@ type linuxTracer struct {
 
 	// Cipher tracing (opt-in)
 	cryptoEnabled bool
-	cipherReader  *ringbuf.Reader
+	cipherReader  ringReader
 	cipherDone    chan struct{}
-	// cipherMu protects cipherMap, cipherNameMap, and cipherPtrToConn.
+	// cipherMu protects cipherMap, cipherNameMap, cipherPtrToConn and opCounts.
 	cipherMu        sync.Mutex
 	cipherMap       map[uint64]CipherResult // connID (ssl*) → CipherResult
 	cipherNameMap   map[uint32]string       // cipher* (lower 32 bits) → cipher name
 	cipherPtrToConn map[uint32]uint64       // cipher* (lower 32 bits) → ssl* (conn_id)
+	// opCounts counts the digest and cipher primitives each process called. It
+	// is separate from cipherMap because a handshake calls them itself: they
+	// must not replace the suite recorded for the process.
+	opCounts map[uint32]map[uint32]int // PID → BPF algorithm ID → calls
 
 	// Detected libraries
 	detectedLibs []CryptoLibraryInfo
@@ -355,11 +374,13 @@ func New() (Tracer, error) {
 		objs:            objs,
 		reader:          reader,
 		eventsCh:        make(chan HTTPEvent, 256),
+		readDone:        make(chan struct{}),
 		done:            make(chan struct{}),
 		hpackDecoders:   make(map[uint64]*hpack.Decoder),
 		cipherMap:       make(map[uint64]CipherResult),
 		cipherNameMap:   make(map[uint32]string),
 		cipherPtrToConn: make(map[uint32]uint64),
+		opCounts:        make(map[uint32]map[uint32]int),
 	}
 
 	if err := t.attachLibraryProbes(); err != nil {
@@ -671,23 +692,61 @@ func (t *linuxTracer) Events() <-chan HTTPEvent {
 	return t.eventsCh
 }
 
-// Close stops the event loop and releases all eBPF resources.
+// Close detaches the probes, delivers the events they had already recorded and
+// releases all eBPF resources. Every event of a process that exited before the
+// call is on Events(), and its ciphers are in CipherForConnID, once it returns.
 func (t *linuxTracer) Close() error {
 	t.closeOnce.Do(func() {
-		close(t.done)
+		// Detach first, so that the ring buffers can only shrink.
+		t.detach()
+		t.drain()
 		_ = t.reader.Close()
 		if t.cipherReader != nil {
 			_ = t.cipherReader.Close()
 		}
-		t.release()
+		t.objs.Close()
 	})
 	return nil
 }
 
-func (t *linuxTracer) release() {
+// drain waits until both event loops have processed what is in the ring
+// buffers, or until drainTimeout.
+func (t *linuxTracer) drain() {
+	timeout := time.NewTimer(drainTimeout)
+	defer timeout.Stop()
+	if t.cipherReader != nil {
+		_ = t.cipherReader.Flush()
+	}
+	_ = t.reader.Flush()
+	for _, loop := range []struct {
+		name string
+		done chan struct{}
+	}{{"cipher", t.cipherDone}, {"HTTP", t.readDone}} {
+		if loop.done == nil {
+			continue // crypto tracing is off
+		}
+		select {
+		case <-loop.done:
+		case <-timeout.C:
+			fmt.Fprintf(os.Stderr, "safer-exec: httptrace: warning: %s events still pending after %v; the report may be incomplete\n", loop.name, drainTimeout)
+			close(t.done)
+			return
+		}
+	}
+}
+
+// detach removes every probe.
+func (t *linuxTracer) detach() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	for _, l := range t.links {
 		l.Close()
 	}
+	t.links = nil
+}
+
+func (t *linuxTracer) release() {
+	t.detach()
 	t.objs.Close()
 }
 
@@ -716,14 +775,15 @@ func (t *linuxTracer) removeHPACKDecoder(connID uint64) {
 
 // readLoop consumes records from the BPF ring buffer, parses each one as an
 // ssl_event, attempts HTTP/1.x then HTTP/2 parsing, and delivers events to
-// eventsCh.
+// eventsCh. A slow consumer holds it up while the ring buffer absorbs bursts.
 func (t *linuxTracer) readLoop() {
+	defer close(t.readDone)
 	defer close(t.eventsCh)
 
 	for {
 		record, err := t.reader.Read()
 		if err != nil {
-			if errors.Is(err, ringbuf.ErrClosed) {
+			if errors.Is(err, ringbuf.ErrClosed) || errors.Is(err, ringbuf.ErrFlushed) {
 				return
 			}
 			// Transient read error (e.g. on custom kernels) — retry.
@@ -809,8 +869,6 @@ func (t *linuxTracer) readLoop() {
 		}:
 		case <-t.done:
 			return
-		default:
-			// Drop if consumer is slow; ring buffer absorbs bursts.
 		}
 	}
 }
@@ -1148,17 +1206,48 @@ func (t *linuxTracer) DetectedLibraries() []CryptoLibraryInfo {
 	return t.detectedLibs
 }
 
-// CipherForConnID returns the CipherResult for the given connID, if available.
-// Also supports PID-based fallback matching if the connID is not found.
-// Called when building HTTPEvents to attach cipher info.
+// CipherForConnID returns the cipher suite negotiated on the given connID, or
+// else the last one negotiated by the process pid. A connection whose handshake
+// has not been seen to finish has none yet: the caller can ask again after
+// Close, when every recorded event has been processed.
 func (t *linuxTracer) CipherForConnID(connID uint64, pid uint32) (CipherResult, bool) {
 	t.cipherMu.Lock()
 	defer t.cipherMu.Unlock()
-	if r, ok := t.cipherMap[connID]; ok {
-		return r, ok
+	for _, key := range []uint64{connID, uint64(pid)} {
+		if r, ok := t.cipherMap[key]; ok && r.Name != "" {
+			return r, true
+		}
 	}
-	r, ok := t.cipherMap[uint64(pid)]
-	return r, ok
+	return CipherResult{}, false
+}
+
+// cryptoOps names the primitives the crypto uprobes report, by BPF algorithm
+// ID (see record_crypto_op in ssl_trace.c).
+var cryptoOps = []struct {
+	id              uint32
+	kind, algorithm string
+}{
+	{1, "digest", "MD5"},
+	{2, "digest", "SHA-1"},
+	{3, "digest", "SHA-256"},
+	{4, "digest", "SHA-512"},
+	{5, "encrypt", "AES"},
+	{6, "decrypt", "AES"},
+	{7, "digest", "SHA-224"},
+	{8, "digest", "SHA-384"},
+}
+
+// OperationsForPID returns the cryptographic primitives the process called.
+func (t *linuxTracer) OperationsForPID(pid uint32) []CryptoOperation {
+	t.cipherMu.Lock()
+	defer t.cipherMu.Unlock()
+	var ops []CryptoOperation
+	for _, op := range cryptoOps {
+		if n := t.opCounts[pid][op.id]; n > 0 {
+			ops = append(ops, CryptoOperation{Type: op.kind, Algorithm: op.algorithm, Count: n})
+		}
+	}
+	return ops
 }
 
 // extractLibVersion extracts a library version from a shared library path.
@@ -1246,7 +1335,7 @@ func (t *linuxTracer) readCipherLoop() {
 	for {
 		record, err := t.cipherReader.Read()
 		if err != nil {
-			if errors.Is(err, ringbuf.ErrClosed) {
+			if errors.Is(err, ringbuf.ErrClosed) || errors.Is(err, ringbuf.ErrFlushed) {
 				return
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -1258,174 +1347,149 @@ func (t *linuxTracer) readCipherLoop() {
 			continue
 		}
 
-		name := strings.TrimRight(string(ev.Name[:]), "\x00")
+		t.handleCipherEvent(ev)
+	}
+}
 
-		t.cipherMu.Lock()
+// handleCipherEvent folds one cipher event into the per-connection and
+// per-process state behind CipherForConnID and OperationsForPID.
+func (t *linuxTracer) handleCipherEvent(ev *cipherEventRaw) {
+	name := strings.TrimRight(string(ev.Name[:]), "\x00")
 
-		if ev.Source == 3 { // SOURCE_RAW_HANDSHAKE
-			payload := ev.Name[:]
-			if int(ev.Bits) < len(payload) {
-				payload = ev.Name[:ev.Bits]
-			}
-			if ev.Bits == 0xffff { // Connect event
-				if len(payload) >= 7 {
-					family := payload[0]
-					var ip net.IP
-					var port uint16
-					if family == 4 && len(payload) >= 7 {
-						ip = net.IP(payload[1:5])
-						port = binary.LittleEndian.Uint16(payload[5:7])
-					} else if family == 6 && len(payload) >= 19 {
-						ip = net.IP(payload[1:17])
-						port = binary.LittleEndian.Uint16(payload[17:19])
-					}
-					if ip != nil {
-						// Store connection info keyed by process PID or a temp mapping
-						// This allows resolving hostname via SNI or mapping later.
-						// For now, write it as a pseudo cipher map entry
-						cr := CipherResult{
-							ConnID:   ev.ConnID,
-							Name:     "TCP_ESTABLISHED",
-							IANAName: ip.String() + ":" + strconv.Itoa(int(port)),
-							PID:      ev.PID,
+	t.cipherMu.Lock()
+	defer t.cipherMu.Unlock()
+
+	if ev.Source == 3 { // SOURCE_RAW_HANDSHAKE
+		payload := ev.Name[:]
+		if int(ev.Bits) < len(payload) {
+			payload = ev.Name[:ev.Bits]
+		}
+		if ev.Bits == 0xffff {
+			return // connect(2): nothing has been negotiated yet
+		}
+
+		if len(payload) >= 44 {
+			if payload[0] == 0x16 && payload[1] == 0x03 {
+				hsType := payload[5]
+				if hsType == 0x01 { // ClientHello (SNI check)
+					if host, ok := parseSNI(payload); ok {
+						cr := t.cipherMap[ev.ConnID]
+						cr.ConnID = ev.ConnID
+						cr.PID = ev.PID
+						if cr.Name == "" {
+							cr.Protocol = host // Store SNI hostname in Protocol field temporarily
 						}
-						t.cipherMap[ev.ConnID] = cr
-						t.cipherMap[uint64(ev.PID)] = cr
+						t.recordCipher(ev.ConnID, ev.PID, cr)
 					}
-				}
-				t.cipherMu.Unlock()
-				continue
-			}
-
-			if len(payload) >= 44 {
-				if payload[0] == 0x16 && payload[1] == 0x03 {
-					hsType := payload[5]
-					if hsType == 0x01 { // ClientHello (SNI check)
-						if host, ok := parseSNI(payload); ok {
+				} else if hsType == 0x02 { // ServerHello
+					sessionIDLen := int(payload[43])
+					if 44+sessionIDLen+2 <= len(payload) {
+						cipherID := binary.BigEndian.Uint16(payload[44+sessionIDLen : 46+sessionIDLen])
+						if cname, ok := CipherNameByID(cipherID); ok {
 							cr := t.cipherMap[ev.ConnID]
 							cr.ConnID = ev.ConnID
+							cr.Name = cname
 							cr.PID = ev.PID
-							cr.Protocol = host // Store SNI hostname in Protocol field temporarily
-							t.cipherMap[ev.ConnID] = cr
-							t.cipherMap[uint64(ev.PID)] = cr
-						}
-					} else if hsType == 0x02 { // ServerHello
-						sessionIDLen := int(payload[43])
-						if 44+sessionIDLen+2 <= len(payload) {
-							cipherID := binary.BigEndian.Uint16(payload[44+sessionIDLen : 46+sessionIDLen])
-							if cname, ok := CipherNameByID(cipherID); ok {
-								cr := t.cipherMap[ev.ConnID]
-								cr.ConnID = ev.ConnID
-								cr.Name = cname
-								cr.PID = ev.PID
-								cr.IANAName = IANACipherName(cname)
-								cr.IANAID = cipherID
-								cr.Protocol = "TLSv1.2"
-								if payload[9] == 3 && payload[10] == 4 {
-									cr.Protocol = "TLSv1.3"
-								}
-								cr.Bits = 256
-
-								t.cipherMap[ev.ConnID] = cr
-								t.cipherMap[uint64(ev.PID)] = cr
+							cr.IANAName = IANACipherName(cname)
+							cr.IANAID = cipherID
+							cr.Protocol = "TLSv1.2"
+							if payload[9] == 3 && payload[10] == 4 {
+								cr.Protocol = "TLSv1.3"
 							}
+							cr.Bits = 256
+
+							t.recordCipher(ev.ConnID, ev.PID, cr)
 						}
 					}
 				}
 			}
-			t.cipherMu.Unlock()
-			continue
 		}
-
-		if ev.Source == 4 { // SOURCE_CRYPTO_OP
-			algoMap := map[uint32][2]string{
-				1: {"digest", "MD5"},
-				2: {"digest", "SHA-1"},
-				3: {"digest", "SHA-256"},
-				4: {"digest", "SHA-512"},
-				5: {"encrypt", "AES"},
-				6: {"decrypt", "AES"},
-				7: {"digest", "SHA-224"},
-				8: {"digest", "SHA-384"},
-			}
-			if info, ok := algoMap[ev.Bits]; ok {
-				// Record this cryptographic operation
-				cr := CipherResult{
-					ConnID:   0,
-					Name:     info[1], // Algorithm
-					IANAName: info[0], // Type
-					Bits:     int(ev.Bits),
-					PID:      ev.PID,
-				}
-				// We can store it in cipherMap using a special key format or a dedicated channel.
-				// Since we also read cipher events, we can treat this as a special cipherMap entry.
-				t.cipherMap[uint64(ev.PID)] = cr
-			}
-			t.cipherMu.Unlock()
-			continue
-		}
-
-		// SSL_get_current_cipher: connID = ssl*, bits field carries cipher*
-		// SSL_CIPHER_get_name: connID lower32 = cipher*, name field carries cipher name
-		// SSL_CIPHER_get_bits: connID lower32 = cipher*, bits field carries secret bits
-		// SSL_get_version: connID = ssl*, name field carries version string
-
-		if ev.Bits > 0 && name == "" && ev.ConnID > 0xFFFFFFFF {
-			// SSL_get_current_cipher: connID = ssl*, bits = lower32(cipher*)
-			// Record cipher* → ssl* so SSL_CIPHER_get_name events can resolve ssl*.
-			cipherPtr := uint32(ev.Bits)
-			t.cipherPtrToConn[cipherPtr] = ev.ConnID
-			// If SSL_CIPHER_get_name already arrived (out-of-order), apply it now.
-			if cipherName, ok := t.cipherNameMap[cipherPtr]; ok {
-				cr := t.cipherMap[ev.ConnID]
-				cr.ConnID = ev.ConnID
-				cr.PID = ev.PID
-				cr.Name = cipherName
-				cr.IANAName = IANACipherName(cipherName)
-				cr.IANAID, _ = knownIANACipher(cipherName)
-				t.cipherMap[ev.ConnID] = cr
-				t.cipherMap[uint64(ev.PID)] = cr
-			} else {
-				// Store placeholder — name will be filled when SSL_CIPHER_get_name fires.
-				t.cipherMap[ev.ConnID] = CipherResult{ConnID: ev.ConnID, PID: ev.PID}
-			}
-		} else if ev.Bits > 0 && name == "" && ev.ConnID < 0x100000000 {
-			// SSL_CIPHER_get_bits: connID lower32 = cipher*, bits = secret bits
-			cipherPtr := uint32(ev.ConnID)
-			if sslConn, ok := t.cipherPtrToConn[cipherPtr]; ok {
-				if cr, ok := t.cipherMap[sslConn]; ok {
-					cr.Bits = int(ev.Bits)
-					t.cipherMap[sslConn] = cr
-					t.cipherMap[uint64(ev.PID)] = cr
-				}
-			}
-		} else if name != "" && ev.Bits == 0 && ev.ConnID > 0xFFFFFFFF {
-			// SSL_get_version: connID = ssl*, name = version string
-			if existing, ok := t.cipherMap[ev.ConnID]; ok {
-				existing.Protocol = name
-				t.cipherMap[ev.ConnID] = existing
-				t.cipherMap[uint64(ev.PID)] = existing
-			}
-		} else if name != "" && ev.ConnID < 0x100000000 {
-			// SSL_CIPHER_get_name: connID lower32 = cipher*, name = cipher suite string
-			cipherPtr := uint32(ev.ConnID)
-			t.cipherNameMap[cipherPtr] = name
-			if sslConn, ok := t.cipherPtrToConn[cipherPtr]; ok {
-				// ssl* is known — update the cipher result directly.
-				cr := t.cipherMap[sslConn]
-				cr.ConnID = sslConn
-				cr.Name = name
-				cr.IANAName = IANACipherName(name)
-				cr.IANAID, _ = knownIANACipher(name)
-				t.cipherMap[sslConn] = cr
-				t.cipherMap[uint64(ev.PID)] = cr
-			}
-			// If ssl* not yet known, cipherNameMap entry will be picked up when
-			// SSL_get_current_cipher fires (handled in the first branch above).
-		}
-
-		t.cipherMu.Unlock()
+		return
 	}
+
+	if ev.Source == 4 { // SOURCE_CRYPTO_OP
+		if t.opCounts[ev.PID] == nil {
+			t.opCounts[ev.PID] = make(map[uint32]int)
+		}
+		t.opCounts[ev.PID][ev.Bits]++
+		return
+	}
+
+	// SSL_get_current_cipher: connID = ssl*, bits field carries cipher*
+	// SSL_CIPHER_get_name: connID lower32 = cipher*, name field carries cipher name
+	// SSL_CIPHER_get_bits: connID lower32 = cipher*, bits field carries secret bits
+	// SSL_get_version: connID = ssl*, name field carries version string
+
+	if ev.Bits > 0 && name == "" && ev.ConnID > 0xFFFFFFFF {
+		// SSL_get_current_cipher: connID = ssl*, bits = lower32(cipher*)
+		// Record cipher* → ssl* so SSL_CIPHER_get_name events can resolve ssl*.
+		cipherPtr := uint32(ev.Bits)
+		t.cipherPtrToConn[cipherPtr] = ev.ConnID
+		// If SSL_CIPHER_get_name already arrived (out-of-order), apply it now.
+		if cipherName, ok := t.cipherNameMap[cipherPtr]; ok {
+			cr := t.cipherMap[ev.ConnID]
+			cr.ConnID = ev.ConnID
+			cr.PID = ev.PID
+			cr.Name = cipherName
+			cr.IANAName = IANACipherName(cipherName)
+			cr.IANAID, _ = knownIANACipher(cipherName)
+			t.recordCipher(ev.ConnID, ev.PID, cr)
+		} else {
+			// Store placeholder — name will be filled when SSL_CIPHER_get_name fires.
+			t.cipherMap[ev.ConnID] = CipherResult{ConnID: ev.ConnID, PID: ev.PID}
+		}
+	} else if ev.Bits > 0 && name == "" && ev.ConnID < 0x100000000 {
+		// SSL_CIPHER_get_bits: connID lower32 = cipher*, bits = secret bits
+		cipherPtr := uint32(ev.ConnID)
+		if sslConn, ok := t.cipherPtrToConn[cipherPtr]; ok {
+			if cr, ok := t.cipherMap[sslConn]; ok {
+				cr.Bits = int(ev.Bits)
+				t.recordCipher(sslConn, ev.PID, cr)
+			}
+		}
+	} else if name != "" && ev.Bits == 0 && ev.ConnID > 0xFFFFFFFF {
+		// SSL_get_version: connID = ssl*, name = version string
+		if existing, ok := t.cipherMap[ev.ConnID]; ok {
+			existing.Protocol = name
+			t.recordCipher(ev.ConnID, ev.PID, existing)
+		}
+	} else if name != "" && ev.ConnID < 0x100000000 {
+		// SSL_CIPHER_get_name: connID lower32 = cipher*, name = cipher suite string
+		cipherPtr := uint32(ev.ConnID)
+		t.cipherNameMap[cipherPtr] = name
+		if sslConn, ok := t.cipherPtrToConn[cipherPtr]; ok {
+			// ssl* is known — update the cipher result directly.
+			cr := t.cipherMap[sslConn]
+			cr.ConnID = sslConn
+			cr.Name = name
+			cr.IANAName = IANACipherName(name)
+			cr.IANAID, _ = knownIANACipher(name)
+			t.recordCipher(sslConn, ev.PID, cr)
+		}
+		// If ssl* not yet known, cipherNameMap entry will be picked up when
+		// SSL_get_current_cipher fires (handled in the first branch above).
+	}
+}
+
+// recordCipher stores what is known about a connection, also as the process's
+// latest suite. A ServerHello names the suite and the TLS version, while the
+// SSL_CIPHER_get_name event of the same connection has the suite alone: the
+// process entry keeps the details such an event lacks. A connection without a
+// suite yet does not replace the process's last one. Callers hold cipherMu.
+func (t *linuxTracer) recordCipher(connID uint64, pid uint32, cr CipherResult) {
+	t.cipherMap[connID] = cr
+	if cr.Name == "" {
+		return
+	}
+	if last := t.cipherMap[uint64(pid)]; last.Name == cr.Name {
+		if cr.Protocol == "" {
+			cr.Protocol = last.Protocol
+		}
+		if cr.Bits == 0 {
+			cr.Bits = last.Bits
+		}
+	}
+	t.cipherMap[uint64(pid)] = cr
 }
 
 // parseSNI parses Server Name Indication (SNI) hostname from the raw TLS ClientHello payload.

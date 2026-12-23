@@ -105,7 +105,15 @@ type Tracer interface {
 	EnableCryptoTracing() error
 	// DetectedLibraries returns the list of crypto libraries detected during probing.
 	DetectedLibraries() []CryptoLibraryInfo
-	// Close detaches all probes and releases eBPF resources.
+	// CipherForConnID returns the cipher suite negotiated on a connection, or
+	// else the last one negotiated by the process. Before Close, a handshake
+	// that is still being processed may be missing.
+	CipherForConnID(connID uint64, pid uint32) (CipherResult, bool)
+	// OperationsForPID returns the cryptographic primitives a process called.
+	OperationsForPID(pid uint32) []CryptoOperation
+	// Close detaches all probes, delivers the events already recorded to
+	// Events() and releases eBPF resources. Keep reading Events() until it is
+	// closed.
 	Close() error
 }
 
@@ -115,6 +123,14 @@ type CryptoLibraryInfo struct {
 	Version string
 	Path    string
 	Source  string
+}
+
+// CryptoOperation is a cryptographic primitive a process called, outside or
+// inside a TLS handshake.
+type CryptoOperation struct {
+	Type      string // "digest", "encrypt" or "decrypt"
+	Algorithm string
+	Count     int
 }
 
 // CipherResult holds the parsed cipher information from a single TLS connection.
