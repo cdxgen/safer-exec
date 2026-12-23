@@ -295,6 +295,11 @@ func New() (Tracer, error) {
 		return nil, fmt.Errorf("%w: parse BPF spec: %v", ErrUnsupported, err)
 	}
 
+	// TraceDescendants loads these.
+	for _, name := range []string{progFollowFork, progFollowExit, progFollowSelf} {
+		delete(spec.Programs, name)
+	}
+
 	var coll *ebpf.Collection
 	coll, err = ebpf.NewCollection(spec)
 	if err != nil {
@@ -673,8 +678,7 @@ func (t *linuxTracer) AttachStaticOpenSSL(exePath string) error {
 
 // AddPID adds a PID to the eBPF pid_filter map.
 func (t *linuxTracer) AddPID(pid uint32) error {
-	val := uint8(1)
-	return t.objs.PidFilter.Put(pid, val)
+	return t.objs.PidFilter.Put(pid, pidRecord)
 }
 
 // RemovePID removes a PID from the eBPF pid_filter map.

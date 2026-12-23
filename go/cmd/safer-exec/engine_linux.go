@@ -265,6 +265,7 @@ func run(cfg config.ExecConfig) error {
 	var httpEvents []config.HTTPAccessEntry
 	var httpEventsDone <-chan struct{} // closed when httpEvents is complete
 	var stopPIDRefresh chan struct{}
+	var followed bool // the tracer follows the processes this one starts
 	var cryptoResult *config.CryptoResult
 
 	// emitDiff and emitCrypto report a finished run's filesystem diff and
@@ -296,7 +297,7 @@ func run(cfg config.ExecConfig) error {
 	}
 	// reduced runs the command in reduced isolation and reports its results.
 	reduced := func() error {
-		err := runReduced(cfg, cfgJSON, selfPath, proxy, httpTracer, &httpEvents, &httpEventsDone, &stopPIDRefresh)
+		err := runReduced(cfg, cfgJSON, selfPath, proxy, httpTracer, followed, &httpEvents, &httpEventsDone, &stopPIDRefresh)
 		if err == nil {
 			emitDiff()
 		}
@@ -312,12 +313,13 @@ func run(cfg config.ExecConfig) error {
 	if cfg.TraceHTTPURLs {
 		if tr, err2 := httptrace.New(); err2 == nil {
 			httpTracer = tr
+			followed = traceDescendants(tr)
 
 			// Enable crypto tracing if requested
 			if cfg.TraceCrypto {
 				if err3 := httpTracer.EnableCryptoTracing(); err3 != nil {
 					warnf("crypto-trace: %v", err3)
-				} else {
+				} else if !followed {
 					// Cipher probes run against all PIDs so they fire before we
 					// know the child PID; bypass the per-PID filter here.
 					_ = httpTracer.SetTraceAll(true)
@@ -474,23 +476,25 @@ func run(cfg config.ExecConfig) error {
 	}
 
 	if httpTracer != nil {
-		rootPID := uint32(cmd.Process.Pid)
-		_ = httpTracer.AddPID(rootPID)
-		stopPIDRefresh = make(chan struct{})
-		go func() {
-			ticker := time.NewTicker(5 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				for p := range httptrace.PidDescendants(rootPID) {
-					_ = httpTracer.AddPID(p)
+		if !followed {
+			rootPID := uint32(cmd.Process.Pid)
+			_ = httpTracer.AddPID(rootPID)
+			stopPIDRefresh = make(chan struct{})
+			go func() {
+				ticker := time.NewTicker(5 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					for p := range httptrace.PidDescendants(rootPID) {
+						_ = httpTracer.AddPID(p)
+					}
+					select {
+					case <-stopPIDRefresh:
+						return
+					case <-ticker.C:
+					}
 				}
-				select {
-				case <-stopPIDRefresh:
-					return
-				case <-ticker.C:
-				}
-			}
-		}()
+			}()
+		}
 
 		httpEventsDone = collectHTTPEvents(httpTracer, cfg.EnableAudit, &httpEvents)
 	}
@@ -590,6 +594,17 @@ func run(cfg config.ExecConfig) error {
 	emitCrypto()
 
 	return nil
+}
+
+// traceDescendants has the tracer follow every process started from now on by
+// this one, and reports whether it can. Without that the callers select
+// processes from /proc, or record all of them.
+func traceDescendants(tracer httptrace.Tracer) bool {
+	if err := tracer.TraceDescendants(); err != nil {
+		warnf("http-trace: cannot follow the command's processes (%v); requests of other processes may be recorded and those of short-lived ones missed", err)
+		return false
+	}
+	return true
 }
 
 // collectHTTPEvents appends the tracer's HTTP events to entries, and with audit
@@ -742,9 +757,11 @@ func runLearn(cfg config.ExecConfig) error {
 				}
 			}
 
-			// In learn mode with strace, we set trace-all because we don't
-			// know child PIDs ahead of time; strace spawns them itself.
-			_ = tr.SetTraceAll(true)
+			// The learner starts the command itself, possibly under strace.
+			// Without fork tracing its PIDs are not known in time.
+			if !traceDescendants(tr) {
+				_ = tr.SetTraceAll(true)
+			}
 			done := make(chan struct{})
 			httpEntriesDone = done
 			go func() {
@@ -1052,7 +1069,7 @@ func deduplicateHTTPAccess(entries []config.HTTPAccessEntry) []config.HTTPAccess
 // runReduced executes the target command with reduced isolation when user namespaces
 // are unavailable. It spawns self with --init-reduced, which applies seccomp-bpf and
 // Landlock network confinement without any namespace or filesystem isolation.
-func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *egressProxy, httpTracer httptrace.Tracer, httpEvents *[]config.HTTPAccessEntry, httpEventsDone *<-chan struct{}, stopPIDRefresh *chan struct{}) error {
+func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *egressProxy, httpTracer httptrace.Tracer, followed bool, httpEvents *[]config.HTTPAccessEntry, httpEventsDone *<-chan struct{}, stopPIDRefresh *chan struct{}) error {
 	// Filesystem diffing requires OverlayFS (mount namespace). Skip and warn.
 	if cfg.EnableDiff {
 		warnf("--diff requires mount namespace isolation; skipped in reduced isolation mode")
@@ -1131,29 +1148,31 @@ func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *e
 		go monitorMaps(cmd.Process.Pid, stopMonitor)
 	}
 
-	// Start eBPF PID refresh and event capture goroutines (reduced mode).
-	// SetTraceAll is used here because in reduced mode there is no PID namespace
-	// isolation, and the PID filter may not correctly resolve child PIDs on some
-	// kernels (e.g. OrbStack, custom VMM kernels).
+	// Start event capture (reduced mode). Without fork tracing, SetTraceAll is
+	// used here because there is no PID namespace isolation, and PIDs read from
+	// /proc are not those the probes see when the engine runs in a PID
+	// namespace of its own.
 	if httpTracer != nil {
-		rootPID := uint32(cmd.Process.Pid)
-		_ = httpTracer.AddPID(rootPID)
-		_ = httpTracer.SetTraceAll(true)
-		*stopPIDRefresh = make(chan struct{})
-		go func() {
-			ticker := time.NewTicker(5 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				for p := range httptrace.PidDescendants(rootPID) {
-					_ = httpTracer.AddPID(p)
+		if !followed {
+			rootPID := uint32(cmd.Process.Pid)
+			_ = httpTracer.AddPID(rootPID)
+			_ = httpTracer.SetTraceAll(true)
+			*stopPIDRefresh = make(chan struct{})
+			go func() {
+				ticker := time.NewTicker(5 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					for p := range httptrace.PidDescendants(rootPID) {
+						_ = httpTracer.AddPID(p)
+					}
+					select {
+					case <-*stopPIDRefresh:
+						return
+					case <-ticker.C:
+					}
 				}
-				select {
-				case <-*stopPIDRefresh:
-					return
-				case <-ticker.C:
-				}
-			}
-		}()
+			}()
+		}
 
 		// After a failed full-isolation attempt the collector is already running.
 		if *httpEventsDone == nil {

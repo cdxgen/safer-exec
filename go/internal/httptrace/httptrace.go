@@ -83,8 +83,14 @@ type HTTPEvent struct {
 // Tracer attaches eBPF uprobes to TLS write functions and emits HTTPEvents
 // for every HTTP/1.x request observed in the captured buffers.
 type Tracer interface {
-	// AddPID adds a PID to the eBPF filter so only traffic from that
-	// process (and its descendants) is captured. Safe to call concurrently.
+	// TraceDescendants records every process the calling process starts from
+	// now on, and their descendants, but not the caller itself. It fails where
+	// the kernel cannot follow forks; AddPID is then the way to select
+	// processes.
+	TraceDescendants() error
+	// AddPID adds a PID, as numbered in the initial PID namespace, to the eBPF
+	// filter so that traffic from that process is captured. Safe to call
+	// concurrently.
 	AddPID(pid uint32) error
 	// RemovePID removes a PID from the eBPF filter.
 	RemovePID(pid uint32) error

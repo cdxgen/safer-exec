@@ -24,6 +24,7 @@
 #include <linux/bpf.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
+#include <bpf/bpf_core_read.h>
 
 #define MAX_BUF_SIZE 4096
 
@@ -57,11 +58,17 @@ struct {
 } events SEC(".maps");
 
 /*
- * PID filter map. Key = host TGID (u32), value = 1.
- * The Go side populates this with the process tree before the probes fire
- * and refreshes it as child processes are created.
+ * PID filter map. Key = TGID in the initial PID namespace (u32).
+ * PID_RECORD records the process. PID_FOLLOW_ONLY does not record it, but the
+ * processes it starts are recorded: the engine registers itself this way, so
+ * that the command is recorded from its first instruction and the engine's own
+ * traffic is not. follow_fork and follow_exit keep the map up to date; where
+ * they cannot be loaded, the Go side fills it from /proc.
  * If the map is empty AND FLAG_TRACE_ALL is not set, no events are emitted.
  */
+#define PID_RECORD      1
+#define PID_FOLLOW_ONLY 2
+
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __type(key, __u32);
@@ -81,6 +88,81 @@ struct {
     __type(value, __u8);
     __uint(max_entries, 1);
 } config_flags SEC(".maps");
+
+/* Reports whether events of the process pid are recorded. */
+static __always_inline int is_traced(__u32 pid)
+{
+    __u32 key0 = 0;
+    __u8 *flags = bpf_map_lookup_elem(&config_flags, &key0);
+    if (flags && (*flags & FLAG_TRACE_ALL))
+        return 1;
+    __u8 *state = bpf_map_lookup_elem(&pid_filter, &pid);
+    return state && *state == PID_RECORD;
+}
+
+/* ── Process tree ────────────────────────────────────────────────────────
+ * The Go side loads these three programs on their own, sharing pid_filter,
+ * because follow_fork and follow_exit need kernel BTF. Tracing works without
+ * them.
+ */
+typedef struct { int counter; } atomic_t;
+
+struct signal_struct {
+    atomic_t live; /* threads of the process that have not exited */
+} __attribute__((preserve_access_index));
+
+struct task_struct {
+    int tgid;
+    struct signal_struct *signal;
+} __attribute__((preserve_access_index));
+
+#define CLONE_THREAD 0x00010000
+
+/* Runs in the parent before the new task does. */
+SEC("raw_tracepoint/task_newtask")
+int follow_fork(struct bpf_raw_tracepoint_args *ctx)
+{
+    struct task_struct *child = (struct task_struct *)ctx->args[0];
+    __u64 clone_flags = ctx->args[1];
+
+    if (clone_flags & CLONE_THREAD)
+        return 0;
+
+    __u32 parent = bpf_get_current_pid_tgid() >> 32;
+    if (!bpf_map_lookup_elem(&pid_filter, &parent))
+        return 0;
+
+    __u32 pid = BPF_CORE_READ(child, tgid);
+    __u8 state = PID_RECORD;
+    bpf_map_update_elem(&pid_filter, &pid, &state, BPF_ANY);
+    return 0;
+}
+
+/* Removes a process when its last thread exits, so that another process that
+ * is later given the same PID is not recorded. */
+SEC("raw_tracepoint/sched_process_exit")
+int follow_exit(struct bpf_raw_tracepoint_args *ctx)
+{
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+
+    if (BPF_CORE_READ(task, signal, live.counter) != 0)
+        return 0;
+
+    __u32 pid = bpf_get_current_pid_tgid() >> 32;
+    bpf_map_delete_elem(&pid_filter, &pid);
+    return 0;
+}
+
+/* Run once through BPF_PROG_TEST_RUN, which executes it in the calling
+ * process. This gives the caller's TGID as the probes see it, which is not
+ * what getpid() returns inside a PID namespace. */
+SEC("raw_tracepoint/follow_self")
+int follow_self(void *ctx)
+{
+    __u32 pid = bpf_get_current_pid_tgid() >> 32;
+    __u8 state = PID_FOLLOW_ONLY;
+    return bpf_map_update_elem(&pid_filter, &pid, &state, BPF_ANY) != 0;
+}
 
 /* ── Go ABI helpers ───────────────────────────────────────────────────────
  * Go 1.17+ uses a register-based calling convention that differs from the
@@ -118,13 +200,8 @@ static __always_inline int capture(void *buf_ptr, __u32 buf_len, __u8 source, __
 
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
 
-    __u32 key0 = 0;
-    __u8 *flags = bpf_map_lookup_elem(&config_flags, &key0);
-    if (!flags || !(*flags & FLAG_TRACE_ALL)) {
-        __u8 *allowed = bpf_map_lookup_elem(&pid_filter, &pid);
-        if (!allowed)
-            return 0;
-    }
+    if (!is_traced(pid))
+        return 0;
 
     struct ssl_event *ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
     if (!ev)
@@ -310,13 +387,8 @@ int probe_ssl_cipher(struct pt_regs *ctx)
 
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
 
-    __u32 key0 = 0;
-    __u8 *flags = bpf_map_lookup_elem(&config_flags, &key0);
-    if (!flags || !(*flags & FLAG_TRACE_ALL)) {
-        __u8 *allowed = bpf_map_lookup_elem(&pid_filter, &pid);
-        if (!allowed)
-            return 0;
-    }
+    if (!is_traced(pid))
+        return 0;
 
     struct cipher_event *ev = bpf_ringbuf_reserve(&cipher_events, sizeof(*ev), 0);
     if (!ev)
@@ -357,13 +429,8 @@ int probe_ssl_cipher_name(struct pt_regs *ctx)
 
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
 
-    __u32 key0 = 0;
-    __u8 *flags = bpf_map_lookup_elem(&config_flags, &key0);
-    if (!flags || !(*flags & FLAG_TRACE_ALL)) {
-        __u8 *allowed = bpf_map_lookup_elem(&pid_filter, &pid);
-        if (!allowed)
-            return 0;
-    }
+    if (!is_traced(pid))
+        return 0;
 
     if (!name)
         return 0;
@@ -410,13 +477,8 @@ int probe_ssl_cipher_bits(struct pt_regs *ctx)
 
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
 
-    __u32 key0 = 0;
-    __u8 *flags = bpf_map_lookup_elem(&config_flags, &key0);
-    if (!flags || !(*flags & FLAG_TRACE_ALL)) {
-        __u8 *allowed = bpf_map_lookup_elem(&pid_filter, &pid);
-        if (!allowed)
-            return 0;
-    }
+    if (!is_traced(pid))
+        return 0;
 
     if (bits <= 0)
         return 0;
@@ -459,13 +521,8 @@ int probe_ssl_version(struct pt_regs *ctx)
 
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
 
-    __u32 key0 = 0;
-    __u8 *flags = bpf_map_lookup_elem(&config_flags, &key0);
-    if (!flags || !(*flags & FLAG_TRACE_ALL)) {
-        __u8 *allowed = bpf_map_lookup_elem(&pid_filter, &pid);
-        if (!allowed)
-            return 0;
-    }
+    if (!is_traced(pid))
+        return 0;
 
     if (!ver)
         return 0;
@@ -507,13 +564,8 @@ int probe_gnutls_cipher_name(struct pt_regs *ctx)
 
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
 
-    __u32 key0 = 0;
-    __u8 *flags = bpf_map_lookup_elem(&config_flags, &key0);
-    if (!flags || !(*flags & FLAG_TRACE_ALL)) {
-        __u8 *allowed = bpf_map_lookup_elem(&pid_filter, &pid);
-        if (!allowed)
-            return 0;
-    }
+    if (!is_traced(pid))
+        return 0;
 
     if (!name)
         return 0;
@@ -563,13 +615,8 @@ int probe_libc_read_return(struct pt_regs *ctx)
 
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
 
-    __u32 key0 = 0;
-    __u8 *flags = bpf_map_lookup_elem(&config_flags, &key0);
-    if (!flags || !(*flags & FLAG_TRACE_ALL)) {
-        __u8 *allowed = bpf_map_lookup_elem(&pid_filter, &pid);
-        if (!allowed)
-            return 0;
-    }
+    if (!is_traced(pid))
+        return 0;
 
     /* We need at least 5 bytes for TLS record header + 4 bytes for handshake header = 9 bytes */
     if (ret_bytes < 9)
@@ -639,13 +686,8 @@ static __always_inline void handle_io_exit(unsigned long ret_val) {
     bpf_map_delete_elem(&libc_read_args, &tgid_tid);
 
     __u32 pid = tgid_tid >> 32;
-    __u32 key0 = 0;
-    __u8 *flags = bpf_map_lookup_elem(&config_flags, &key0);
-    if (!flags || !(*flags & FLAG_TRACE_ALL)) {
-        __u8 *allowed = bpf_map_lookup_elem(&pid_filter, &pid);
-        if (!allowed)
-            return;
-    }
+    if (!is_traced(pid))
+        return;
 
     if (ret_bytes < 9)
         return;
@@ -733,13 +775,8 @@ SEC("tracepoint/syscalls/sys_enter_connect")
 int trace_sys_enter_connect(struct trace_event_raw_sys_enter *ctx) {
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
 
-    __u32 key0 = 0;
-    __u8 *flags = bpf_map_lookup_elem(&config_flags, &key0);
-    if (!flags || !(*flags & FLAG_TRACE_ALL)) {
-        __u8 *allowed = bpf_map_lookup_elem(&pid_filter, &pid);
-        if (!allowed)
-            return 0;
-    }
+    if (!is_traced(pid))
+        return 0;
 
     void *sockaddr_ptr = (void *)ctx->args[1];
     if (!sockaddr_ptr)
@@ -809,13 +846,8 @@ int trace_sys_enter_connect(struct trace_event_raw_sys_enter *ctx) {
 static __always_inline void record_crypto_op(int algo_id) {
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
 
-    __u32 key0 = 0;
-    __u8 *flags = bpf_map_lookup_elem(&config_flags, &key0);
-    if (!flags || !(*flags & FLAG_TRACE_ALL)) {
-        __u8 *allowed = bpf_map_lookup_elem(&pid_filter, &pid);
-        if (!allowed)
-            return;
-    }
+    if (!is_traced(pid))
+        return;
 
     struct cipher_event *ev = bpf_ringbuf_reserve(&cipher_events, sizeof(*ev), 0);
     if (!ev)
@@ -900,13 +932,8 @@ SEC("lsm/bprm_check_security")
 int BPF_PROG(bprm_check_security, struct linux_binprm *bprm) {
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
 
-    __u32 key0 = 0;
-    __u8 *flags = bpf_map_lookup_elem(&config_flags, &key0);
-    if (!flags || !(*flags & FLAG_TRACE_ALL)) {
-        __u8 *allowed = bpf_map_lookup_elem(&pid_filter, &pid);
-        if (!allowed)
-            return 0;
-    }
+    if (!is_traced(pid))
+        return 0;
 
     if (!bprm || !bprm->file)
         return 0;
@@ -940,13 +967,8 @@ SEC("lsm/file_open")
 int BPF_PROG(file_open, struct file *file, int mask) {
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
 
-    __u32 key0 = 0;
-    __u8 *flags = bpf_map_lookup_elem(&config_flags, &key0);
-    if (!flags || !(*flags & FLAG_TRACE_ALL)) {
-        __u8 *allowed = bpf_map_lookup_elem(&pid_filter, &pid);
-        if (!allowed)
-            return 0;
-    }
+    if (!is_traced(pid))
+        return 0;
 
     if (!file)
         return 0;
