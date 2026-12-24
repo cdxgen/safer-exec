@@ -143,7 +143,8 @@ func TestCgroupWatchReportsKeyedCPU(t *testing.T) {
 		t.Skip("takes about 15 s")
 	}
 	parent := ownCgroupDir()
-	if parent == "" || unix.Access(parent, unix.W_OK) != nil {
+	// A process can only move to a cgroup below when it may write to cgroup.procs.
+	if parent == "" || unix.Access(parent, unix.W_OK) != nil || unix.Access(filepath.Join(parent, "cgroup.procs"), unix.W_OK) != nil {
 		t.Skip("no writable cgroup v2 directory")
 	}
 	bash := bashPath(t)
