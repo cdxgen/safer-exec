@@ -1,0 +1,57 @@
+go/cmd/safer-exec/dryrun_linux_test.go
+  s_9788a004718a02::t_7ca2b662143126 10,54-63
+go/cmd/safer-exec/engine_linux.go
+  s_9788a004718a02::t_7ca2b662143126 254,389-393,407,487-488,491-496,1405-1406,1563,1600-1606,3316-3318
+go/cmd/safer-exec/allowexec_unix.go
+  s_9788a004718a02::t_7ca2b662143126 59-75,86-87,89-91,95-96,98
+tests/security.test.js
+  s_9788a004718a02::t_7ca2b662143126 333-342
+go/cmd/safer-exec/blockexec_linux.go
+  s_9788a004718a02::t_7ca2b662143126 1-220
+npm/src/runner.test.js
+  s_9788a004718a02::t_7ca2b662143126 61-69
+go/internal/config/config.go
+  s_9788a004718a02::t_7ca2b662143126 193-194
+README.md
+  s_9788a004718a02::t_7ca2b662143126 312-314,523,772,1069
+  s_9788a004718a02::t_8ce78ccbdd34de 1070
+docs/platform-macos.md
+  s_9788a004718a02::t_7ca2b662143126 40
+go/cmd/safer-exec/blockexec_linux_test.go
+  s_9788a004718a02::t_7ca2b662143126 1-120
+go/cmd/safer-exec/pidns_linux_test.go
+  s_9788a004718a02::t_7ca2b662143126 1-56
+docs/platform-linux.md
+  s_9788a004718a02::t_7ca2b662143126 22,59
+  s_9788a004718a02::t_4ad7ab0fbcf734 60
+docs/security-model.md
+  s_9788a004718a02::t_7ca2b662143126 30
+AGENTS.md
+  s_9788a004718a02::t_7ca2b662143126 55
+go/cmd/safer-exec/seccomp_hardening_test.go
+  s_9788a004718a02::t_7ca2b662143126 121
+npm/src/index.js
+  s_9788a004718a02::t_7ca2b662143126 1393-1395
+go/cmd/safer-exec/pidns_linux.go
+  s_9788a004718a02::t_7ca2b662143126 6,10,12-13,46,51-101
+THREAT-MODEL.md
+  s_9788a004718a02::t_7ca2b662143126 349,380-381
+docs/platform-matrix.md
+  s_9788a004718a02::t_7ca2b662143126 63
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "246e29cd79d117953b970bc7a57da748b56e2c2c",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
