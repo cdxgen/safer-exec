@@ -305,13 +305,33 @@ base = libc.mmap(None, 2 * page, 3, 0x22, -1, 0)
 libc.munmap(base + page, page)
 data = b"GET /edge HTTP/1.1\r\nHost: edge.test\r\n\r\n"
 ctypes.memmove(base + page - len(data), data, len(data))
-ssl = ctypes.CDLL("libssl.so.3")
-for f in ("TLS_client_method", "SSL_CTX_new", "SSL_new"):
-    getattr(ssl, f).restype = ctypes.c_void_p
-ssl.SSL_CTX_new.argtypes = ssl.SSL_new.argtypes = [ctypes.c_void_p]
-ssl.SSL_write.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
-conn = ssl.SSL_new(ssl.SSL_CTX_new(ssl.TLS_client_method()))
-ssl.SSL_write(conn, base + page - len(data), len(data))
+ssl, crypto = ctypes.CDLL("libssl.so.3"), ctypes.CDLL("libcrypto.so.3")
+pointer = ctypes.c_void_p
+for f in ("TLS_method", "SSL_CTX_new", "SSL_new"):
+    getattr(ssl, f).restype = pointer
+ssl.SSL_CTX_new.argtypes = ssl.SSL_new.argtypes = ssl.SSL_do_handshake.argtypes = [pointer]
+ssl.SSL_set_connect_state.argtypes = ssl.SSL_set_accept_state.argtypes = [pointer]
+ssl.SSL_CTX_ctrl.argtypes = [pointer, ctypes.c_int, ctypes.c_long, pointer]
+ssl.SSL_CTX_set_cipher_list.argtypes = [pointer, ctypes.c_char_p]
+ssl.SSL_set_bio.argtypes = [pointer, pointer, pointer]
+ssl.SSL_write.argtypes = [pointer, pointer, ctypes.c_int]
+# Two connections joined in memory, with a cipher that needs no certificate.
+context = ssl.SSL_CTX_new(ssl.TLS_method())
+ssl.SSL_CTX_ctrl(context, 124, 0x0303, None) # SSL_CTRL_SET_MAX_PROTO_VERSION
+ssl.SSL_CTX_set_cipher_list(context, b"AECDH-AES128-SHA:@SECLEVEL=0")
+client, server = ssl.SSL_new(context), ssl.SSL_new(context)
+a, b = pointer(), pointer()
+crypto.BIO_new_bio_pair(ctypes.byref(a), ctypes.c_size_t(0), ctypes.byref(b), ctypes.c_size_t(0))
+ssl.SSL_set_bio(client, a, a)
+ssl.SSL_set_bio(server, b, b)
+ssl.SSL_set_connect_state(client)
+ssl.SSL_set_accept_state(server)
+for _ in range(10):
+    done = [ssl.SSL_do_handshake(c) for c in (client, server)]
+if done != [1, 1]:
+    raise SystemExit("no connection: %s" % done)
+if ssl.SSL_write(client, base + page - len(data), len(data)) != len(data):
+    raise SystemExit("the write failed")
 `
 	_, events := traceCommand(t, pythonScript(t, script)...)
 	if len(events) != 1 || events[0].Path != "/edge" {

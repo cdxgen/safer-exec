@@ -84,7 +84,8 @@ type HTTPEvent struct {
 // for every HTTP/1.x request observed in the captured buffers.
 type Tracer interface {
 	// TraceDescendants records every process the calling process starts from
-	// now on, and their descendants, but not the caller itself. It fails where
+	// now on, and their descendants, but not the caller itself. The programs
+	// they start get the probes AttachProgram attaches. It fails where
 	// the kernel cannot follow forks; AddPID is then the way to select
 	// processes.
 	TraceDescendants() error
@@ -100,10 +101,10 @@ type Tracer interface {
 	// Events returns the channel on which HTTPEvents are delivered.
 	// The channel is closed when Close is called.
 	Events() <-chan HTTPEvent
-	// AttachGoTLS attaches a uprobe to Go's crypto/tls.(*Conn).Write in the executable.
-	AttachGoTLS(exePath string) error
-	// AttachStaticOpenSSL attaches the OpenSSL SSL_write uprobe directly to the target executable.
-	AttachStaticOpenSSL(exePath string) error
+	// AttachProgram attaches the probes to the TLS library linked into an
+	// executable, if it has one. TraceDescendants does so for each program the
+	// followed processes start, but only once it is running.
+	AttachProgram(path string) error
 	// EnableCryptoTracing attaches eBPF uretprobes to cipher negotiation functions
 	// (SSL_get_current_cipher, SSL_CIPHER_get_name) and raw tracepoints to the
 	// system calls that carry a ServerHello. Cipher info is attached to HTTPEvents via per-connection lookup by ConnID. With operations, the

@@ -348,7 +348,7 @@ if (result.auditLog) {
 
 ### Overview
 
-`--trace-http-urls` attaches eBPF uprobes to TLS write functions (`SSL_write` in OpenSSL/BoringSSL, `gnutls_record_send` in GnuTLS, `crypto/tls.(*Conn).Write` in Go binaries) to capture plaintext HTTP/1.x and HTTP/2 request headers **before encryption happens**. Unlike a network proxy or MITM approach, this requires no CA certificate and no modification of the target process.
+`--trace-http-urls` attaches eBPF uprobes to TLS write functions (`SSL_write` in OpenSSL/BoringSSL, `gnutls_record_send` in GnuTLS, `crypto/tls.(*Conn).Write` in Go binaries) to capture plaintext HTTP/1.x and HTTP/2 request headers **as the program hands them over for encryption**. Unlike a network proxy or MITM approach, this requires no CA certificate and no modification of the target process.
 
 ### Prerequisites
 

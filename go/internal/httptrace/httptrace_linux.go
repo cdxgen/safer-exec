@@ -58,7 +58,10 @@ type sslEvent struct {
 
 // httpPrograms are the programs that record HTTP requests. The others only
 // serve crypto tracing.
-var httpPrograms = []string{"probe_ssl_write", "probe_ssl_write_ex", "probe_gnutls_send", "probe_go_tls_write"}
+var httpPrograms = []string{
+	"probe_ssl_write_entry", "probe_ssl_write", "probe_ssl_write_ex_entry", "probe_ssl_write_ex",
+	"probe_gnutls_send_entry", "probe_gnutls_send", "probe_gnutls_deinit", "probe_go_tls_write",
+}
 
 // ringReader is the part of *ringbuf.Reader the event loops use.
 type ringReader interface {
@@ -117,7 +120,13 @@ type linuxTracer struct {
 	readDone  chan struct{} // closed when readLoop has returned
 	done      chan struct{} // closed to abandon a drain nobody is reading
 	closeOnce sync.Once
-	denied    sync.Once // warns that uprobes are not permitted
+	denied    sync.Once              // warns that uprobes are not permitted
+	probed    map[fileID]*probedFile // executables searched for probe points, under mu
+	detached  bool                   // no probe may be attached any more, under mu
+
+	// Set by TraceDescendants.
+	execReader ringReader
+	execDone   chan struct{} // closed when followExecs has returned
 
 	// h2 is used by readLoop alone.
 	h2 map[connKey]*HTTP2Decoder
@@ -146,6 +155,7 @@ func newLinuxTracer() *linuxTracer {
 		eventsCh: make(chan HTTPEvent, 256),
 		readDone: make(chan struct{}),
 		done:     make(chan struct{}),
+		probed:   make(map[fileID]*probedFile),
 		h2:       make(map[connKey]*HTTP2Decoder),
 		conns:    make(map[connKey]*negotiation),
 		ciphers:  make(map[sslCipherKey]sslCipher),
@@ -159,7 +169,7 @@ func newLinuxTracer() *linuxTracer {
 // New loads the pre-compiled BPF object, creates the collection, attaches
 // uprobes to all discovered TLS libraries, and starts the ring-buffer
 // consumer goroutine. A host without such a library is not an error: the
-// command may link one statically, which AttachStaticOpenSSL and AttachGoTLS
+// command may link one statically, which TraceDescendants and AttachProgram
 // cover, and crypto tracing sees handshakes without any.
 //
 // Returns ErrUnsupported when:
@@ -182,8 +192,11 @@ func New() (Tracer, error) {
 	}
 
 	// TraceDescendants loads these.
-	for _, name := range []string{progFollowFork, progFollowExit, progFollowSelf} {
+	for _, name := range followPrograms {
 		delete(spec.Programs, name)
+	}
+	for _, name := range followMaps {
+		delete(spec.Maps, name)
 	}
 
 	for _, prog := range spec.Programs {
@@ -230,24 +243,25 @@ func New() (Tracer, error) {
 // uprobes to every shared library instance found under standard Linux library
 // paths, and records the libraries with their versions.
 func (t *linuxTracer) attachLibraryProbes() {
-	for _, p := range []struct {
+	for _, l := range []struct {
 		library, name string
-		probe
+		probes        []probe
 	}{
-		{"libssl", "OpenSSL", probe{"SSL_write", "probe_ssl_write", false}},
-		{"libssl", "OpenSSL", probe{"SSL_write_ex", "probe_ssl_write_ex", false}},
-		{"libgnutls", "GnuTLS", probe{"gnutls_record_send", "probe_gnutls_send", false}},
+		{"libssl", "OpenSSL", sslWriteProbes},
+		{"libgnutls", "GnuTLS", gnutlsProbes},
 	} {
-		for _, path := range t.attachLibrary(p.library, p.probe) {
-			t.detectedLibs = append(t.detectedLibs, CryptoLibraryInfo{
-				Name:    p.name,
-				Path:    path,
-				Version: extractLibVersion(path, p.name),
-				Source:  "ebpf_uprobe",
-			})
+		for _, p := range l.probes {
+			for _, path := range t.attachLibrary(l.library, p) {
+				t.detectedLibs = append(t.detectedLibs, CryptoLibraryInfo{
+					Name:    l.name,
+					Path:    path,
+					Version: extractLibVersion(path, l.name),
+					Source:  "ebpf_uprobe",
+				})
+			}
 		}
 	}
-	// SSL_write and SSL_write_ex are in the same library.
+	// A library has several probes.
 	t.detectedLibs = deduplicateLibs(t.detectedLibs)
 }
 
@@ -257,18 +271,25 @@ type probe struct {
 	ret             bool
 }
 
-// attach attaches p to the function of the executable or library at path, and
-// reports whether it did.
+// attach attaches p to the function of the library at path, and reports whether
+// it did.
 func (t *linuxTracer) attach(ex *link.Executable, path string, p probe) bool {
+	return t.attachAt(ex, path, p, 0) != nil
+}
+
+// attachAt is attach for a function whose offset in the file is known. The
+// offset 0 has the function looked up by its name. It returns nil when it did not
+// attach p.
+func (t *linuxTracer) attachAt(ex *link.Executable, path string, p probe, offset uint64) link.Link {
 	prog := t.coll.Programs[p.program]
 	if prog == nil {
-		return false
+		return nil
 	}
 	uprobe := ex.Uprobe
 	if p.ret {
 		uprobe = ex.Uretprobe
 	}
-	l, err := uprobe(p.symbol, prog, nil)
+	l, err := uprobe(p.symbol, prog, &link.UprobeOptions{Address: offset})
 	if err != nil {
 		// Any other error means that the file lacks the function.
 		if errors.Is(err, os.ErrPermission) {
@@ -276,13 +297,17 @@ func (t *linuxTracer) attach(ex *link.Executable, path string, p probe) bool {
 				fmt.Fprintln(os.Stderr, "safer-exec: warning: http-trace: the kernel refused the probes on TLS libraries, which need CAP_SYS_ADMIN; HTTPS requests will not be recorded")
 			})
 		}
-		return false
+		return nil
 	}
 	fmt.Fprintf(os.Stderr, "safer-exec: httptrace: attached to %s symbol %s (return=%v)\n", path, p.symbol, p.ret)
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.detached {
+		l.Close()
+		return nil
+	}
 	t.links = append(t.links, l)
-	t.mu.Unlock()
-	return true
+	return l
 }
 
 // attachLibrary attaches p to every copy of the library and returns those it
@@ -329,23 +354,38 @@ func findLibraries(library string) []string {
 	return found
 }
 
-// AttachGoTLS attaches a uprobe to Go's crypto/tls.(*Conn).Write in the
-// executable at exePath. This handles Go binaries that bypass OpenSSL.
-func (t *linuxTracer) AttachGoTLS(exePath string) error {
-	symbol, err := findGoTLSSymbol(exePath)
-	if err != nil {
-		return fmt.Errorf("find Go TLS symbol: %w", err)
-	}
-
-	ex, err := link.OpenExecutable(exePath)
+// AttachProgram attaches the probes to the TLS library linked into the
+// executable at path: OpenSSL as Node.js and some Python builds have it, or
+// Go's crypto/tls. A program without one is not an error.
+func (t *linuxTracer) AttachProgram(path string) error {
+	exe, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("open executable: %w", err)
 	}
-
-	if !t.attach(ex, exePath, probe{symbol, "probe_go_tls_write", false}) {
-		return fmt.Errorf("attach uprobe %s to %s", symbol, exePath)
+	defer exe.Close()
+	info, err := exe.Stat()
+	if err != nil {
+		return fmt.Errorf("open executable: %w", err)
+	}
+	if file := t.claim(info); file != nil {
+		t.attachProgram(exe, path, file)
 	}
 	return nil
+}
+
+// sslWriteProbes record what is sent through OpenSSL.
+var sslWriteProbes = []probe{
+	{"SSL_write", "probe_ssl_write_entry", false},
+	{"SSL_write", "probe_ssl_write", true},
+	{"SSL_write_ex", "probe_ssl_write_ex_entry", false},
+	{"SSL_write_ex", "probe_ssl_write_ex", true},
+}
+
+// gnutlsProbes record what is sent through GnuTLS.
+var gnutlsProbes = []probe{
+	{"gnutls_record_send", "probe_gnutls_send_entry", false},
+	{"gnutls_record_send", "probe_gnutls_send", true},
+	{"gnutls_deinit", "probe_gnutls_deinit", false},
 }
 
 // sslCipherProbes follow what OpenSSL says about its connections.
@@ -360,27 +400,48 @@ var sslCipherProbes = []probe{
 	{"SSL_get_version", "probe_ssl_version", true},
 }
 
-// AttachStaticOpenSSL attaches the OpenSSL probes directly to the target
-// executable. This handles statically linked binaries (like Node.js or Python
-// builds) that export the OpenSSL symbols.
-func (t *linuxTracer) AttachStaticOpenSSL(exePath string) error {
-	ex, err := link.OpenExecutable(exePath)
+// attachProgram attaches the probes to exe, for which claim returned file and
+// which messages call name. The path of the descriptor leads to the file also
+// when name does not, as for a program in the mount namespace of the sandbox.
+func (t *linuxTracer) attachProgram(exe *os.File, name string, file *probedFile) {
+	symbols, err := newProgramSymbols(exe)
 	if err != nil {
-		return fmt.Errorf("open target executable: %w", err)
+		return // a script, or a program for another architecture
 	}
-
-	write := t.attach(ex, exePath, probe{"SSL_write", "probe_ssl_write", false})
-	writeEx := t.attach(ex, exePath, probe{"SSL_write_ex", "probe_ssl_write_ex", false})
-	if !write && !writeEx {
-		return fmt.Errorf("could not attach static SSL_write or SSL_write_ex uprobe to %s", exePath)
-	}
-
-	if t.cryptoEnabled.Load() {
-		for _, p := range sslCipherProbes {
-			t.attach(ex, exePath, p)
+	var target *executable
+	defer func() { target.close() }()
+	attach := func(p probe, offset uint64) {
+		if target == nil {
+			if target, err = openExecutable(exe); err != nil {
+				fmt.Fprintf(os.Stderr, "safer-exec: warning: http-trace: cannot attach to %s: %v\n", name, err)
+				return
+			}
+		}
+		if l := t.attachAt(target.Executable, name, p, offset); l != nil {
+			t.keep(file, l)
 		}
 	}
-	return nil
+	if offset, ok := symbols.findGoTLSWrite(); ok {
+		attach(probe{goTLSWrite, "probe_go_tls_write", false}, offset)
+	}
+	// The probes that record requests go first, see followExecs.
+	probes := sslWriteProbes
+	if t.cryptoEnabled.Load() {
+		probes = slices.Concat(sslWriteProbes, sslCipherProbes)
+	}
+	names := make([]string, len(probes))
+	for i, p := range probes {
+		names[i] = p.symbol
+	}
+	offsets := symbols.find(names...)
+	if offsets["SSL_write"] == 0 && offsets["SSL_write_ex"] == 0 {
+		return
+	}
+	for _, p := range probes {
+		if offset, ok := offsets[p.symbol]; ok {
+			attach(p, offset)
+		}
+	}
 }
 
 // AddPID adds a PID to the eBPF pid_filter map.
@@ -414,6 +475,15 @@ func (t *linuxTracer) Events() <-chan HTTPEvent {
 // The operation and lost-event counters are read here.
 func (t *linuxTracer) Close() error {
 	t.closeOnce.Do(func() {
+		if t.execReader != nil {
+			_ = t.execReader.Close()
+			select {
+			case <-t.execDone:
+			case <-time.After(drainTimeout):
+				// Reading a file can block for good, as on a network file system.
+				fmt.Fprintln(os.Stderr, "safer-exec: warning: http-trace: a program is still being searched for its TLS library; its requests are missing from the report")
+			}
+		}
 		// Detach first, so that the ring buffers can only shrink.
 		t.detach()
 		t.drain()
@@ -457,6 +527,7 @@ func (t *linuxTracer) drain() {
 func (t *linuxTracer) detach() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.detached = true
 	for _, l := range t.links {
 		l.Close()
 	}
@@ -1058,25 +1129,6 @@ func (t *linuxTracer) setCipher(key connKey, cipher sslCipher) {
 		n.Bits = tlsobserve.Suite(id).EncryptionBits
 	}
 	t.latest[key.pid] = n.CipherResult
-}
-
-// findGoTLSSymbol searches the binary at exePath for Go's crypto/tls write symbol.
-// Returns the first symbol name matching the known mangling patterns.
-func findGoTLSSymbol(exePath string) (string, error) {
-	candidates := []string{
-		"crypto/tls.(*Conn).Write",
-		"crypto_2ftls.(*Conn).Write",
-	}
-	data, err := os.ReadFile(exePath)
-	if err != nil {
-		return "", fmt.Errorf("read executable: %w", err)
-	}
-	for _, c := range candidates {
-		if bytes.Contains(data, []byte(c)) {
-			return c, nil
-		}
-	}
-	return "", errors.New("crypto/tls.(*Conn).Write symbol not found in binary")
 }
 
 // PidDescendants returns all PIDs that are direct or transitive children of

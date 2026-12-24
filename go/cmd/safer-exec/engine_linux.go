@@ -588,8 +588,7 @@ func attachCommandProbes(tracer httptrace.Tracer, cfg config.ExecConfig) {
 		}
 	}
 	for p := range probeTargets {
-		_ = tracer.AttachStaticOpenSSL(p)
-		_ = tracer.AttachGoTLS(p)
+		_ = tracer.AttachProgram(p)
 	}
 }
 

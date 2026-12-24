@@ -1625,6 +1625,52 @@ for (let i = 0; i < Number(count); i++) {
   });
 });
 
+describe('Child programs', { skip: !isLinux || !isRoot }, () => {
+  // Needs no network beyond loopback. Node.js contains OpenSSL, so the probes on
+  // the libraries do not see it, and the engine learns of it when the shell
+  // starts it.
+  it('[Node] records a request of a program that a shell starts, once', { timeout: 30000 }, async (t) => {
+    const dir = mkdtempSync('/tmp/sx-child-');
+    const clientPath = join(dir, 'client.mjs');
+    let server;
+    try {
+      execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+        '-subj', '/CN=localhost', '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem')], { stdio: 'ignore' });
+      server = createServer(
+        { key: readFileSync(join(dir, 'key.pem')), cert: readFileSync(join(dir, 'cert.pem')) },
+        (_req, res) => res.end('ok'),
+      );
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address();
+      writeFileSync(clientPath, `
+import https from 'node:https';
+https.get({ host: 'localhost', port: ${port}, path: process.argv[2], rejectUnauthorized: false, agent: false },
+  (res) => res.resume());
+`);
+      const exec = new SaferExec()
+        .binaryPath('/usr/local/bin/safer-exec-rt')
+        .readPaths(process.execPath)
+        .allowHosts('localhost')
+        .allowPorts(port)
+        .traceHTTPURLs()
+        .enableAudit();
+      const { events } = collectAudit(exec);
+      const node = (path) => `'${process.execPath}' '${clientPath}' ${path}`;
+      const result = await exec.run('sh', ['-c', `${node('/first')} && ${node('/second')}; exit $?`]);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (/http-trace unavailable/.test(result.stderr)) {
+        t.skip('eBPF tracing is unavailable');
+        return;
+      }
+      strict.equal(result.exitCode, 0, `stderr: ${result.stderr}`);
+      strict.deepEqual(events.map((e) => e.path).sort(), ['/first', '/second'], `stderr: ${result.stderr}`);
+    } finally {
+      server?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('TLS details of every handshake', { skip: !isLinux || !isRoot }, () => {
   // Local servers only, one per protocol version, each with a single suite.
   const versions = {
