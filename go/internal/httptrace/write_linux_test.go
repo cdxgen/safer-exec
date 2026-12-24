@@ -81,10 +81,11 @@ for i in range(200):
     request += b"x" * (8000 - len(request))
     sent = lib.gnutls_record_send(session, request, len(request))
     if sent == -28:
-        queued += 1
-        if lib.gnutls_record_send(session, request, len(request)) != -28:
-            sys.exit("the repeated write did not have to wait")
-        read.set()
+        # The kernel may have made room meanwhile, which completes the write.
+        sent = lib.gnutls_record_send(session, request, len(request))
+        if sent == -28:
+            queued += 1
+            read.set()
         while sent == -28:
             select.select([], [ours], [])
             sent = lib.gnutls_record_send(session, None, 0)

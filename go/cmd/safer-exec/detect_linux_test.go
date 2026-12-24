@@ -72,7 +72,7 @@ func TestEgressWatchRecordsBypassAttempts(t *testing.T) {
 	}
 	bash := bashPath(t)
 	script := `p=${HTTPS_PROXY##*:}; p=${p%/}; (exec 3<>/dev/tcp/127.0.0.1/$p && echo proxy-ok); ` +
-		`echo x > /dev/udp/192.0.2.1/53; (echo > /dev/tcp/192.0.2.1/443) 2>/dev/null; echo done`
+		`echo x > /dev/udp/192.0.2.1/53; timeout 2 bash -c 'echo > /dev/tcp/192.0.2.1/443' 2>/dev/null; echo done`
 	cfg := config.ExecConfig{
 		Cmd:         bash,
 		Args:        []string{"-c", script},
