@@ -37,6 +37,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
 )
@@ -50,6 +51,15 @@ type ExitError struct {
 
 func (e *ExitError) Error() string {
 	return fmt.Sprintf("sandboxed process exited with code %d", e.Code)
+}
+
+// exitCodeOf returns the exit code of a finished process, or 128 plus the
+// signal number, as shells do, when a signal ended it.
+func exitCodeOf(state *os.ProcessState) int {
+	if ws, ok := state.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int(ws.Signal())
+	}
+	return state.ExitCode()
 }
 
 func init() {

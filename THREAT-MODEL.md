@@ -213,7 +213,7 @@ an attacker server over 443). When host-pinning is requested:
 
 **How isolation works:**
 
-- **Linux:** cgroup v2 enforces `memory.max` (with swap disabled for the command), `cpu.max`, and `pids.max`. Where the engine cannot create or join a cgroup with these controllers, it warns and runs the command without the limits; `strict` refuses the run when the cgroup itself is unavailable.
+- **Linux:** cgroup v2 enforces `memory.max` (with swap disabled for the command), `cpu.max`, and `pids.max`. When its own cgroup does not hand out these controllers, the engine moves to a delegated systemd scope. Limits of the cgroup it was started in then no longer cover the command. Where no such scope is available either, it warns and runs the command without the limits it cannot apply; `strict` refuses the run if any configured limit cannot be written.
 - **macOS:** RLIMIT quotas enforce `RLIMIT_AS` (address space), `RLIMIT_CPU` (CPU seconds), and `RLIMIT_NPROC` (process count).
 - **Windows:** A job object around the launcher enforces job-wide committed memory, a CPU-rate hard cap and the active-process count; see §3.18.
 

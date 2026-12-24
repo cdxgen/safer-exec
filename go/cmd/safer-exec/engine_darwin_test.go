@@ -358,6 +358,17 @@ func TestRun_AuditEnabled(t *testing.T) {
 	}
 }
 
+// TestExitCodeOf checks that a command ended by a signal reports a failure.
+func TestExitCodeOf(t *testing.T) {
+	for script, want := range map[string]int{"exit 0": 0, "exit 42": 42, "exit 137": 137, "kill -ILL $$": 132, "kill -KILL $$": 137, "kill -XFSZ $$": 153} {
+		cmd := exec.Command("/bin/sh", "-c", script)
+		_ = cmd.Run()
+		if got := exitCodeOf(cmd.ProcessState); got != want {
+			t.Errorf("%q: exit code %d, want %d", script, got, want)
+		}
+	}
+}
+
 func TestRun_ExitCodes(t *testing.T) {
 	for _, code := range []int{0, 1, 42, 127, 255} {
 		t.Run(fmt.Sprintf("%d", code), func(t *testing.T) {

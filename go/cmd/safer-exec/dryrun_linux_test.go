@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -50,6 +51,16 @@ func TestIoLimitDevicesUsesWritePathDevices(t *testing.T) {
 		t.Fatalf("stat %s: %v", dir, err)
 	}
 	want := fmt.Sprintf("%d:%d", unixMajor(st.Dev), unixMinor(st.Dev))
+	// The kernel accepts I/O limits only for the whole disk of a partition.
+	if part, err := filepath.EvalSymlinks("/sys/dev/block/" + want); err == nil {
+		if _, err := os.Stat(filepath.Join(part, "partition")); err == nil {
+			disk, err := os.ReadFile(filepath.Join(part, "..", "dev"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = strings.TrimSpace(string(disk))
+		}
+	}
 	found := false
 	for _, d := range devices {
 		if d == want {

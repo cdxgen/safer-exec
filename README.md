@@ -578,6 +578,8 @@ interface ExecResult {
 }
 ```
 
+`exitCode` is the command's own exit code. When a signal ended the command it is 128 plus the signal number, as in a shell: 132 for SIGILL, 137 for SIGKILL, 153 for SIGXFSZ. On Linux a command that exceeds `maxMemory` is killed with SIGKILL, so 137 is the usual result, but the kernel may pick a child process instead and leave the command to handle that. `messages` then holds a warning such as `memory limit of 512 MB reached: the kernel killed 1 process(es) of the command`, and a similar one when `maxProcesses` stopped the command from starting a process. After a timeout `timedOut` is true and the CLI exits with 124.
+
 ### `.runPipe(cmd, args?, options?)`
 
 Execute the sandboxed command, streaming stdout and stderr directly in real-time as the command runs. This is the recommended execution method for long-running or interactive commands (like build scripts, test runners, or command-line wrappers) where buffering output is undesirable.
@@ -738,20 +740,25 @@ chmod +x "safer-exec-${OS}-${ARCH}${LIBC}"
 **Windows:** Windows 11 with the August 2026 servicing update or later, and the `@cdxgen/safer-exec-windows-*` package that carries the MXC executor. See [Windows](#windows-microsoft-execution-container) for the exact builds.
 
 **Linux Resource Limits (Cgroup v2):**
-By default, `systemd`-based distributions do not allow unprivileged users to apply CPU, Memory, or PID limits. If you want to use `.maxMemory()`, `.maxCPUCores()`, or `.maxProcesses()` on systemd distributions without running as `root`, you must enable `systemd` user delegation on your machine:
+The kernel applies limits only in a cgroup whose parent hands out the controllers, which the cgroup of a login session or a service does not do. When a limit is set and the engine's own cgroup cannot hold it, the engine asks systemd over D-Bus for a scope of its own with delegated controllers (`safer-exec-*.scope`, under the user's service manager, or under the system's for root) and moves there. No root access is needed. It does need a running user manager with a D-Bus socket at `/run/user/<uid>/bus`, which every login session has on current distributions. A user without a login session, such as a CI account, gets one with `sudo loginctl enable-linger <user>`.
+
+systemd decides which controllers a user gets. Memory and PID limits are delegated by default; CPU is missing with older systemd versions, such as the one in Ubuntu 22.04, and IO is usually missing. An administrator can add them:
 
 ```bash
-# Enable CPU, Memory, and PID delegation for user sessions
 sudo mkdir -p /etc/systemd/system/user@.service.d
-sudo sh -c 'echo -e "[Service]\nDelegate=cpu memory pids" > /etc/systemd/system/user@.service.d/delegate.conf'
+printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
 sudo systemctl daemon-reload
 
-# You may need to log out and log back in for changes to take effect.
+# Log out and back in for the change to take effect.
 ```
 
-_Note on Alpine Linux (OpenRC):_ Alpine Linux uses OpenRC as the init system instead of systemd. OpenRC mounts cgroup v2 automatically at `/sys/fs/cgroup`. The systemd user delegation configuration above is not required; resource limits will be applied directly to the cgroup hierarchy.
+The scope is outside the cgroup the engine was started in, so limits that the caller's own service or scope sets no longer cover the command, and stopping that service does not stop it. To keep the caller's limits, start the caller in a delegated cgroup that already hands out the controllers.
 
-_Note: If cgroup v2 delegation is not configured or available (e.g. inside restricted Docker containers), `safer-exec` will gracefully skip the resource limits and print a warning, but will still enforce all other sandbox constraints (filesystem, network, syscalls)._
+_Note on Alpine Linux (OpenRC):_ Alpine Linux uses OpenRC as the init system instead of systemd. OpenRC mounts cgroup v2 automatically at `/sys/fs/cgroup`. There is no systemd to ask for a delegated cgroup, so resource limits need `root`, or a cgroup that is owned by the user and hands out the controllers.
+
+_Note: Where a limit cannot be applied (for example in an ordinary Docker container, whose `/sys/fs/cgroup` is read-only), `safer-exec` prints a warning and runs the command without that limit; all other sandbox constraints (filesystem, network, syscalls) still hold. With `--strict` it refuses to run the command instead, whichever limit is affected._
+
+A command that is killed at its memory limit ends with exit code 137, and the engine adds a warning that names the limit (see [exit codes](#runcmd-args)).
 
 ## Linux Isolation Modes
 
@@ -762,7 +769,7 @@ safer-exec runs in one of two modes on Linux, chosen automatically at startup:
 | **Full** (default)     | ✓ bind-mount + pivot_root | ✓             | ✓ (if `--disable-network`) | ✓       | ✓        | ✓             |
 | **Reduced** (fallback) | ✗                         | ✗             | ✗                          | ✓       | ✓        | ✓             |
 
-Full mode requires the ability to create unprivileged user namespaces (`unshare -U`). Reduced mode is used automatically when this is unavailable, and a warning is printed to stderr:
+Full mode requires the ability to create unprivileged user namespaces (`unshare -U`). Reduced mode is used automatically when this is unavailable or the engine cannot be executed in the new namespaces, and a warning is printed to stderr:
 
 ```
 safer-exec: warning: user namespaces unavailable — running with reduced isolation (seccomp + landlock only; no filesystem, PID, or network namespace isolation). Install the safer-exec AppArmor profile for full isolation.
