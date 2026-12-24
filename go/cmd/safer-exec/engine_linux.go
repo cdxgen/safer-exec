@@ -542,13 +542,6 @@ func run(cfg config.ExecConfig) error {
 	return nil
 }
 
-// killedBySignal reports whether a run ended with the exit code of a command
-// that a signal killed, such as the kernel's SIGKILL at the memory limit.
-func killedBySignal(err error) bool {
-	exitErr, ok := err.(*ExitError)
-	return ok && exitErr.Code > 128
-}
-
 // attachCommandProbes attaches uprobes to the command's own executable, and to
 // the interpreter that runs it, for the TLS libraries they are linked with
 // statically.

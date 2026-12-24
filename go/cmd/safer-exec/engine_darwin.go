@@ -50,6 +50,9 @@ func run(cfg config.ExecConfig) error {
 		return nil
 	}
 
+	signals := watchSignals()
+	defer signals.stop()
+
 	reg := registerRun(cfg)
 	defer reg.close()
 	if cfg.EnableAudit {
@@ -63,12 +66,12 @@ func run(cfg config.ExecConfig) error {
 
 	// Handle learning mode separately
 	if cfg.EnableLearn {
-		return runLearn(cfg)
+		return runLearn(cfg, signals)
 	}
 
 	// Handle dry-run mode
 	if cfg.EnableDryRun {
-		return runDryRun(cfg)
+		return runDryRun(cfg, signals)
 	}
 
 	// Apply resource limits via RLIMIT before spawning
@@ -206,72 +209,33 @@ func run(cfg config.ExecConfig) error {
 	cmd.Stderr = os.Stderr
 
 	auditStartedAt := time.Now()
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("running command: %w", err)
+	end, err := signals.supervise(cmd, cfg)
+	if err != nil {
+		return err
 	}
+	if end.pid == 0 {
+		return end.err()
+	}
+
 	// The sandboxed target keeps the sandbox-exec PID (the profile is applied
-	// and the command exec'd in place), used later for audit attribution.
-	rootPID := cmd.Process.Pid
-
-	waitDone := func() error { return cmd.Wait() }
-
-	// os.Exit skips deferred cleanup, so proxy teardown and audit flushes are
-	// funneled through here on every exit path.
-	finish := func() {
-		if proxy != nil {
-			proxy.flushViolations()
-			if cfg.TraceCrypto || cfg.CBOMOutputPath != "" {
-				proxy.fetchMissingChains(cfg)
-				emitCryptoResult(cfg, withProxyCiphers(nil, "darwin", proxy))
-			}
-			proxy.Close()
-			proxy = nil
+	// and the command exec'd in place), used here for audit attribution.
+	if proxy != nil {
+		proxy.flushViolations()
+		if cfg.TraceCrypto || cfg.CBOMOutputPath != "" {
+			proxy.fetchMissingChains(cfg)
+			emitCryptoResult(cfg, withProxyCiphers(nil, "darwin", proxy))
 		}
-		reportDarwinAudit(cfg, auditStartedAt, rootPID)
-		if cfg.EnableAudit {
-			emitDetections(reg.check())
-		}
-		// Deferred calls do not run on the os.Exit paths.
-		reg.close()
+		proxy.Close()
+	}
+	reportDarwinAudit(cfg, auditStartedAt, end.pid)
+	if cfg.EnableAudit {
+		emitDetections(reg.check())
 	}
 
-	// Set a hard timeout using a goroutine if timeoutMs is set
-	if cfg.TimeoutMs > 0 {
-		done := make(chan error, 1)
-		go func() {
-			done <- waitDone()
-		}()
-
-		select {
-		case err := <-done:
-			if err != nil {
-				if exitErr, ok := err.(*exec.ExitError); ok {
-					finish()
-					os.Exit(exitCodeOf(exitErr.ProcessState))
-				}
-				finish()
-				return fmt.Errorf("running command: %w", err)
-			}
-		case <-time.After(time.Duration(cfg.TimeoutMs) * time.Millisecond):
-			cmd.Process.Kill()
-			<-done
-			finish()
-			os.Exit(124) // Standard timeout exit code
-		}
-	} else {
-		if err := waitDone(); err != nil {
-			if exitErr, ok := err.(*exec.ExitError); ok {
-				finish()
-				os.Exit(exitCodeOf(exitErr.ProcessState))
-			}
-			finish()
-			return fmt.Errorf("running command: %w", err)
-		}
-	}
-	finish()
-
-	// Handle diff mode: snapshot after execution and output diff
-	if snapper != nil {
+	// As on Linux, the diff is written for a command that succeeded and for one
+	// that a signal or the timeout stopped.
+	runErr := end.err()
+	if beforeSnap != nil && !end.running && (runErr == nil || end.timedOut || killedBySignal(runErr)) {
 		afterSnap, err := snapper.Snapshot()
 		if err != nil {
 			warnf("post-snapshot: %v", err)
@@ -282,7 +246,7 @@ func run(cfg config.ExecConfig) error {
 		}
 	}
 
-	return nil
+	return runErr
 }
 
 // reportDarwinAudit emits Seatbelt violations recorded during the run as JSON
@@ -394,7 +358,7 @@ func runValidateProfile(cfg config.ExecConfig) error {
 }
 
 // runLearn runs the command in learning mode with Seatbelt trace rules.
-func runLearn(cfg config.ExecConfig) error {
+func runLearn(cfg config.ExecConfig, signals signalWatch) error {
 	proxy, err := startLearningProxy(cfg)
 	if err != nil {
 		return err
@@ -457,7 +421,14 @@ func runLearn(cfg config.ExecConfig) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	_ = cmd.Run()
+	// The exit code of a learning run does not depend on the command's.
+	end, err := signals.supervise(cmd, cfg)
+	if err != nil {
+		return err
+	}
+	if end.signal != 0 {
+		return end.err()
+	}
 
 	// Parse the trace log
 	parser := learnermac.NewTraceParser()
@@ -496,6 +467,9 @@ func runLearn(cfg config.ExecConfig) error {
 	}
 	writeStructured(cfg, "LEARNED:", data)
 
+	if end.timedOut {
+		return end.err()
+	}
 	return nil
 }
 
@@ -506,7 +480,7 @@ func runLearn(cfg config.ExecConfig) error {
 // which we collect via /usr/bin/log show after the run and turn into the
 // DRYRUN report. The sandboxed process tree keeps the sandbox-exec PID and
 // its descendants use higher PIDs, so attribution is "event pid >= root pid".
-func runDryRun(cfg config.ExecConfig) error {
+func runDryRun(cfg config.ExecConfig, signals signalWatch) error {
 	// Resolve the command path and its real path (for symlinks)
 	cmdPath, err := exec.LookPath(cfg.Cmd)
 	if err != nil {
@@ -543,15 +517,18 @@ func runDryRun(cfg config.ExecConfig) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	if err := cmd.Start(); err != nil {
+	// The command's exit code is ignored.
+	end, err := signals.supervise(cmd, cfg)
+	if err != nil {
 		return fmt.Errorf("starting dry-run: %w", err)
 	}
+	if end.signal != 0 {
+		return end.err()
+	}
+
 	// sandbox-exec applies the profile and execs the target in-place, so the
 	// target keeps this PID; every descendant gets a higher PID.
-	rootPID := cmd.Process.Pid
-	_ = cmd.Wait() // ignore real exit code
-
-	events := collectSandboxViolations(startedAt, rootPID)
+	events := collectSandboxViolations(startedAt, end.pid)
 	result := buildDryRunResult(events, cfg.Cmd, cfg.Args)
 
 	data, err := json.Marshal(result)
@@ -560,6 +537,9 @@ func runDryRun(cfg config.ExecConfig) error {
 	}
 	writeStructured(cfg, "DRYRUN:", data)
 
+	if end.timedOut {
+		return end.err()
+	}
 	return nil
 }
 
