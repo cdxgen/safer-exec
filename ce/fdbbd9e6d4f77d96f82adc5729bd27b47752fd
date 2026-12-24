@@ -1,0 +1,37 @@
+AGENTS.md
+  s_9788a004718a02::t_edf319f0c0114d 53,486
+README.md
+  s_9788a004718a02::t_431d4e7ecac4a7 769,777-778,1844
+THREAT-MODEL.md
+  s_9788a004718a02::t_0e4175ed370cc6 168,680,686-688
+docs/architecture.md
+  s_9788a004718a02::t_c85ecfd950cb74 55,63
+docs/platform-matrix.md
+  s_0006fa0aacffc5::t_f2f3eaf4122c82 107
+docs/platform-openbsd.md
+  s_9788a004718a02::t_31e28fd27ca3ad 7-13,19,23-25,31-37,49
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cefdbbd9e6d4f77d96f82adc5729bd27b47752fd",
+  "prompts": {},
+  "sessions": {
+    "s_0006fa0aacffc5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d3c4075b-78ba-4fe0-9c8d-5a3ae8ca2085",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    },
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
