@@ -305,7 +305,7 @@ func run(cfg config.ExecConfig) error {
 	// reduced runs the command in reduced isolation and reports its results.
 	reduced := func() error {
 		err := runReduced(cfg, cfgJSON, selfPath, proxy, httpTracer, followed, &httpEvents, &httpEventsDone, &stopPIDRefresh)
-		if err == nil {
+		if err == nil || killedBySignal(err) {
 			emitDiff()
 		}
 		reportTrace()
@@ -360,7 +360,8 @@ func run(cfg config.ExecConfig) error {
 	}
 
 	// Use system unshare to create namespaces before Go starts
-	unshareArgs := []string{"-U", "-m", "-p", "--fork", "-u", "-r"}
+	// (the PID namespace comes from spawnInit)
+	unshareArgs := []string{"-U", "-m", "--fork", "-u", "-r"}
 	if isUnshareFlagSupported("-t") {
 		unshareArgs = append(unshareArgs, "-t")
 	}
@@ -370,7 +371,7 @@ func run(cfg config.ExecConfig) error {
 	if cfg.DisableNetwork {
 		unshareArgs = append(unshareArgs, "-n")
 	}
-	unshareArgs = append(unshareArgs, "--", selfPath, "--init")
+	unshareArgs = append(unshareArgs, "--", selfPath, spawnInitArg)
 
 	// Write config to a temp file to avoid exposing secrets in /proc/self/environ.
 	// Falls back to env var if temp file cannot be created.
@@ -473,7 +474,7 @@ func run(cfg config.ExecConfig) error {
 			if cfg.EnableAudit && auditR != nil {
 				collectAuditLog(auditR)
 			}
-			code := exitErr.ExitCode()
+			code := exitCodeOf(exitErr.ProcessState)
 			if code == 126 || code == 127 {
 				// unshare failed to execute the binary (126) or command not found (127).
 				// This can happen on systems where user+mount namespaces block exec
@@ -488,19 +489,17 @@ func run(cfg config.ExecConfig) error {
 				// continues working in reduced isolation mode.
 				return reduced()
 			}
-			if code == 132 || code == 137 || code == 153 {
-				closeHTTPTracer()
-				// Output diff even if killed by limits
-				emitDiff()
-				reportTrace()
-				return nil
-			}
 			closeHTTPTracer()
+			err := &ExitError{Code: code}
+			if killedBySignal(err) {
+				// Report the changes of a command stopped by a limit too.
+				emitDiff()
+			}
 			reportTrace()
-			if code == -1 {
+			if exitErr.ExitCode() == -1 {
 				infof("process killed by signal: %v", exitErr.ProcessState.String())
 			}
-			return &ExitError{Code: code}
+			return err
 		}
 		closeHTTPTracer()
 		reportTrace()
@@ -527,6 +526,13 @@ func run(cfg config.ExecConfig) error {
 	reportTrace()
 
 	return nil
+}
+
+// killedBySignal reports whether a run ended with the exit code of a command
+// that a signal killed, such as the kernel's SIGKILL at the memory limit.
+func killedBySignal(err error) bool {
+	exitErr, ok := err.(*ExitError)
+	return ok && exitErr.Code > 128
 }
 
 // attachCommandProbes attaches uprobes to the command's own executable, and to
@@ -1338,14 +1344,10 @@ func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *e
 			if auditR != nil {
 				collectAuditLog(auditR)
 			}
-			code := exitErr.ExitCode()
-			if code == 132 || code == 137 || code == 153 {
-				return nil
-			}
-			if code == -1 {
+			if exitErr.ExitCode() == -1 {
 				infof("process killed by signal: %v", exitErr.ProcessState.String())
 			}
-			return &ExitError{Code: code}
+			return &ExitError{Code: exitCodeOf(exitErr.ProcessState)}
 		}
 		return fmt.Errorf("reduced sandbox: %w", waitErr)
 	}

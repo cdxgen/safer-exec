@@ -253,12 +253,8 @@ func run(cfg config.ExecConfig) error {
 		case err := <-done:
 			if err != nil {
 				if exitErr, ok := err.(*exec.ExitError); ok {
-					code := exitErr.ExitCode()
 					finish()
-					if code == 132 || code == 137 || code == 153 {
-						os.Exit(0)
-					}
-					os.Exit(code)
+					os.Exit(exitCodeOf(exitErr.ProcessState))
 				}
 				finish()
 				return fmt.Errorf("running command: %w", err)
@@ -272,12 +268,8 @@ func run(cfg config.ExecConfig) error {
 	} else {
 		if err := waitDone(); err != nil {
 			if exitErr, ok := err.(*exec.ExitError); ok {
-				code := exitErr.ExitCode()
 				finish()
-				if code == 132 || code == 137 || code == 153 {
-					os.Exit(0)
-				}
-				os.Exit(code)
+				os.Exit(exitCodeOf(exitErr.ProcessState))
 			}
 			finish()
 			return fmt.Errorf("running command: %w", err)

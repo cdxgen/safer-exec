@@ -2384,7 +2384,7 @@ export class SaferExec extends EventEmitter {
    * @returns {Promise<ExecResult>} The execution result
    * @returns {string} returns.stdout - Captured stdout
    * @returns {string} returns.stderr - Captured stderr
-   * @returns {number} returns.exitCode - Process exit code
+   * @returns {number} returns.exitCode - Process exit code, or 128 plus the signal number when a signal ended the command (137 for the SIGKILL at the memory limit)
    * @returns {Array<Object>} [returns.auditLog] - Audit log entries (when enableAudit is true)
    * @returns {Object} [returns.fsDiff] - Filesystem mutation report (when enableDiff is true)
    * @returns {Object} [returns.learnedPolicy] - Auto-generated policy (when enableLearn is true)
@@ -2655,7 +2655,7 @@ export class SaferExec extends EventEmitter {
    * @returns {Promise<ExecResult>} The execution result
    * @returns {string} returns.stdout - Captured stdout
    * @returns {string} returns.stderr - Captured stderr
-   * @returns {number} returns.exitCode - Process exit code
+   * @returns {number} returns.exitCode - Process exit code, or 128 plus the signal number when a signal ended the command (137 for the SIGKILL at the memory limit)
    * @returns {Array<Object>} [returns.auditLog] - Audit log entries (when enableAudit is true)
    * @returns {Object} [returns.fsDiff] - Filesystem mutation report (when enableDiff is true)
    * @returns {Object} [returns.learnedPolicy] - Auto-generated policy (when enableLearn is true)

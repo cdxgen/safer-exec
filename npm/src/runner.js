@@ -27,7 +27,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { basename, dirname, join, win32 } from 'node:path';
 import { readFileSync, existsSync, chmodSync, realpathSync } from 'node:fs';
-import { platform, arch } from 'node:os';
+import { arch, constants, platform } from 'node:os';
 import { createRequire } from 'node:module';
 
 /**
@@ -368,6 +368,25 @@ export function killEngine(child) {
 }
 
 /**
+ * The exit code of a run. The engine passes on the command's exit code, as 128
+ * plus the signal number when a signal ended the command. An engine that was
+ * itself killed by a signal is reported the same way, except after the
+ * runner's own timeout, which is reported as 1 together with `timedOut`.
+ *
+ * @param {number|null} code - The engine's exit code, null when a signal ended it
+ * @param {string|null} signal - The name of that signal
+ * @param {boolean} timedOut - Whether the runner killed the engine
+ * @returns {number} The exit code
+ */
+export function engineExitCode(code, signal, timedOut) {
+  if (code !== null) {
+    return code;
+  }
+  const number = constants.signals[signal];
+  return timedOut || !number ? 1 : 128 + number;
+}
+
+/**
  * Run a command through the Go binary with the given config.
  *
  * @param {object} config - The exec config (ExecConfig)
@@ -420,9 +439,9 @@ export async function run(config, options = {}) {
       clearTimeout(timeoutId);
       reject(err);
     });
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       clearTimeout(timeoutId);
-      resolve(code);
+      resolve(engineExitCode(code, signal, timedOut));
     });
   });
   await reportDone;
@@ -435,7 +454,7 @@ export async function run(config, options = {}) {
   return {
     stdout: Buffer.concat(chunks.stdout).toString('utf-8'),
     stderr: Buffer.concat(chunks.stderr).toString('utf-8'),
-    exitCode: status ?? 1,
+    exitCode: status,
     auditLog: options.enableAudit ? auditLog : null,
     timedOut,
     // The engine's own warnings and errors. The command can print look-alike
@@ -701,9 +720,9 @@ export async function runPipe(config, options = {}) {
       clearTimeout(timeoutId);
       reject(err);
     });
-    child.on('close', (exitCode) => {
+    child.on('close', (exitCode, signal) => {
       clearTimeout(timeoutId);
-      resolve(exitCode);
+      resolve(engineExitCode(exitCode, signal, timedOut));
     });
   });
   await reportDone;
@@ -716,7 +735,7 @@ export async function runPipe(config, options = {}) {
 
   const { fsDiff, learnedPolicy, crypto, dryRun, profile, messages } = report.results;
   return {
-    exitCode: code ?? 1,
+    exitCode: code,
     timedOut,
     fsDiff,
     learnedPolicy,
