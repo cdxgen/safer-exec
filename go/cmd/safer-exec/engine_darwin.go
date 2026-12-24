@@ -315,8 +315,10 @@ func checkEnforceable(cfg config.ExecConfig) error {
 	if !cfg.Strict {
 		return nil
 	}
-	if !cfg.DisableNetwork && !cfg.ProxyEgress && pinsHosts(cfg) {
-		return errors.New("strict mode: macOS cannot restrict egress to specific hosts or addresses; use proxyEgress or disableNetwork")
+	for _, entry := range cfg.AllowListen {
+		if _, exact := seatbeltListenAddress(entry); !exact {
+			return fmt.Errorf("strict mode: macOS cannot limit listening to the address in %q, only to localhost", entry)
+		}
 	}
 	if !hasWildcard(cfg.BlockExec) {
 		if _, shared := blockExecPrograms(cfg); len(shared) > 0 {
@@ -324,12 +326,6 @@ func checkEnforceable(cfg config.ExecConfig) error {
 		}
 	}
 	return nil
-}
-
-// pinsHosts reports whether cfg limits egress to certain hosts or addresses.
-func pinsHosts(cfg config.ExecConfig) bool {
-	return len(cfg.AllowIPs) > 0 ||
-		slices.ContainsFunc(cfg.AllowHosts, func(h string) bool { return h != "*" })
 }
 
 // reportDarwinAudit emits Seatbelt violations recorded during the run as JSON
@@ -1159,6 +1155,30 @@ func resolveGrants(cfg config.ExecConfig) pathGrants {
 	}
 }
 
+// seatbeltListenAddress translates an allowListen entry. Seatbelt knows only the
+// hosts "localhost" and "*", so any other address stands for all of them, and
+// exact is false.
+func seatbeltListenAddress(entry string) (address string, exact bool) {
+	host, port := entry, "*"
+	if h, p, err := net.SplitHostPort(entry); err == nil {
+		host, port = h, p
+	} else if _, err := strconv.Atoi(entry); err == nil {
+		host, port = "*", entry
+	}
+	if port == "" || port == "0" {
+		port = "*"
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	switch {
+	case host == "localhost" || ip != nil && ip.IsLoopback():
+		return "localhost:" + port, true
+	case host == "*" || host == "" || ip != nil && ip.IsUnspecified():
+		return "*:" + port, true
+	}
+	return "*:" + port, false
+}
+
 // buildSeatbeltProfile generates a macOS Seatbelt profile from the config.
 // proxyPort is the loopback port of the egress proxy when ProxyEgress is
 // active, 0 otherwise.
@@ -1464,9 +1484,9 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 
 	// Network binding / listening rules (blocked by default, even on loopback)
 	for _, listenStr := range cfg.AllowListen {
-		target := listenStr
-		if !strings.Contains(listenStr, ":") {
-			target = listenStr + ":*"
+		target, exact := seatbeltListenAddress(listenStr)
+		if !exact {
+			warnf("macOS cannot limit listening to the address in %q; the command can listen on all addresses", listenStr)
 		}
 		sb.WriteString(fmt.Sprintf("(allow network-bind (local ip %q))\n", target))
 		sb.WriteString(fmt.Sprintf("(allow network-inbound (local ip %q))\n", target))

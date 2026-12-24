@@ -921,9 +921,8 @@ func TestRun_ValidateProfileResult(t *testing.T) {
 	if code, stdout, stderr := runEngine(t, cfg); code != 0 || !strings.Contains(stdout, `"valid":true`) {
 		t.Errorf("exit code %d, want a valid profile: %q %s", code, stdout, stderr)
 	}
-	// Seatbelt accepts only "*" and "localhost" as the host of an address.
-	cfg.AllowListen = []string{"192.0.2.1:80"}
-	if code, stdout, stderr := runEngine(t, cfg); code != 1 || !strings.Contains(stdout, `"valid":false`) || !strings.Contains(stdout, "host") {
+	cfg.AllowListen = []string{"localhost:nonsense"}
+	if code, stdout, stderr := runEngine(t, cfg); code != 1 || !strings.Contains(stdout, `"valid":false`) || !strings.Contains(stdout, "port") {
 		t.Errorf("exit code %d, want an invalid profile: %q %s", code, stdout, stderr)
 	}
 }

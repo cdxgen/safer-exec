@@ -45,7 +45,7 @@ Several properties of this text are worth reading closely.
 
 **Trustd is allowed, securityd is not.** The baseline permits `mach-lookup` to `com.apple.trustd`, the certificate trust endpoint that TLS validation needs, but not `com.apple.SecurityServer`, the keychain endpoint. The opt-in `allowSecurityServices` adds securityd and the directory service lookups; the nuget policy is the only built-in that sets it, because .NET's TLS stack talks to securityd.
 
-**Network is rule-expressed.** `deny network-outbound` appears with `disableNetwork`. Host and port grants become `(allow network-outbound (remote tcp-socket ...))` rules with literal endpoints, and under `proxyEgress` the profile confines all egress to the proxy's loopback port alone.
+**Network is rule-expressed.** `deny network-outbound` appears with `disableNetwork`. Port grants become `(allow network-outbound (remote ip "*:PORT"))` rules. Seatbelt cannot name a remote host, so with `allowHosts` or `allowIPs` alone every host is reachable on the allowed ports, in a strict run too, and the engine warns about it. Under `proxyEgress` the profile confines all egress to the proxy's loopback port alone.
 
 ## Resource limits
 
@@ -67,7 +67,7 @@ A filesystem diff is written for a command that succeeded and for one that a sig
 
 ## Settings that macOS cannot apply
 
-The I/O limits, `blockJIT`, `seccompFilters`, `protectSystem`, `protectHome`, `privateTmp`, `procHardening`, `submountEnforce`, `tmpOverlayPaths`, `lockFiles` and `bindFds` are ignored with a warning. `--strict` refuses a run that asks for one of them, or for `allowUrls`. A strict run is also refused when `allowHosts` or `allowIPs` is set without `proxyEgress` or `disableNetwork`, because Seatbelt cannot pin hosts, when a `blockExec` name is one command of a multi-call program, and when the egress proxy cannot start. `useReaper`, `spoofAntiVM`, `mapToTargetUid`, `allowUserns`, `allowChrootFallback` and `jsonStatusFd` restrict nothing and only warn. `setUpDev` and `newSession`, which the wrapper sets for every run, are ignored silently. With `disableNetwork` the egress proxy is not started.
+The I/O limits, `blockJIT`, `seccompFilters`, `protectSystem`, `protectHome`, `privateTmp`, `procHardening`, `submountEnforce`, `tmpOverlayPaths`, `lockFiles` and `bindFds` are ignored with a warning. `--strict` refuses a run that asks for one of them, or for `allowUrls`. A strict run is also refused when an `allowListen` entry names an address other than a loopback or wildcard one, because Seatbelt can limit listening only to `localhost` or to a port, when a `blockExec` name is one command of a multi-call program, and when the egress proxy cannot start. `useReaper`, `spoofAntiVM`, `mapToTargetUid`, `allowUserns`, `allowChrootFallback` and `jsonStatusFd` restrict nothing and only warn. `setUpDev` and `newSession`, which the wrapper sets for every run, are ignored silently. With `disableNetwork` the egress proxy is not started.
 
 ## Violation auditing and dry-run
 

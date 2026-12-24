@@ -1370,9 +1370,14 @@ func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *e
 	return nil
 }
 
+// reducedIsolation is set in a process that sets up a sandbox without namespaces,
+// where Landlock and seccomp are all that restricts the command.
+var reducedIsolation bool
+
 // runInitReduced is the inner init for reduced isolation mode. It skips namespace
 // and filesystem setup, applying only seccomp-bpf and Landlock network confinement.
 func runInitReduced(cfg config.ExecConfig) error {
+	reducedIsolation = true
 	// See runInit: the restrictions must land on the thread that execs.
 	runtime.LockOSThread()
 	adoptAuditFd()
@@ -1402,6 +1407,9 @@ func runInitReduced(cfg config.ExecConfig) error {
 	// so it must be set before any Landlock call rather than later in applySeccomp.
 	setNoNewPrivs()
 
+	if cfg.DisableNetwork && cfg.AllowLoopback {
+		warnf("disableNetwork with allowLoopback stops only TCP connections in reduced isolation, and only on Linux 6.7 or later")
+	}
 	if err := applyLandlockNetwork(cfg); err != nil {
 		if cfg.Strict {
 			return fmt.Errorf("landlock network: %w", err)
@@ -3003,7 +3011,8 @@ func applyLandlockNetwork(cfg config.ExecConfig) error {
 		handledAccess |= landlockAccessNetBindTCP
 	}
 
-	restrictConnect := len(cfg.AllowIPs) > 0 || len(cfg.AllowPorts) > 0 || len(cfg.AllowURLRules) > 0 || cfg.DisableNetwork
+	// A host that does not resolve must not lift the restriction.
+	restrictConnect := pinsHosts(cfg) || len(cfg.AllowPorts) > 0 || len(cfg.AllowURLRules) > 0 || cfg.DisableNetwork
 	if restrictConnect {
 		handledAccess |= landlockAccessNetConnectTCP
 	}
@@ -3012,8 +3021,12 @@ func applyLandlockNetwork(cfg config.ExecConfig) error {
 		return nil
 	}
 
-	abi, _, errno := syscall.RawSyscall(sysLandlockCreateRuleset, 0, 0, landlockCreateRulesetVersion)
-	if errno != 0 || abi < 4 {
+	if landlockABI() < 4 {
+		// A network namespace, or the seccomp filter in reduced isolation, takes
+		// the network away without Landlock.
+		if restrictConnect && (!cfg.DisableNetwork || reducedIsolation && cfg.AllowLoopback) {
+			return errors.New("the kernel cannot limit connections (it needs Linux 6.7 with Landlock): the command can connect to every host and port")
+		}
 		return nil
 	}
 
@@ -3080,26 +3093,16 @@ func applyLandlockNetwork(cfg config.ExecConfig) error {
 	return nil
 }
 
-// applyLandlockScoped applies Landlock scoped rules (ABI v5+) for IPC restrictions.
-// Scoped rules prevent the sandbox from signaling, connecting abstract Unix sockets,
-// or ptracing processes outside the sandbox. Linux 6.12+.
-//
-// The scoped Landlock rules API is still evolving. This function detects ABI v5
-// and reports availability via diagnostics, but actual enforcement is deferred
-// until the kernel interface stabilizes.
+// applyLandlockScoped keeps the command from sending signals to processes outside
+// the sandbox and from connecting to their abstract Unix sockets. It needs
+// Landlock ABI 6 (Linux 6.12). In full isolation the PID namespace already hides
+// other processes.
 func applyLandlockScoped(cfg config.ExecConfig) error {
 	// Prevent unit tests from accidentally poisoning the Go test runner.
 	if os.Getenv("SAFER_EXEC_CONFIG_PATH") == "" && os.Getenv("SAFER_EXEC_CONFIG") == "" && strings.HasSuffix(os.Args[0], ".test") {
 		return nil
 	}
-
-	abiVer := 0
-	if data, err := os.ReadFile("/sys/kernel/security/landlock/abi"); err == nil {
-		if v, convErr := strconv.Atoi(strings.TrimSpace(string(data))); convErr == nil {
-			abiVer = v
-		}
-	}
-	if abiVer < 6 {
+	if landlockABI() < 6 {
 		return nil
 	}
 
@@ -3107,16 +3110,26 @@ func applyLandlockScoped(cfg config.ExecConfig) error {
 		landlockScopeAbstractUnixSocket = 1 << 0
 		landlockScopeSignal             = 1 << 1
 	)
-
-	_ = landlockScopeSignal
-	_ = landlockScopeAbstractUnixSocket
-
-	// TODO: create a scoped ruleset when kernel ABI stabilizes.
-	// The scoped ruleset uses a different ruleset type with its own
-	// attribute struct. The exact syscall interface is still evolving
-	// in kernel 6.12+.
-
+	attr := landlockRulesetAttr{Scoped: landlockScopeAbstractUnixSocket | landlockScopeSignal}
+	rid, _, errno := syscall.RawSyscall(sysLandlockCreateRuleset, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0)
+	if errno != 0 {
+		return fmt.Errorf("create ruleset: %w", errno)
+	}
+	defer syscall.Close(int(rid))
+	if _, _, errno := syscall.RawSyscall(sysLandlockRestrictSelf, rid, 0, 0); errno != 0 {
+		return fmt.Errorf("restrict self: %w", errno)
+	}
 	return nil
+}
+
+// landlockABI returns the version of the kernel's Landlock interface, or 0 when
+// Landlock is missing or was not enabled at boot.
+func landlockABI() int {
+	abi, _, errno := syscall.RawSyscall(sysLandlockCreateRuleset, 0, 0, landlockCreateRulesetVersion)
+	if errno != 0 {
+		return 0
+	}
+	return int(abi)
 }
 
 // landlockLayersRemaining returns the estimated number of remaining Landlock layers
@@ -3149,17 +3162,21 @@ func warnLandlockLayers() {
 // read, write, execute, and truncate operations to the declared read and
 // write paths. This catches symlink escapes and missed bind-mount paths.
 //
-// When Landlock is unavailable or the ABI is too old, this function silently
-// returns nil (best-effort, like applyLandlockNetwork). The calling code
-// should log a warning.
+// In full isolation the mounts restrict the command already, and the rules are
+// left out before ABI 3: older versions refuse every rename between directories
+// or cannot restrict truncation. In reduced isolation nothing else protects the
+// files, so there every version is used, and the error says what stays open.
 func applyLandlockFilesystem(cfg config.ExecConfig) error {
 	// Prevent unit tests from accidentally poisoning the Go test runner.
 	if os.Getenv("SAFER_EXEC_CONFIG_PATH") == "" && os.Getenv("SAFER_EXEC_CONFIG") == "" && strings.HasSuffix(os.Args[0], ".test") {
 		return nil
 	}
 
-	abi, _, errno := syscall.RawSyscall(sysLandlockCreateRuleset, 0, 0, landlockCreateRulesetVersion)
-	if errno != 0 || abi < 3 {
+	abi := landlockABI()
+	if abi < 1 && reducedIsolation {
+		return errors.New("the kernel does not provide Landlock (Linux 5.13 or later, enabled at boot): the command can read and write all files that the user can")
+	}
+	if abi < 1 || abi < 3 && !reducedIsolation {
 		return nil
 	}
 
@@ -3180,8 +3197,10 @@ func applyLandlockFilesystem(cfg config.ExecConfig) error {
 			landlockAccessFSMakeSock |
 			landlockAccessFSMakeFIFO |
 			landlockAccessFSMakeBlock |
-			landlockAccessFSMakeSym |
-			landlockAccessFSRefer)
+			landlockAccessFSMakeSym)
+	if abi >= 2 {
+		handledFS |= landlockAccessFSRefer
+	}
 	if abi >= 3 {
 		handledFS |= landlockAccessFSTruncate
 	}
@@ -3200,23 +3219,28 @@ func applyLandlockFilesystem(cfg config.ExecConfig) error {
 	// to the inode kind (e.g. READ_DIR on a regular file returns EINVAL and
 	// silently drops the rule, leaving the file inaccessible).
 	readOnlyDirAccess := uint64(
-		landlockAccessFSExecute |
-			landlockAccessFSReadFile |
-			landlockAccessFSReadDir |
-			landlockAccessFSRefer)
+		landlockAccessFSExecute|
+			landlockAccessFSReadFile|
+			landlockAccessFSReadDir|
+			landlockAccessFSRefer) & handledFS
 	readOnlyFileAccess := uint64(
 		landlockAccessFSExecute |
 			landlockAccessFSReadFile)
 
+	grant := func(access uint64, path string) {
+		if err := addLandlockPathBeneath(int(rid), access, path); err != nil {
+			warnf("landlock filesystem: no access to %s: %v", path, err)
+		}
+	}
 	for _, path := range cfg.ReadPaths {
 		fi, err := os.Lstat(path)
 		if err != nil {
 			continue
 		}
 		if fi.IsDir() {
-			_ = addLandlockPathBeneath(int(rid), readOnlyDirAccess, path)
+			grant(readOnlyDirAccess, path)
 		} else {
-			_ = addLandlockPathBeneath(int(rid), readOnlyFileAccess, path)
+			grant(readOnlyFileAccess, path)
 		}
 	}
 
@@ -3232,25 +3256,21 @@ func applyLandlockFilesystem(cfg config.ExecConfig) error {
 
 	// Write paths: strip directory-only rights when the target is a regular file.
 	writeDirAccess := handledFS
-	writeFileAccess := handledFS &^ uint64(
-		landlockAccessFSReadDir|
-			landlockAccessFSRemoveDir|
-			landlockAccessFSMakeChar|
-			landlockAccessFSMakeDir|
-			landlockAccessFSMakeReg|
-			landlockAccessFSMakeSock|
-			landlockAccessFSMakeFIFO|
-			landlockAccessFSMakeBlock|
-			landlockAccessFSMakeSym)
+	writeFileAccess := handledFS & uint64(
+		landlockAccessFSExecute|
+			landlockAccessFSReadFile|
+			landlockAccessFSWriteFile|
+			landlockAccessFSTruncate|
+			landlockAccessFSIoctlDev)
 	for _, path := range cfg.WritePaths {
 		fi, err := os.Lstat(path)
 		if err != nil {
 			continue
 		}
 		if fi.IsDir() {
-			_ = addLandlockPathBeneath(int(rid), writeDirAccess, path)
+			grant(writeDirAccess, path)
 		} else {
-			_ = addLandlockPathBeneath(int(rid), writeFileAccess, path)
+			grant(writeFileAccess, path)
 		}
 	}
 
@@ -3258,12 +3278,13 @@ func applyLandlockFilesystem(cfg config.ExecConfig) error {
 	if _, _, errno := syscall.RawSyscall(sysLandlockRestrictSelf, rid, 0, 0); errno != 0 {
 		return fmt.Errorf("landlock restrict self (fs): %v", errno)
 	}
-
+	if abi < 3 {
+		return errors.New("the kernel cannot restrict truncation (it needs Linux 6.2): the command can empty files outside the write paths that the user can write to")
+	}
 	return nil
 }
 
 // addLandlockPathBeneath adds a path_beneath rule for the given path and access rights.
-// Returns nil on success; errors are non-fatal (the rule is simply skipped).
 func addLandlockPathBeneath(rulesetFd int, allowedAccess uint64, path string) error {
 	const oPath = 0x200000 // O_PATH on Linux
 	fd, err := syscall.Open(path, oPath|syscall.O_CLOEXEC, 0)
@@ -3494,6 +3515,20 @@ func buildSeccompProgram(cfg config.ExecConfig) []syscall.SockFilter {
 			syscall.SockFilter{Code: bpfJmpEq, Jt: 0, Jf: 1, K: sockRaw},
 			syscall.SockFilter{Code: bpfJmpReturn, K: retKillOrTrapSocket},
 			syscall.SockFilter{Code: bpfLoadWordAbsolute, K: 0}, // reload
+		)
+	}
+
+	// Without a network namespace, disableNetwork refuses internet sockets. The
+	// loopback interface cannot be told apart here, so allowLoopback leaves the
+	// rules to Landlock, which covers TCP only.
+	if reducedIsolation && cfg.DisableNetwork && !cfg.AllowLoopback {
+		insts = append(insts,
+			syscall.SockFilter{Code: bpfJmpEq, Jf: 5, K: uint32(syscall.SYS_SOCKET)},
+			syscall.SockFilter{Code: bpfLoadWordAbsolute, K: 16}, // args[0] (domain)
+			syscall.SockFilter{Code: bpfJmpEq, Jt: 1, K: syscall.AF_INET},
+			syscall.SockFilter{Code: bpfJmpEq, Jf: 1, K: syscall.AF_INET6},
+			syscall.SockFilter{Code: bpfJmpReturn, K: uint32(seccompRetErrno) | uint32(syscall.EACCES)},
+			syscall.SockFilter{Code: bpfLoadWordAbsolute, K: seccompDataNROffset}, // reload
 		)
 	}
 
@@ -4321,44 +4356,24 @@ func runDiagnostics() config.DiagnosticsResult {
 	}
 
 	// Landlock
-	if data, err := os.ReadFile("/sys/kernel/security/landlock/abi"); err == nil {
-		abi := strings.TrimSpace(string(data))
-		result.Capabilities["landlock"] = config.CapabilityInfo{Available: true, Detail: fmt.Sprintf("ABI v%s", abi)}
-		// Landlock filesystem rules require ABI >= 3
-		abiVer, convErr := strconv.Atoi(abi)
-		if convErr == nil {
-			fsAvailable := abiVer >= 3
-			result.Capabilities["landlock_filesystem"] = config.CapabilityInfo{Available: fsAvailable, Detail: fmt.Sprintf("ABI v%d %s filesystem rules", abiVer, map[bool]string{true: "supports", false: "does not support"}[fsAvailable])}
-		} else {
-			result.Capabilities["landlock_filesystem"] = config.CapabilityInfo{Available: false, Detail: fmt.Sprintf("cannot parse ABI version: %s", abi)}
+	abi := landlockABI()
+	landlock := func(name string, needed int, detail string) {
+		if abi < needed {
+			detail = fmt.Sprintf("requires ABI v%d, current: v%d", needed, abi)
 		}
-	} else {
-		result.Capabilities["landlock"] = config.CapabilityInfo{Available: false, Detail: err.Error()}
-		result.Capabilities["landlock_filesystem"] = config.CapabilityInfo{Available: false, Detail: "Landlock not available"}
+		result.Capabilities[name] = config.CapabilityInfo{Available: abi >= needed, Detail: detail}
 	}
+	landlock("landlock", 1, fmt.Sprintf("ABI v%d", abi))
+	landlock("landlock_filesystem", 3, "filesystem rules")
+	landlock("landlock_network", 4, "TCP connect and bind rules")
+	landlock("landlock_ioctl", 5, "IOCTL device control (ABI v5+)")
+	landlock("landlock_scoped", 6, "IPC scoped rules (ABI v6+)")
 
 	// Landlock layer count
 	if remaining := landlockLayersRemaining(); remaining >= 0 {
 		detail := fmt.Sprintf("%d layers remaining (of 16)", remaining)
 		available := remaining > 0
 		result.Capabilities["landlock_layers_remaining"] = config.CapabilityInfo{Available: available, Detail: detail}
-	}
-
-	// Landlock ABI v5+ features (IOCTL device control, Linux 6.10+)
-	if data, err := os.ReadFile("/sys/kernel/security/landlock/abi"); err == nil {
-		abi := strings.TrimSpace(string(data))
-		if abiVer, convErr := strconv.Atoi(abi); convErr == nil {
-			if abiVer >= 5 {
-				result.Capabilities["landlock_ioctl"] = config.CapabilityInfo{Available: true, Detail: "IOCTL device control (ABI v5+)"}
-			} else {
-				result.Capabilities["landlock_ioctl"] = config.CapabilityInfo{Available: false, Detail: fmt.Sprintf("requires ABI v5, current: v%d", abiVer)}
-			}
-			if abiVer >= 6 {
-				result.Capabilities["landlock_scoped"] = config.CapabilityInfo{Available: true, Detail: "IPC scoped rules (ABI v6+)"}
-			} else {
-				result.Capabilities["landlock_scoped"] = config.CapabilityInfo{Available: false, Detail: fmt.Sprintf("requires ABI v6, current: v%d", abiVer)}
-			}
-		}
 	}
 
 	// AppArmor profile detection

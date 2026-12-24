@@ -37,6 +37,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -69,6 +70,12 @@ func exitCodeOf(state *os.ProcessState) int {
 func killedBySignal(err error) bool {
 	exitErr, ok := err.(*ExitError)
 	return ok && exitErr.Code > 128
+}
+
+// pinsHosts reports whether cfg limits egress to certain hosts or addresses.
+func pinsHosts(cfg config.ExecConfig) bool {
+	return len(cfg.AllowIPs) > 0 ||
+		slices.ContainsFunc(cfg.AllowHosts, func(h string) bool { return h != "*" })
 }
 
 func init() {

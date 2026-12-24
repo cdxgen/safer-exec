@@ -42,20 +42,31 @@ func TestRun_UnsupportedSettings(t *testing.T) {
 	}
 }
 
-func TestRun_StrictHostPinning(t *testing.T) {
+// Policies name hosts, and a strict run with one works: the ports stay limited.
+func TestRun_StrictWithHosts(t *testing.T) {
 	cfg := config.ExecConfig{Cmd: "/usr/bin/true", AllowHosts: []string{"example.invalid"}, Strict: true}
-	if code, _, stderr := runEngine(t, cfg); code != 1 || !strings.Contains(stderr, "proxyEgress") {
-		t.Errorf("exit code %d, want a refusal: %s", code, stderr)
+	if code, _, stderr := runEngine(t, cfg); code != 0 || !strings.Contains(stderr, "cannot restrict egress to specific") {
+		t.Errorf("exit code %d, want a warning: %s", code, stderr)
 	}
-	for name, change := range map[string]func(*config.ExecConfig){
-		"proxy":      func(c *config.ExecConfig) { c.ProxyEgress = true },
-		"no network": func(c *config.ExecConfig) { c.DisableNetwork = true },
+}
+
+func TestRun_AllowListen(t *testing.T) {
+	for entry, want := range map[string]string{
+		"127.0.0.1:8080": "localhost:8080", "127.0.0.1": "localhost:*", "[::1]:8080": "localhost:8080", "::1": "localhost:*",
+		"localhost:1": "localhost:1", "0.0.0.0:80": "*:80", "*:80": "*:80", "*": "*:*", "8080": "*:8080", "10.0.0.1:80": "*:80",
 	} {
-		allowed := cfg
-		change(&allowed)
-		if code, _, stderr := runEngine(t, allowed); code != 0 {
-			t.Errorf("%s: exit code %d: %s", name, code, stderr)
+		got, exact := seatbeltListenAddress(entry)
+		if got != want || exact != (entry != "10.0.0.1:80") {
+			t.Errorf("%s: got %s, %v", entry, got, exact)
 		}
+		cfg := config.ExecConfig{Cmd: "/usr/bin/true", AllowListen: []string{entry}}
+		if code, _, stderr := runEngine(t, cfg); code != 0 {
+			t.Errorf("%s: exit code %d: %s", entry, code, stderr)
+		}
+	}
+	cfg := config.ExecConfig{Cmd: "/usr/bin/true", AllowListen: []string{"10.0.0.1:80"}, Strict: true}
+	if code, _, stderr := runEngine(t, cfg); code != 1 || !strings.Contains(stderr, "10.0.0.1:80") {
+		t.Errorf("exit code %d, want a refusal: %s", code, stderr)
 	}
 }
 
