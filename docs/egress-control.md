@@ -23,7 +23,7 @@ flowchart TB
 
 **Layer 1, disableNetwork.** On Linux the sandbox unshares the network namespace; the target sees no interfaces at all. On macOS Seatbelt denies outbound connections; on Windows the MXC request blocks inbound and outbound.
 
-**Layer 2, port rules.** The only form macOS Seatbelt can express natively. The engine prints the operative limitation on every macOS run with a hostname policy: Seatbelt cannot restrict egress to specific hosts, so with ports alone any host is reachable on the allowed ports.
+**Layer 2, port rules.** The only form macOS Seatbelt can express natively. The engine prints the operative limitation on every macOS run with a hostname policy: Seatbelt cannot restrict egress to specific hosts, so with ports alone any host is reachable on the allowed ports. A strict macOS run with a hostname policy is refused unless it also has `proxyEgress` or `disableNetwork`.
 
 **Layer 3, address pinning.** The Node wrapper resolves every allowed hostname through the host resolver before the run and passes the addresses to the engine, which writes native rules for them (Seatbelt rules on macOS, Landlock rules on Linux, per-container WFP CIDR rules on Windows). Two caveats are inherent. Resolution happens once, at run start, so DNS-based load balancing that rotates addresses mid-run can land on an address outside the pin. And on Windows, pinning an address admits every site that shares it; hostname precision again requires the proxy. The Linux engine auto-allows the well-known ports for resolved destinations when no ports are configured.
 

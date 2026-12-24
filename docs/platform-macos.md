@@ -65,6 +65,10 @@ On SIGTERM, SIGINT or SIGHUP the engine exits with 128 plus the signal number, a
 
 A filesystem diff is written for a command that succeeded and for one that a signal or the timeout stopped, but not for one that failed by itself. Learning mode and dry-run follow the same timeout and signal rules.
 
+## Settings that macOS cannot apply
+
+The I/O limits, `blockJIT`, `seccompFilters`, `protectSystem`, `protectHome`, `privateTmp`, `procHardening`, `submountEnforce`, `tmpOverlayPaths`, `lockFiles` and `bindFds` are ignored with a warning. `--strict` refuses a run that asks for one of them, or for `allowUrls`. A strict run is also refused when `allowHosts` or `allowIPs` is set without `proxyEgress` or `disableNetwork`, because Seatbelt cannot pin hosts, when a `blockExec` name is one command of a multi-call program, and when the egress proxy cannot start. `useReaper`, `spoofAntiVM`, `mapToTargetUid`, `allowUserns`, `allowChrootFallback` and `jsonStatusFd` restrict nothing and only warn. `setUpDev` and `newSession`, which the wrapper sets for every run, are ignored silently. With `disableNetwork` the egress proxy is not started.
+
 ## Violation auditing and dry-run
 
 With `--audit` the engine collects Seatbelt denial reports from the unified log: it queries `log show` from the run's start time with a predicate on sandbox messages and parses lines of the form `Sandbox: <name>(<pid>) deny(<n>) <op> <detail>`. Only deny verbs count, and noisy operation classes (mach-lookup, sysctl-read, user-preference-read, ipc, iokit, system-socket) are dropped. Because `sandbox-exec` execs in place, the launcher PID is the target's PID and attribution uses `pid >= rootPID`, so child attempts are captured too.
