@@ -24,17 +24,6 @@ const (
 	sysMOUNT_SETATTR = 442
 )
 
-// multiCallPrograms are single files that hold many commands and pick one by
-// the name of the link they are started through.
-var multiCallPrograms = []string{"busybox", "busybox.static", "toybox", "coreutils"}
-
-// namesEngine reports whether a blockExec entry names safer-exec itself. The
-// wrapper adds such entries to every run.
-func namesEngine(entry string) bool {
-	base := filepath.Base(entry)
-	return base == "safer-exec" || strings.HasPrefix(base, "safer-exec-rt")
-}
-
 // blockedPrograms returns the files and directories that the blockExec entries
 // of cfg stand for, and the entries that cannot be blocked without blocking
 // other commands as well. A name stands for the programs of that name in PATH
@@ -53,14 +42,7 @@ func blockedPrograms(cfg config.ExecConfig) (programs, shared []string) {
 		if entry == "" {
 			continue
 		}
-		candidates := []string{resolver.absolute(entry)}
-		if !strings.Contains(entry, "/") {
-			candidates = nil
-			for _, dir := range resolver.search {
-				candidates = append(candidates, filepath.Join(dir, entry))
-			}
-		}
-		for _, path := range candidates {
+		for _, path := range resolver.lookupBlocked(entry) {
 			real := resolvePath(path)
 			info, err := os.Lstat(real)
 			switch {

@@ -52,7 +52,7 @@
  */
 
 import { fileURLToPath } from 'node:url';
-import { dirname, resolve, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { EventEmitter } from 'node:events';
@@ -2334,9 +2334,11 @@ export class SaferExec extends EventEmitter {
       }
     } catch {}
 
-    // Filter non-existent paths to prevent Go bind mount warnings/errors
-    effectiveReadPaths = effectiveReadPaths.filter(p => p && existsSync(p));
-    let effectiveWritePaths = [...this._writePaths].filter(p => p && existsSync(p));
+    // Leave out paths that do not exist, which the engine would warn about,
+    // and make the others absolute, as rules and mounts need them.
+    const existing = (paths) => paths.filter(p => p && existsSync(p)).map(p => isAbsolute(p) ? p : resolve(p));
+    effectiveReadPaths = existing(effectiveReadPaths);
+    let effectiveWritePaths = existing(this._writePaths);
 
     if (!this._allowHidden) {
       // Windows paths use either separator.

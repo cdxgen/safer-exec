@@ -292,7 +292,7 @@ function linuxView(input, fs) {
   const cwd = startDir === '/' ? null : startDir;
   const followerFor = (readPaths, writePaths) => linkFollower(
     fs,
-    { readPaths, writePaths, workingDir: cwd },
+    { readPaths, writePaths },
     { platform, links: LINUX_SYSTEM_LINKS, plantable: [cwd] },
   );
   const follow = followerFor(input.readPaths, input.writePaths);

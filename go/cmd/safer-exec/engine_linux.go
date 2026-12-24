@@ -2422,7 +2422,7 @@ func setupFilesystem(cfg config.ExecConfig) error {
 		cfg.WritePaths = filteredWrites
 	}
 
-	_, sources := checkGrants(cfg)
+	cfg, sources := checkGrants(cfg)
 
 	newRoot, err := os.MkdirTemp("", "safer-exec-root-*")
 	if err != nil {
@@ -2444,30 +2444,19 @@ func setupFilesystem(cfg config.ExecConfig) error {
 	// BindUseFd is opt-in (default false).
 	bindUseFd := cfg.BindUseFd
 
+	var readTargets []string
 	for _, path := range cfg.ReadPaths {
 		sourcePath, ok := sources[path]
 		if path == "/" || !ok {
 			continue
 		}
-		target := filepath.Join(newRoot, path)
+		target := pathInRoot(newRoot, path)
 		fi, err := os.Lstat(sourcePath)
 		if err != nil {
 			continue
 		}
 
-		_, statErr := os.Stat(target)
-		targetExists := statErr == nil
-		if !targetExists {
-			if fi.IsDir() {
-				_ = os.MkdirAll(target, 0o755)
-			} else {
-				_ = os.MkdirAll(filepath.Dir(target), 0o755)
-				f, _ := os.Create(target)
-				if f != nil {
-					f.Close()
-				}
-			}
-		}
+		createMountPoint(target, fi.IsDir())
 
 		if err := bindMount(sourcePath, target, bindUseFd); err != nil {
 			if cfg.Strict {
@@ -2477,31 +2466,27 @@ func setupFilesystem(cfg config.ExecConfig) error {
 			continue
 		}
 		_ = remountReadOnly(target)
+		readTargets = append(readTargets, target)
 	}
+
+	// The mounts below the read paths have options of their own. This comes
+	// before the write paths, which may lie below a read path.
+	if cfg.SubmountEnforce {
+		enforceAllSubmountsReadOnly(readTargets)
+	}
+
 	for _, path := range cfg.WritePaths {
 		sourcePath, ok := sources[path]
 		if path == "/" || !ok {
 			continue
 		}
-		target := filepath.Join(newRoot, path)
+		target := pathInRoot(newRoot, path)
 		fi, err := os.Lstat(sourcePath)
 		if err != nil {
 			continue
 		}
 
-		_, statErr := os.Stat(target)
-		targetExists := statErr == nil
-		if !targetExists {
-			if fi.IsDir() {
-				_ = os.MkdirAll(target, 0o755)
-			} else {
-				_ = os.MkdirAll(filepath.Dir(target), 0o755)
-				f, _ := os.Create(target)
-				if f != nil {
-					f.Close()
-				}
-			}
-		}
+		createMountPoint(target, fi.IsDir())
 
 		if err := bindMount(sourcePath, target, bindUseFd); err != nil {
 			if cfg.Strict {
@@ -2522,7 +2507,7 @@ func setupFilesystem(cfg config.ExecConfig) error {
 		if _, err := os.Lstat(resolved); err != nil {
 			continue
 		}
-		target := filepath.Join(newRoot, path)
+		target := pathInRoot(newRoot, path)
 		if err := bindMount(resolved, target, bindUseFd); err == nil {
 			err = remountReadOnly(target)
 			if err != nil {
@@ -2535,27 +2520,10 @@ func setupFilesystem(cfg config.ExecConfig) error {
 		}
 	}
 
-	// After all bind mounts are established, enforce that every submount
-	// under every read-only target is also read-only. Reading mountinfo once
-	// and remounting in a single pass avoids quadratic overhead when many
-	// read paths are declared (e.g. policies with 16+ paths).
-	if cfg.SubmountEnforce {
-		enforceAllSubmountsReadOnly(cfg.ReadPaths)
-	}
-
 	// Bind pre-opened FDs into the sandbox.
 	for _, spec := range cfg.BindFds {
-		target := filepath.Join(newRoot, spec.Target)
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			if cfg.Strict {
-				return fmt.Errorf("bind fd mkdir %s: %w", filepath.Dir(target), err)
-			}
-			continue
-		}
-		f, _ := os.Create(target)
-		if f != nil {
-			f.Close()
-		}
+		target := pathInRoot(newRoot, spec.Target)
+		createMountPoint(target, false)
 		if err := bindMountFd(spec.Fd, target, spec.ReadOnly); err != nil {
 			if cfg.Strict {
 				return fmt.Errorf("bind fd %d to %s: %w", spec.Fd, spec.Target, err)
@@ -2565,6 +2533,44 @@ func setupFilesystem(cfg config.ExecConfig) error {
 	}
 
 	return finalizeFilesystem(newRoot, cfg)
+}
+
+// pathInRoot returns where path lies once root is the root directory. A grant that
+// is mounted already may contain links, and the kernel would follow an absolute
+// link, or one with enough "..", out of root.
+func pathInRoot(root, path string) string {
+	current, rest := "/", filepath.Clean("/"+path)
+	for links := 0; rest != ""; {
+		name, tail, _ := strings.Cut(strings.TrimLeft(rest, "/"), "/")
+		rest = tail
+		at := filepath.Join(current, name) // ".." stops at the root directory
+		target, err := os.Readlink(filepath.Join(root, at))
+		if err != nil {
+			current = at
+			continue
+		}
+		if links++; links > 64 {
+			return filepath.Join(root, path)
+		}
+		if filepath.IsAbs(target) {
+			current = "/"
+		}
+		rest = target + "/" + tail
+	}
+	return filepath.Join(root, current)
+}
+
+// createMountPoint creates an empty directory or file at target unless something
+// is there.
+func createMountPoint(target string, dir bool) {
+	if dir {
+		_ = os.MkdirAll(target, 0o755)
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(target), 0o755)
+	if f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644); err == nil {
+		f.Close()
+	}
 }
 
 // bindMount performs a recursive bind mount from source to target. When useFd
@@ -3996,11 +4002,12 @@ func workingDir(cfg config.ExecConfig) string {
 // have been planted in the working directory, which full isolation mounts
 // writable.
 func grantFollower(cfg config.ExecConfig) *linkFollower {
-	cfg.WorkingDir = workingDir(cfg)
-	if cfg.WorkingDir == "" {
+	dir := workingDir(cfg)
+	cfg.WorkingDir = "" // Landlock does not grant it
+	if dir == "" {
 		return newLinkFollower(cfg)
 	}
-	return newLinkFollower(cfg, resolvePath(cfg.WorkingDir))
+	return newLinkFollower(cfg, resolvePath(dir))
 }
 
 // checkGrants returns cfg without the read and write paths that a link, which an

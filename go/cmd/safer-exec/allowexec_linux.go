@@ -8,8 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -22,11 +22,19 @@ var programLoaders = []string{"/lib/ld-linux*.so.*", "/lib64/ld-linux*.so.*", "/
 
 func platformProgramDirs() []string { return nil }
 
+// isProgramLoader reports whether path is the dynamic loader of the system.
+func isProgramLoader(path string) bool {
+	return slices.ContainsFunc(programLoaders, func(pattern string) bool {
+		match, _ := filepath.Match(pattern, path)
+		return match
+	})
+}
+
 // platformHelpers returns the dynamic loader of an ELF program. The kernel
 // opens it for execution too.
 func platformHelpers(path string) []string {
-	f, err := os.Open(path)
-	if err != nil {
+	f := openProgram(path)
+	if f == nil {
 		return nil
 	}
 	defer f.Close()

@@ -80,6 +80,10 @@ func TestCheckGrants(t *testing.T) {
 			cfg:  config.ExecConfig{WorkingDir: in("real"), ReadPaths: []string{relative + "/cache"}},
 		},
 		{
+			name: "a link into the working directory, which is not a grant",
+			cfg:  config.ExecConfig{WorkingDir: in("outside"), ReadPaths: []string{alias}},
+		},
+		{
 			name: "a grant that is a link itself",
 			cfg:  config.ExecConfig{ReadPaths: []string{alias}, WritePaths: []string{alias}},
 		},
@@ -214,5 +218,94 @@ func TestPlantedLinksAreNotFollowed(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestPathInRoot(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "a/b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"a/up": "../../../../../../tmp", "a/abs": "/a/b", "a/loop": "loop", "a/near": "b/../b",
+	} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, want := range map[string]string{
+		"/a/b/c": "a/b/c", "/a/up/x": "tmp/x", "/a/abs/x": "a/b/x", "/a/near": "a/b", "/a/loop": "a/loop", "/new/x": "new/x",
+	} {
+		if got := pathInRoot(root, path); got != filepath.Join(root, want) {
+			t.Errorf("%s: got %s, want %s", path, got, want)
+		}
+	}
+}
+
+// TestGrantThroughRelativeLink grants a path that leads through a relative link
+// into another writable grant.
+func TestGrantThroughRelativeLink(t *testing.T) {
+	root := linkedTree(t)
+	if err := os.MkdirAll(filepath.Join(root, "outside/cache"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../outside", filepath.Join(root, "real/build")); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(root, "real/build/cache")
+	_, stderr, err := runSandbox(t, config.ExecConfig{
+		Cmd: "/bin/sh", Args: []string{"-c", "echo x > " + cache + "/file"},
+		ReadPaths:  baseReadPaths(),
+		WritePaths: []string{filepath.Join(root, "real"), filepath.Join(root, "outside"), cache},
+	})
+	if err != nil || strings.Contains(stderr, "bind mount") {
+		t.Errorf("%v, %q", err, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(root, "outside/cache/file")); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestSubmountEnforce checks that a mount below a read path is read-only in the
+// sandbox, and that a write path below the read path stays writable. The
+// mounts are checked, since Landlock refuses the write in any case.
+func TestSubmountEnforce(t *testing.T) {
+	dir := resolvePath(t.TempDir())
+	for _, name := range []string{"sub", "work"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sub := filepath.Join(dir, "sub")
+	if err := syscall.Mount("tmpfs", sub, "tmpfs", 0, "size=1m"); err != nil {
+		t.Skipf("cannot mount: %v", err)
+	}
+	defer syscall.Unmount(sub, syscall.MNT_DETACH)
+	for _, enforce := range []bool{false, true} {
+		stdout, stderr, err := runSandbox(t, config.ExecConfig{
+			Cmd: "cat", Args: []string{"/proc/self/mountinfo"}, SubmountEnforce: enforce,
+			ReadPaths: append(baseReadPaths(), "/proc", dir), WritePaths: []string{filepath.Join(dir, "work")},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(stderr, "reduced isolation") {
+			t.Skip("needs a mount namespace")
+		}
+		readOnly := func(path string) bool {
+			for _, line := range strings.Split(stdout, "\n") {
+				if f := strings.Fields(line); len(f) > 5 && f[4] == path {
+					return strings.HasPrefix(f[5], "ro")
+				}
+			}
+			t.Errorf("%s is not mounted", path)
+			return false
+		}
+		if got := readOnly(sub); got != enforce {
+			t.Errorf("submountEnforce %v: the mount below the read path is read-only: %v", enforce, got)
+		}
+		if readOnly(filepath.Join(dir, "work")) {
+			t.Error("the write path is read-only")
+		}
 	}
 }

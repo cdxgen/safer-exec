@@ -64,8 +64,9 @@ function assertExhaustionResult(result, context = '') {
   // 137: SIGKILL (OOM Killer or strict sandbox kill)
   // 139: SIGSEGV (Memory exhaustion sometimes triggers segfaults)
   // 143: SIGTERM
+  // 152: SIGXCPU (the CPU time limit on macOS)
   // 255: Wrapper error / fallback failure
-  const validCodes = [0, 1, 2, 124, 127, 134, 137, 139, 143, 255];
+  const validCodes = [0, 1, 2, 124, 127, 134, 137, 139, 143, 152, 255];
   const isValid = validCodes.includes(result.exitCode) || result.timedOut;
 
   strict.ok(

@@ -895,4 +895,23 @@ func TestSeatbeltFollowsLinks(t *testing.T) {
 	if err := run(t, config.ExecConfig{BlockExec: []string{in("shell")}}, "true"); err != nil {
 		t.Errorf("blocking a link to the command blocked the command: %v", err)
 	}
+
+	// A blocked name counts in the directories of PATH and of allowExec too.
+	script := in("progs/named")
+	if err := os.MkdirAll(in("progs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirs := []string{in("progs"), "/bin", "/usr/bin"}
+	if err := run(t, config.ExecConfig{AllowExec: dirs}, script); err != nil {
+		t.Errorf("a program in an allowed directory did not run: %v", err)
+	}
+	if err := run(t, config.ExecConfig{AllowExec: dirs, BlockExec: []string{"named"}}, script); err == nil {
+		t.Error("a blocked name ran from an allowed directory")
+	}
+	if err := run(t, config.ExecConfig{BlockExec: []string{"named"}, Env: map[string]string{"PATH": in("progs") + ":/bin"}}, script); err == nil {
+		t.Error("a blocked name ran from a directory in PATH")
+	}
 }

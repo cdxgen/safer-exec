@@ -35,6 +35,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -190,6 +192,22 @@ func readConfig() (config.ExecConfig, error) {
 	// Validate required fields
 	if cfg.Cmd == "" {
 		return config.ExecConfig{}, fmt.Errorf("cmd is required")
+	}
+
+	// Rules and mounts need absolute paths. Windows paths have forms of their
+	// own, which its engine handles.
+	if runtime.GOOS != "windows" {
+		for _, paths := range [][]string{cfg.ReadPaths, cfg.WritePaths, cfg.SettingsPaths, {cfg.WorkingDir}} {
+			for i, p := range paths {
+				if p != "" && !filepath.IsAbs(p) {
+					abs, err := filepath.Abs(p)
+					if err != nil {
+						return config.ExecConfig{}, fmt.Errorf("resolving %s: %w", p, err)
+					}
+					paths[i] = abs
+				}
+			}
+		}
 	}
 
 	return cfg, nil

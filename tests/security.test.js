@@ -48,7 +48,7 @@ describe('Security Tests', () => {
       const etc = realpathSync('/etc');
       const result = await new SaferExec()
         .readPaths(etc)
-        .run('sh', ['-c', `cat ${etc}/hosts ${etc}/protocols`]);
+        .run('sh', ['-c', `cat ${etc}/hosts ${etc}/passwd`]);
 
       strict.equal(result.exitCode, 0, 'should exit with code 0');
     });

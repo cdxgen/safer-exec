@@ -19,6 +19,9 @@ func platformProgramDirs() []string {
 	return dirs
 }
 
+// isProgramLoader reports false: Seatbelt does not check the dynamic loader.
+func isProgramLoader(string) bool { return false }
+
 // platformHelpers returns the programs that the one at path starts to do its
 // work. /bin/sh only starts the shell that the system selects.
 func platformHelpers(path string) []string {

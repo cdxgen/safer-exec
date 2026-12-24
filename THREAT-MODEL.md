@@ -372,6 +372,10 @@ on this asymmetry, combine `blockExec: ['*']` with `blockFork`.
 
 **Residual risk:**
 
+- `allowExec` allows a program in a writable path that it names, whatever an earlier
+  run wrote there. The `#!` line of such a program and links in writable paths do
+  not allow anything outside the writable paths, except `/usr/bin/env` and the
+  system's dynamic loader.
 - `allowExec` limits which program files the kernel starts, not what an allowed
   program does. An allowed interpreter runs any script it can read, and native
   code in an allowed program can run code from memory. On Linux the dynamic
@@ -521,7 +525,7 @@ By default, the sandboxed process is prevented from listening on any network por
 
 **Impact:** Writable submounts leak through apparently read-only bind mounts. For example, bind-mounting `/usr` as read-only but `/usr/local` (a separate mount) remaining writable.
 
-**How isolation works:** When `submountEnforce` is enabled (**opt-in; off by default**), after each read-only bind mount the engine parses `/proc/self/mountinfo` to discover all submounts under the target, then individually remounts each with `MS_REMOUNT | MS_BIND | MS_RDONLY`. This closes the `MS_REC` propagation loophole regardless of kernel version or host configuration. Mountinfo fields are octal-unescaped (e.g. `\040` → space) before comparison so submounts whose paths contain whitespace are matched correctly.
+**How isolation works:** When `submountEnforce` is enabled (**opt-in; off by default**), the engine parses `/proc/self/mountinfo` once all read-only bind mounts are in place to discover the submounts under them in the new root, before it adds the write paths, and then individually remounts each with `MS_REMOUNT | MS_BIND | MS_RDONLY`. This closes the `MS_REC` propagation loophole regardless of kernel version or host configuration. Mountinfo fields are octal-unescaped (e.g. `\040` → space) before comparison so submounts whose paths contain whitespace are matched correctly.
 
 **Residual risk:** With `submountEnforce` off (the default), writable submounts under a read-only bind mount remain writable. When enabled, a race remains between the initial mount and the submount scan in which a process could rapidly create new submounts.
 

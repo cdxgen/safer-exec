@@ -82,6 +82,16 @@ func run(cfg config.ExecConfig) error {
 		warnf("allowExec is not enforced on OpenBSD, every program in a granted path can be started")
 	}
 
+	named := slices.DeleteFunc(slices.Clone(cfg.BlockExec), func(entry string) bool {
+		return entry == "" || entry == "*" || namesEngine(entry)
+	})
+	if len(named) > 0 && !slices.Contains(cfg.BlockExec, "*") {
+		if cfg.Strict {
+			return errors.New("blockExec can only be enforced for \"*\" on OpenBSD")
+		}
+		warnf("blockExec is only enforced for \"*\" on OpenBSD, these can start: %s", strings.Join(named, ", "))
+	}
+
 	// Apply resource limits via setrlimit
 	if err := setResourceLimitsOpenBSD(cfg); err != nil {
 		return fmt.Errorf("setting resource limits: %w", err)
@@ -116,9 +126,15 @@ func run(cfg config.ExecConfig) error {
 	}
 	promiseStr := strings.Join(promises, " ")
 
+	// The engine itself needs "exec" to start the command. The kernel aborts a
+	// command that starts a process or a program without the promise for it.
+	execPromises := strings.Join(slices.DeleteFunc(promises, func(promise string) bool {
+		return promise == "proc" && cfg.BlockFork || promise == "exec" && slices.Contains(cfg.BlockExec, "*")
+	}), " ")
+
 	// execve drops both pledge and unveil unless execpromises are set, and the
 	// command would run without any restriction.
-	if err := unix.Pledge(promiseStr, promiseStr); err != nil {
+	if err := unix.Pledge(promiseStr, execPromises); err != nil {
 		return fmt.Errorf("pledge(%s): %w", promiseStr, err)
 	}
 

@@ -25,24 +25,36 @@ func resolvePath(path string) string {
 	return filepath.Join(resolvePath(parent), filepath.Base(path))
 }
 
+// absolutePath returns path relative to the root directory.
+func absolutePath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return path
+}
+
 // linkFollower follows the links in the path grants of a run. A link that an
 // earlier run may have planted, because it lies in a writable grant, is followed
 // only into another grant.
 type linkFollower struct {
 	writeRoots         []string // where links may have been planted
+	granted            []string // those of them that this run may write to
+	plantable          []string // the others
 	readable, writable []string // where such a link may lead
 }
 
 // newLinkFollower returns the follower for the grants of cfg. Links may have been
 // planted in its writable grants and in the plantable directories.
 func newLinkFollower(cfg config.ExecConfig, plantable ...string) *linkFollower {
-	f := &linkFollower{writeRoots: append(slices.Clone(systemWritePaths), plantable...)}
+	f := &linkFollower{granted: slices.Clone(systemWritePaths), plantable: plantable}
 	for _, p := range cfg.WritePaths {
 		if p != "" {
+			p = absolutePath(p)
 			at := filepath.Join(resolvePath(filepath.Dir(p)), filepath.Base(p))
-			f.writeRoots = append(f.writeRoots, at, resolvePath(p))
+			f.granted = append(f.granted, at, resolvePath(p))
 		}
 	}
+	f.writeRoots = slices.Concat(f.granted, plantable)
 	roots := func(paths []string) []string {
 		var out []string
 		for _, p := range paths {
@@ -64,9 +76,7 @@ func newLinkFollower(cfg config.ExecConfig, plantable ...string) *linkFollower {
 // that may have been planted. A grant that is a link itself counts as one
 // wherever it lies.
 func (f *linkFollower) followGrant(p string) (real string, planted bool) {
-	if abs, err := filepath.Abs(p); err == nil {
-		p = abs
-	}
+	p = absolutePath(p)
 	if systemLinks[p] && !withinAny(filepath.Dir(p), f.writeRoots) {
 		return resolvePath(p), false
 	}
@@ -82,6 +92,12 @@ func (f *linkFollower) followGrant(p string) (real string, planted bool) {
 // follow resolves every link in p, and reports whether one of them lies in a
 // writable grant.
 func (f *linkFollower) follow(p string) (real string, planted bool) {
+	return followLinks(p, f.writeRoots)
+}
+
+// followLinks resolves every link in p, and reports whether one of them lies in
+// roots.
+func followLinks(p string, roots []string) (real string, within bool) {
 	current, rest, links := "/", filepath.Clean(p), 0
 	for rest != "" {
 		name, tail, _ := strings.Cut(strings.TrimLeft(rest, "/"), "/")
@@ -99,13 +115,13 @@ func (f *linkFollower) follow(p string) (real string, planted bool) {
 		if links++; links > 64 {
 			return p, true
 		}
-		planted = planted || withinAny(at, f.writeRoots)
+		within = within || withinAny(at, roots)
 		if filepath.IsAbs(target) {
 			current = "/"
 		}
 		rest = target + "/" + tail
 	}
-	return current, planted
+	return current, within
 }
 
 // withinAny reports whether path is one of roots or lies below one.
@@ -158,4 +174,11 @@ func dedupeStrings(in []string) []string {
 		}
 	}
 	return out
+}
+
+// namesEngine reports whether a blockExec entry names safer-exec itself. The
+// wrapper adds such entries to every run.
+func namesEngine(entry string) bool {
+	base := filepath.Base(entry)
+	return base == "safer-exec" || strings.HasPrefix(base, "safer-exec-rt")
 }

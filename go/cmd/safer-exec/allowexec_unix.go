@@ -10,12 +10,17 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
 )
 
 // systemProgramDirs are searched for a program name in addition to PATH.
 var systemProgramDirs = []string{"/bin", "/usr/bin", "/usr/local/bin"}
+
+// multiCallPrograms are single files that hold many commands and pick one by
+// the name of the link they are started through.
+var multiCallPrograms = []string{"busybox", "busybox.static", "toybox", "coreutils"}
 
 // maxInterpreterDepth bounds the chain of #! lines that is followed. The Linux
 // kernel gives up after five.
@@ -49,24 +54,37 @@ type programResolver struct {
 	links   *linkFollower
 	search  []string // directories a program name is looked up in
 	allowed allowedPrograms
+	refused []refusedInterpreter
+}
+
+// refusedInterpreter is an interpreter that a script in a writable path names.
+type refusedInterpreter struct {
+	script, name string
+	paths        []string // where the name was found
 }
 
 // resolveAllowExec returns the programs cfg allows: the command itself, every
 // allowExec entry that blockExec does not name, and the interpreters that the
-// #! lines of these programs ask for. A name stands for the programs of that
+// #! lines of these programs ask for. An earlier run may have written a script in
+// a writable path, so its #! line allows nothing outside the writable paths. A name stands for the programs of that
 // name in PATH and in the system's program directories.
 func resolveAllowExec(cfg config.ExecConfig, links *linkFollower) allowedPrograms {
 	r := newProgramResolver(cfg, links)
 	// The command may always start.
 	if command := r.command(); command != "" {
-		r.addFile(command, 0)
+		r.addFile(command, 0, true)
 	}
 	if hasWildcard(cfg.BlockExec) {
 		return r.allowed
 	}
 	for _, entry := range cfg.AllowExec {
-		if entry != "" && !r.add(entry, 0) {
+		if entry != "" && !r.add(entry) {
 			warnf("allowExec: no program %q was found, or blockExec blocks it; it cannot be started", entry)
+		}
+	}
+	for _, i := range r.refused {
+		if !slices.ContainsFunc(i.paths, r.isAllowed) {
+			warnf("allowExec: %s is in a writable path, and the program %q that it asks for is not. List %q as well to allow it.", i.script, i.name, i.name)
 		}
 	}
 	return r.allowed
@@ -84,6 +102,25 @@ func newProgramResolver(cfg config.ExecConfig, links *linkFollower) *programReso
 		}
 	}
 	return r
+}
+
+// lookupBlocked returns the paths that a blockExec entry stands for. A name is
+// looked up as for allowExec, and in the directories that allowExec lists.
+func (r *programResolver) lookupBlocked(entry string) []string {
+	if strings.Contains(entry, "/") {
+		return []string{r.absolute(entry)}
+	}
+	dirs := slices.Clone(r.search)
+	for _, allowed := range r.cfg.AllowExec {
+		if strings.Contains(allowed, "/") {
+			dirs = append(dirs, r.absolute(allowed))
+		}
+	}
+	var paths []string
+	for _, dir := range dirs {
+		paths = append(paths, filepath.Join(dir, entry))
+	}
+	return dedupeStrings(paths)
 }
 
 // command returns the real path of the command, found as the engine finds it.
@@ -112,40 +149,49 @@ func (r *programResolver) absolute(path string) string {
 
 // add allows the programs that a path or a name stands for, and reports whether
 // there are any.
-func (r *programResolver) add(entry string, depth int) bool {
+func (r *programResolver) add(entry string) bool {
 	if strings.Contains(entry, "/") {
-		return r.addPath(r.absolute(entry), depth)
+		return r.addPath(r.absolute(entry))
 	}
 	found := false
 	for _, dir := range r.search {
 		path := filepath.Join(dir, entry)
 		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
-			found = r.addPath(path, depth) || found
+			found = r.addPath(path) || found
 		}
 	}
 	return found
 }
 
 // allowedExecutable returns path and, where links lead somewhere else, its
-// resolved form. A link in a writable grant is followed only to a program that
-// is writable as well: an earlier run may have planted it to have another
-// program allowed. For any other such link the result is empty.
+// resolved form. A link that an earlier run may have planted, to have another
+// program allowed, is followed only to a program that the same run could have
+// written. For any other such link the result is empty.
 func (f *linkFollower) allowedExecutable(path string) []string {
 	real, planted := f.follow(path)
 	if real == filepath.Clean(path) {
 		return []string{path}
 	}
-	if planted && !withinAny(real, f.writeRoots) {
+	if planted && !withinAny(real, f.writableFrom(path)) {
 		warnf("allowed executable %s leads through a link in a writable path to %s; it is not followed. Pass the real path to allow it.", path, real)
 		return nil
 	}
 	return []string{path, real}
 }
 
+// writableFrom returns the directories that a run could write to when it could
+// write to the ones that path leads through.
+func (f *linkFollower) writableFrom(path string) []string {
+	if _, granted := followLinks(path, f.granted); granted || withinAny(path, f.granted) {
+		return f.writable
+	}
+	return slices.Concat(f.writable, f.plantable)
+}
+
 // addPath allows the program at path, or every program below it when it is a
 // directory. Seatbelt and Landlock both check the file that links lead to, so
 // that is the one listed.
-func (r *programResolver) addPath(path string, depth int) bool {
+func (r *programResolver) addPath(path string) bool {
 	forms := r.links.allowedExecutable(path)
 	if len(forms) == 0 || slices.ContainsFunc(forms, r.blocked) {
 		return false
@@ -161,7 +207,7 @@ func (r *programResolver) addPath(path string, depth int) bool {
 		}
 		return true
 	case info.Mode().IsRegular():
-		r.addFile(real, depth)
+		r.addFile(real, 0, false)
 		return true
 	}
 	return false
@@ -178,9 +224,18 @@ func (r *programResolver) blocked(path string) bool {
 	})
 }
 
-// addFile allows one file and what it needs to start.
-func (r *programResolver) addFile(path string, depth int) {
+// isAllowed reports whether path may start.
+func (r *programResolver) isAllowed(path string) bool {
+	return slices.Contains(r.allowed.files, path) || withinAny(path, r.allowed.dirs)
+}
+
+// addFile allows one file and what it needs to start. A trusted file is one that
+// the caller asked to run, and its #! line is followed wherever it leads.
+func (r *programResolver) addFile(path string, depth int, trusted bool) {
 	if slices.Contains(r.allowed.files, path) {
+		return
+	}
+	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() {
 		return
 	}
 	r.allowed.files = append(r.allowed.files, path)
@@ -188,15 +243,69 @@ func (r *programResolver) addFile(path string, depth int) {
 		return
 	}
 	for _, name := range append(interpreters(path), platformHelpers(path)...) {
-		r.add(name, depth+1)
+		r.addInterpreter(path, name, depth+1, trusted)
 	}
+}
+
+// addInterpreter allows the program that the file script names as the one that
+// runs it.
+func (r *programResolver) addInterpreter(script, name string, depth int, trusted bool) {
+	candidates := []string{name}
+	if !strings.Contains(name, "/") {
+		candidates = nil
+		for _, dir := range r.search {
+			candidates = append(candidates, filepath.Join(dir, name))
+		}
+	}
+	planted := !trusted && withinAny(script, r.links.writeRoots)
+	var refused []string
+	for _, path := range candidates {
+		forms := r.links.allowedExecutable(path)
+		if len(forms) == 0 || slices.ContainsFunc(forms, r.blocked) {
+			continue
+		}
+		real := forms[len(forms)-1]
+		info, err := os.Stat(real)
+		switch {
+		case err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0:
+		case planted && !withinAny(real, r.links.writableFrom(script)) && !harmlessInterpreter(path, real):
+			refused = append(refused, real)
+		default:
+			r.addFile(real, depth, trusted)
+		}
+	}
+	if len(refused) > 0 {
+		r.refused = append(r.refused, refusedInterpreter{script, name, refused})
+	}
+}
+
+// harmlessInterpreter reports whether any file may ask for the program at path,
+// with the real path real: env, which only starts other programs, and the
+// dynamic loader of the system. Where env is one command of a multi-call
+// program, it would allow the others too.
+func harmlessInterpreter(path, real string) bool {
+	return path == "/usr/bin/env" && filepath.Base(real) == "env" || isProgramLoader(path)
+}
+
+// openProgram opens the program at path for reading. It returns nil for anything
+// but a regular file: opening a named pipe would wait for a writer.
+func openProgram(path string) *os.File {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil
+	}
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		f.Close()
+		return nil
+	}
+	return f
 }
 
 // interpreters returns the programs that the #! line of a script names: the
 // interpreter and, when that is env, the program env starts.
 func interpreters(path string) []string {
-	f, err := os.Open(path)
-	if err != nil {
+	f := openProgram(path)
+	if f == nil {
 		return nil
 	}
 	defer f.Close()

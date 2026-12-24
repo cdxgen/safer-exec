@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"testing"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
@@ -67,6 +68,14 @@ func TestResolveAllowExec(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Files that an earlier run may have written.
+	write("work/script", "#!"+in("bin/runtime")+"\n")
+	write("work/unlock", "#!/\n")
+	write("work/chain", "#!"+in("work/local")+"\n")
+	if err := syscall.Mkfifo(in("work/pipe"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	for _, tc := range []struct {
 		name        string
 		allow       []string
@@ -90,14 +99,22 @@ func TestResolveAllowExec(t *testing.T) {
 		{name: "a planted link", allow: []string{in("work/planted")}},
 		{name: "a planted link to a directory", allow: []string{in("work/plantedbin/runtime")}},
 		{name: "a writable link to a writable program", allow: []string{in("work/near")}, files: []string{"work/local"}},
+		{name: "a writable script does not allow its interpreter", allow: []string{in("work/script")}, files: []string{"work/script"}},
+		{name: "a writable script with a listed interpreter", allow: []string{in("work/script"), "runtime"},
+			files: []string{"work/script", "bin/runtime"}},
+		{name: "a writable script with a writable interpreter", allow: []string{in("work/chain")}, files: []string{"work/chain", "work/local"}},
+		{name: "a directory as the interpreter", allow: []string{in("work/unlock")}, files: []string{"work/unlock"}},
+		{name: "a named pipe", allow: []string{in("work/pipe")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := resolveAllowExec(config.ExecConfig{
+			cfg := config.ExecConfig{
 				AllowExec:  tc.allow,
 				BlockExec:  tc.block,
 				WorkingDir: in("work"),
 				Env:        map[string]string{"PATH": in("bin") + ":relative"},
-			}, &linkFollower{writeRoots: []string{in("work")}})
+				WritePaths: []string{in("work")},
+			}
+			got := resolveAllowExec(cfg, newLinkFollower(cfg))
 			want := func(paths []string) []string {
 				var out []string
 				for _, p := range paths {
@@ -118,4 +135,51 @@ func TestResolveAllowExec(t *testing.T) {
 			t.Errorf("got %q, want %q", got.files, want)
 		}
 	})
+}
+
+// TestAllowedExecutable checks that a link is followed only to a program that
+// the run that may have planted the link could have written.
+func TestAllowedExecutable(t *testing.T) {
+	root := resolvePath(t.TempDir())
+	in := func(p string) string { return filepath.Join(root, p) }
+	for _, dir := range []string{"proj/nm", "bin"} {
+		if err := os.MkdirAll(in(dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, target := range map[string]string{
+		"proj/nm/deploy": "../deploy", "proj/tool": "deploy", "proj/bin": "../bin", "proj/nm/out": in("bin"),
+	} {
+		if err := os.Symlink(target, in(link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// nm/out is a grant that leads out of the grants, and is refused.
+	f := newLinkFollower(config.ExecConfig{WritePaths: []string{in("proj/nm"), in("proj/nm/out")}}, in("proj"))
+	for path, want := range map[string]bool{
+		"proj/tool":      true,  // a link in the working directory to a file there
+		"proj/nm/deploy": false, // a link in a writable grant to a file outside it
+		"proj/bin/x":     false,
+		"proj/nm/out/x":  false,
+		"bin/x":          true,
+	} {
+		if got := f.allowedExecutable(in(path)); (len(got) > 0) != want {
+			t.Errorf("%s: %q", path, got)
+		}
+	}
+}
+
+func TestRelativeGrants(t *testing.T) {
+	root := resolvePath(t.TempDir())
+	t.Chdir(root)
+	if err := os.MkdirAll("out", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../victim", "out/build"); err != nil {
+		t.Fatal(err)
+	}
+	f := newLinkFollower(config.ExecConfig{WritePaths: []string{"out"}})
+	if real, ok := f.check("write path", "out/build/cache", f.writable); ok {
+		t.Errorf("a planted link was followed to %s", real)
+	}
 }

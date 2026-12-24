@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1007,15 +1008,21 @@ func writeExecDeny(sb *strings.Builder, path, resolvedCmd string) {
 	}
 }
 
-// writeNamedExecDeny blocks a blockExec entry: a path, or a name looked up in
-// the system's program directories.
-func writeNamedExecDeny(sb *strings.Builder, item, resolvedCmd string) {
-	if filepath.IsAbs(item) {
-		writeExecDeny(sb, item, resolvedCmd)
-		return
-	}
-	for _, dir := range systemProgramDirs {
-		writeExecDeny(sb, filepath.Join(dir, item), resolvedCmd)
+// writeBlockExec blocks the programs that the blockExec entries of cfg stand for.
+func writeBlockExec(sb *strings.Builder, cfg config.ExecConfig, resolvedCmd string) {
+	resolver := newProgramResolver(cfg, nil)
+	for _, entry := range cfg.BlockExec {
+		if entry == "" {
+			continue
+		}
+		for _, path := range resolver.lookupBlocked(entry) {
+			real := resolvePath(path)
+			if real != path && slices.Contains(multiCallPrograms, filepath.Base(real)) {
+				warnf("blockExec: %s shares its file with other commands and can still be started", path)
+				continue
+			}
+			writeExecDeny(sb, path, resolvedCmd)
+		}
 	}
 }
 
@@ -1134,9 +1141,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 			}
 		} else {
 			sb.WriteString("(allow process-exec)\n")
-			for _, item := range cfg.BlockExec {
-				writeNamedExecDeny(&sb, item, resolvedCmd)
-			}
+			writeBlockExec(&sb, cfg, resolvedCmd)
 		}
 	} else if allowExecActive(cfg) {
 		// Only the command, the programs allowExec names and the interpreters
@@ -1148,9 +1153,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 		for _, p := range allowed.dirs {
 			sb.WriteString(fmt.Sprintf("(allow process-exec (subpath %q))\n", p))
 		}
-		for _, item := range cfg.BlockExec {
-			writeNamedExecDeny(&sb, item, resolvedCmd)
-		}
+		writeBlockExec(&sb, cfg, resolvedCmd)
 	} else {
 		sb.WriteString("(allow process-exec)\n")
 	}
