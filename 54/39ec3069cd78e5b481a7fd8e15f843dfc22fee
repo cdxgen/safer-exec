@@ -1,0 +1,29 @@
+AGENTS.md
+  s_9788a004718a02::t_fe3a8db4ec2a01 407,415-423,460-463
+docs/crypto-tracing.md
+  s_9788a004718a02::t_fe3a8db4ec2a01 3,28-30,34,36,65-67
+USE-CASES.md
+  s_9788a004718a02::t_fe3a8db4ec2a01 351,361-362,517,519
+README.md
+  s_9788a004718a02::t_fe3a8db4ec2a01 426,486,1279,1295,1297,1299,1301,1303,1313,1332
+THREAT-MODEL.md
+  s_9788a004718a02::t_fe3a8db4ec2a01 111,367
+COMPARISON-ENCLAVE.md
+  s_9788a004718a02::t_fe3a8db4ec2a01 148
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5439ec3069cd78e5b481a7fd8e15f843dfc22fee",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
