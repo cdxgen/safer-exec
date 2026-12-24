@@ -164,7 +164,7 @@ Seatbelt profiles start with `(deny default)` then add allow rules. The profile 
 **How isolation works:**
 
 - **Linux:** A tmpfs root is mounted. Read paths are bind-mounted read-only. Write paths are bind-mounted read-write. The process only sees mounted paths plus `/proc` and `/sys`.
-- **macOS:** The Seatbelt profile starts from `(deny default)` plus the imported `system.sb`, then adds per-path subpath rules for standard system directories, the working directory, temporary directories and any explicitly configured paths. It contains no blanket `file-read*` or `file-write*` allows.
+- **macOS:** The Seatbelt profile starts from `(deny default)` plus the imported `system.sb`, then adds per-path subpath rules for standard system directories, the working directory, temporary directories and any explicitly configured paths, with links in the configured paths and in blocked executables followed to the real path. A configured path that is a link, or that leads through a link inside a writable path, is followed only into another configured path, so that a link planted by one run cannot widen the grants of the next. It contains no blanket `file-read*` or `file-write*` allows.
 - **Windows:** The BaseContainer sees only granted paths plus the read-only `%SystemRoot%`; everything else, including Program Files and the user profile, is invisible. See §3.18.
 
 **Mitigation:** By default, `safer-exec` avoids blanket allows and instead restricts macOS file operations to a standard minimal set. When no custom paths are specified, the sandbox profile generates rules allowing reading of standard system directories and the working directory, and restricts write access exclusively to temporary directories (e.g. `/tmp`, `/private/tmp`). If explicit read/write paths are supplied, only those paths (plus system directories) are permitted.
@@ -213,7 +213,7 @@ an attacker server over 443). When host-pinning is requested:
 
 **How isolation works:**
 
-- **Linux:** cgroup v2 enforces `memory.max`, `cpu.max`, and `pids.max`.
+- **Linux:** cgroup v2 enforces `memory.max` (with swap disabled for the command), `cpu.max`, and `pids.max`. Where the engine cannot create or join a cgroup with these controllers, it warns and runs the command without the limits; `strict` refuses the run when the cgroup itself is unavailable.
 - **macOS:** RLIMIT quotas enforce `RLIMIT_AS` (address space), `RLIMIT_CPU` (CPU seconds), and `RLIMIT_NPROC` (process count).
 - **Windows:** A job object around the launcher enforces job-wide committed memory, a CPU-rate hard cap and the active-process count; see §3.18.
 
@@ -457,7 +457,8 @@ privileged caches.
 
 - **Linux with strace:** Traces openat, open, readlink, connect, sendto, recvfrom, stat variants, and access. Parses the output to extract file paths and network connections.
 - **Linux without strace:** Takes pre/post filesystem snapshots and scans /proc/net/tcp for network connections.
-- **macOS:** Uses Seatbelt trace rules to log file reads, file writes, network outbound, and process exec to a trace file.
+- **macOS:** Uses Seatbelt trace rules to log file reads, file writes, network outbound, and process exec to a trace file. macOS 15 writes no such trace, so the policy names no files.
+- **With `proxyEgress` (Linux and macOS):** The run goes through the recording egress proxy. It refuses loopback, link-local (cloud metadata) and multicast destinations, but the command is not confined to it and can connect directly.
 - **Windows:** Runs contained with MXC denial capture and a recording egress proxy. The proxy refuses loopback, link-local (cloud metadata) and multicast destinations. The learned policy drops paths spelled through aliases (UNC, 8.3 names, trailing dots, streams), drive roots, the profile and its AppData roots, Program Files, ProgramData, `%SystemRoot%`, the engine's own directories, and write access to persistence locations. One-off consent such as `windowsAllowDaclMutation` is never copied into the learned policy.
 
 **Residual risk:** Review learned policies before enforcing them; they record what the command attempted, not what it needs. The strace-based learner may miss indirect file accesses (e.g., files accessed through memory-mapped I/O). The basic learner only captures network connections active at the moment of the /proc/net/tcp scan, missing transient connections.

@@ -35,6 +35,8 @@ Several properties of this text are worth reading closely.
 
 **Deny default is the base.** An operation with no matching allow rule fails. The profile never contains a blanket file or network allow; every readable path appears as its own subpath rule, which is what makes `readPaths` per-path rather than advisory.
 
+**Links are followed in grants.** Seatbelt compares a rule with the real path of a file and does not resolve links in the rule. The engine therefore adds the real path of every path you grant and of every executable in `blockExec` and `allowExec`, so a grant through a link works and a blocked program cannot be started through one. There are two exceptions, because an earlier run may have planted a link to widen the grants of the next one. A grant that is a link itself, or that leads through a link inside a writable path, is followed only into another granted path, and a writable grant only into a writable one. An executable in `allowExec` is not followed through a link inside a writable path. The engine warns about each link that it does not follow; pass the real path to allow it. The default temporary directory is not resolved: `$TMPDIR` lies below `/var`, a link to `/private/var`, and is writable only when it is granted.
+
 **The engine denies itself.** The resolved binary path, plus any `safer-exec-rt` found on PATH, is denied for exec, so a sandboxed process cannot start a second engine with a different configuration. The same self-blocking happens on Linux through the block list.
 
 **Metadata travels with subpaths.** For each granted directory the profile adds `file-read-metadata` rules for the parent chain (`/`, `/private`, `/private/tmp`), because path resolution fails without the ability to stat the ancestors. Hidden files are denied by regex (`/\.[^/]+`) unless `allowHidden` is set, so a broad `/tmp` grant still hides dotfiles.
@@ -57,7 +59,7 @@ With `--audit` the engine collects Seatbelt denial reports from the unified log:
 
 ## Learning mode
 
-Learning runs the target under a permissive profile whose interesting rules are `(trace file-read*)`, `(trace file-write*)`, `(trace network-outbound)` and `(trace process-exec)`. Every traced operation lands in the unified log, where the trace parser extracts paths, `IP:PORT` targets from `network-outbound to "..."` lines, and bind targets into listen permissions, then synthesizes the policy. The hardening flags of the learning run (dieWithParent, setUpDev and peers) are preserved into the learned policy so a learn-then-enforce transition does not silently drop them.
+Learning runs the target under a permissive profile whose interesting rules are `(trace file-read*)`, `(trace file-write*)`, `(trace network-outbound)` and `(trace process-exec)`. The trace parser extracts paths, `IP:PORT` targets from `network-outbound to "..."` lines, and bind targets into listen permissions, then synthesizes the policy. macOS 15 writes no trace for these rules, so the learned policy names no files. With `--proxy-egress` the recording proxy supplies the hosts and ports. The hardening flags of the learning run (dieWithParent, setUpDev and peers) are preserved into the learned policy so a learn-then-enforce transition does not silently drop them.
 
 ## What macOS cannot express
 

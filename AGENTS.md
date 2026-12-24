@@ -457,13 +457,23 @@ timeout, and root resolution of observed chains runs in that post-run step
 1. Modify/add probes in `go/internal/httptrace/bpf/ssl_trace.c`. When capturing parameters, avoid reading registers directly in exit `uretprobe` return handlers (which is blocked by the verifier on stripped/older runner kernels). Instead, implement a dual hook:
    - Save function parameters in a BPF hash map keyed by `tgid_tid` (`bpf_get_current_pid_tgid()`) during the entry `uprobe`.
    - Retrieve the arguments from the map and read the return value (`PT_REGS_RC(ctx)`) during the exit `uretprobe`.
-2. Attach it under `EnableCryptoTracing()` or `AttachStaticOpenSSL()`.
+   - Add the stack pointer to the key when calls can be nested in a thread, as the writes of TLS inside TLS are (`write_enter`).
+   - Record what a call did, not that it was made: a write on a non-blocking connection is repeated until it succeeds. Never put a `uretprobe` on a Go function, as it breaks Go's movable stacks.
+2. Add it to the probe lists in `httptrace_linux.go`: `attachLibraryProbes()` and `EnableCryptoTracing()` attach them to the libraries, and `attachProgram()` to a program that contains its TLS library. The programs that the command starts are found by `followExecs()`; what it does has to be quick, because the program is already running.
 3. Give a new event its own `kind` in `struct cipher_event` and handle it in `handleCipherEvent()`. Both ring buffers are small and shared: do not send an event per call of a function that programs call in a loop; count in a map instead.
 4. Return early from entry programs for untraced processes: the probes fire for every process on the host.
 5. Use raw tracepoints, not `link.Tracepoint`: the latter needs tracefs, which most containers do not mount, and a program that bypasses libc, such as a Go binary, is then missed.
-6. Check the change with the kernels, privileges and programs that users have, not only as root on the newest kernel. Verifiers as old as 5.15's reject bounds that newer ones accept (see `cap_size`). Run `SAFER_EXEC_TEST_EBPF=1` with the capabilities CI sets with `setcap`, in a container without tracefs, and trace a Go, a Java and a GnuTLS client as well as an OpenSSL one: each reads its handshake differently.
-7. Never let a probe fail in silence. If a report can lack something, the engine has to warn about it.
-8. Rebuild BPF objects: run `cd go/internal/httptrace/bpf && bash compile.sh` to compile BPF bytecode targeting multiple architectures inside Docker containers. Because the Docker mount points to the host directory, make sure you compile BPF changes locally without container virtualization directory translation issues, and stage the updated `.o` binary objects (`ssl_trace_linux_amd64.o` and `ssl_trace_linux_arm64.o`) into git.
+6. Check the change with the kernels, privileges and programs that users have, not only as root on the newest kernel. Verifiers as old as 5.15's reject bounds that newer ones accept (see `cap_size`). Run `SAFER_EXEC_TEST_EBPF=1` with the capabilities CI sets with `setcap`, in a container without tracefs, and trace a Go, a Java and a GnuTLS client as well as an OpenSSL one, both as the command and started by a shell: each reads its handshake differently. Compare the number of requests with what the client sent. `go test` strips the programs it runs, so a test client built by it has no symbol table.
+7. The engine reads the executables that the command starts, and the command decides what is in them. Read them only through `newProgramSymbols()`, which limits every size; `debug/elf`, `debug/gosym` and `link.OpenExecutable` do not (see `openExecutable()`). Run `FuzzProgramSymbols` after a change to the parser.
+8. Never let a probe fail in silence. If a report can lack something, the engine has to warn about it.
+9. Rebuild BPF objects: run `cd go/internal/httptrace/bpf && bash compile.sh` to compile BPF bytecode targeting multiple architectures inside Docker containers. Because the Docker mount points to the host directory, make sure you compile BPF changes locally without container virtualization directory translation issues, and stage the updated `.o` binary objects (`ssl_trace_linux_amd64.o` and `ssl_trace_linux_arm64.o`) into git.
+
+**Lessons from the platforms:**
+
+- Seatbelt compares rules with the real path of a file and never resolves links in a rule. Pass every path in a rule that denies through `resolvePath`/`withResolved` in `engine_darwin.go`, and every path in a rule that allows through `linkFollower`: an earlier run can plant a link in any directory it may write to, also in the middle of a path. `darwinLinkFollower` in `npm/src/visibility.js` mirrors it and has to change with it.
+- MXC's denial report merges entries of all processes and adds the write check of every program start. Decide with the counts in the verbose report (`ReadWriteChecks`), not with the file name alone.
+- A learning run must not learn the engine's own footprint: `learner.UseProxy` leaves out the egress proxy's port and variables.
+- In cgroupfs, writing a file that does not exist fails with "permission denied", not "not found". A cgroup limit needs its controller enabled in the parent, and `memory.max` does not cover swap. Check that a limit stops a command, not that it was written.
 
 ### Debugging Sandbox Issues
 
