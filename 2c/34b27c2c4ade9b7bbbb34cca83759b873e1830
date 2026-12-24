@@ -1,0 +1,75 @@
+README.md
+  s_99149a04ea4a5d::t_b7c5cf68780406 467,569-570,627-651
+SKILL.md
+  s_99149a04ea4a5d::t_5258421e7e19ac 32
+THREAT-MODEL.md
+  s_99149a04ea4a5d::t_ad1cb7a9010633 714-723
+docs/observability.md
+  s_99149a04ea4a5d::t_7b664e2a7c8144 31-34
+docs/platform-linux.md
+  s_99149a04ea4a5d::t_22de586716ed77 75-78
+docs/platform-macos.md
+  s_99149a04ea4a5d::t_ffb18d5bf8afa1 80-81
+docs/platform-windows.md
+  s_99149a04ea4a5d::t_9532b5f1b7c989 56-59
+go/cmd/safer-exec/denials.go
+  s_0006fa0aacffc5::t_e61cfb128e9ee7 1-116
+go/cmd/safer-exec/denials_darwin.go
+  s_99149a04ea4a5d::t_d98c900624abb9 1-6
+go/cmd/safer-exec/denials_linux.go
+  s_99149a04ea4a5d::t_0a421069e6fe81 1-6
+go/cmd/safer-exec/denials_openbsd.go
+  s_99149a04ea4a5d::t_c1fc9b07fd69a3 1-6
+go/cmd/safer-exec/denials_seatbelt_darwin.go
+  s_99149a04ea4a5d::t_f78713b0308191 1-146
+go/cmd/safer-exec/denials_seatbelt_darwin_test.go
+  s_99149a04ea4a5d::t_3f0402ccbc09c6 1-72
+go/cmd/safer-exec/denials_test.go
+  s_0006fa0aacffc5::t_850dd4182634d0 1-56
+go/cmd/safer-exec/denials_windows.go
+  s_99149a04ea4a5d::t_0b8a4a2a86d097 1-6
+go/cmd/safer-exec/engine_darwin.go
+  s_99149a04ea4a5d::t_d3ae711455b55f 189-194,267-269
+go/cmd/safer-exec/engine_windows.go
+  s_99149a04ea4a5d::t_0b57d474c07b68 369,619,837-857,872,883,888,893-899
+go/cmd/safer-exec/main.go
+  s_99149a04ea4a5d::t_8d16fa1e762952 166
+go/cmd/safer-exec/proxy.go
+  s_99149a04ea4a5d::t_f31e5372b10d3e 753,755-757
+go/internal/config/config.go
+  s_99149a04ea4a5d::t_255e0b07ce57ba 69-71,807-843
+go/internal/mxc/denials.go
+  s_99149a04ea4a5d::t_35d5cf7aaea5a6 201-202,243,258
+npm/src/cli.js
+  s_99149a04ea4a5d::t_13e66f804dbca9 144-145,382-387,786-788,1351,1401-1402,1430-1460
+npm/src/denials.test.js
+  s_0006fa0aacffc5::t_6fdd95a1047e4f 1-89
+npm/src/index.js
+  s_99149a04ea4a5d::t_15c49e4aef7218 255,375,1460-1479,2689
+npm/src/runner.js
+  s_99149a04ea4a5d::t_c53b2e67abd491 313,316,318,398-418,649,936
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2c34b27c2c4ade9b7bbbb34cca83759b873e1830",
+  "prompts": {},
+  "sessions": {
+    "s_0006fa0aacffc5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d3c4075b-78ba-4fe0-9c8d-5a3ae8ca2085",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    },
+    "s_99149a04ea4a5d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bfd92bf7-6870-4f5d-9af3-4a95fa8b58c7",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
