@@ -257,13 +257,10 @@ func TestRun_ReadFile(t *testing.T) {
 }
 
 func TestRun_ReadMultipleFiles(t *testing.T) {
-	cfg := config.ExecConfig{
-		Cmd:  "sh",
-		Args: []string{"-c", "cat /etc/hosts /etc/protocols | wc -l"},
-	}
-	out := captureRun(t, cfg)
-	if strings.TrimSpace(out) == "0" || strings.TrimSpace(out) == "" {
-		t.Error("should read multiple files")
+	files := []string{"/etc/hosts", "/etc/protocols"}
+	want := contentOf(t, files...)
+	if out := captureRun(t, config.ExecConfig{Cmd: "cat", Args: files}); out != want {
+		t.Errorf("got %d bytes, want the %d of both files", len(out), len(want))
 	}
 }
 
