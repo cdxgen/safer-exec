@@ -1,0 +1,22 @@
+npm/src/next-improvements.test.js
+  s_9788a004718a02::t_405138a7a6ec17 523-527
+  s_9788a004718a02::t_14a77c67e6109c 12
+go/cmd/safer-exec/detect_linux_test.go
+  s_9788a004718a02::t_405138a7a6ec17 146-147
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6ce826dccbd48407297a898150b2f543b40c2968",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
