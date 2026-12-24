@@ -2397,6 +2397,22 @@ export class SaferExec extends EventEmitter {
       }
     }
 
+    // The OpenBSD engine grants the libraries and the few files of /etc itself,
+    // but no programs.
+    if (process.platform === 'openbsd') {
+      const essentialOpenbsdPaths = [
+        '/bin', '/sbin', '/usr/bin', '/usr/sbin', '/usr/local/bin',
+        // Programs, modules and data that installed packages load.
+        '/usr/libdata', '/usr/local/libdata', '/usr/local/libexec', '/usr/local/share',
+        '/dev/null', '/dev/zero', '/dev/random', '/dev/urandom'
+      ];
+      for (const p of essentialOpenbsdPaths) {
+        if (!effectiveReadPaths.includes(p)) {
+          effectiveReadPaths.push(p);
+        }
+      }
+    }
+
     // Always ensure the Node.js runtime directories (raw and resolved realpath) are readable
     // to allow executing Node.js under the sandbox.
     try {

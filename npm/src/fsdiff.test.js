@@ -45,7 +45,9 @@ function cleanupTestDir(dir) {
   }
 }
 
-describe('Filesystem Diffing (enableDiff)', () => {
+const skip = process.platform === 'openbsd' && 'the OpenBSD engine does not report a filesystem diff';
+
+describe('Filesystem Diffing (enableDiff)', { skip }, () => {
   let testDir;
 
   describe('Added files', () => {

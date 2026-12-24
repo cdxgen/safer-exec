@@ -147,7 +147,7 @@ describe('timeout', { skip: !posix }, () => {
     strict.equal(result.exitCode, 124);
   });
 
-  it('asks the engine to stop before killing it', { skip: !['linux', 'darwin'].includes(process.platform) }, async () => {
+  it('asks the engine to stop before killing it', { skip: !['linux', 'darwin', 'openbsd'].includes(process.platform) }, async () => {
     const engine = join(dir, 'stops.mjs');
     writeFileSync(engine, `#!${process.execPath}
 process.on('SIGTERM', () => { process.stdout.write('cleaned up\\n'); process.exit(143); });

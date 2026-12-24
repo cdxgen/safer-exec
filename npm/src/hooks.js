@@ -343,7 +343,9 @@ export function buildWrapCommand(command, opts = {}) {
   parts.push(`--env=${shQuote(`SAFER_EXEC_WRAPPED_CMD=${b64}`)}`);
   // Decode inside the sandbox — the eval payload is a fixed literal and the
   // transported command never touches the outer quoting layer
-  parts.push('--', shQuote(shellForWrap()), '-c', `'eval "$(printf %s "$SAFER_EXEC_WRAPPED_CMD" | base64 -d)"'`);
+  // OpenBSD has no base64 command.
+  const decode = process.platform === 'openbsd' ? 'b64decode -r' : 'base64 -d';
+  parts.push('--', shQuote(shellForWrap()), '-c', `'eval "$(printf %s "$SAFER_EXEC_WRAPPED_CMD" | ${decode})"'`);
   return parts.join(' ');
 }
 

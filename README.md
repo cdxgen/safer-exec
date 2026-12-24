@@ -832,13 +832,15 @@ A command that is killed at its memory limit ends with exit code 137, and the en
 
 ## Process lifetime
 
-At the timeout the Node wrapper kills the engine and its process group (a Linux engine with `dieWithParent` is first asked to stop, so that it cleans up), and the sandboxed command dies with them, even one that started a session of its own. In full isolation every process the command started dies too. In reduced isolation there is no PID namespace: with `dieWithParent` a supervisor outside the group finds and kills all of them (not when `newSession` is off and the engine has a controlling terminal, where it has to stay in the group), and without it processes the command started can stay behind. The run then still returns, without their remaining output.
+At the timeout the Node wrapper kills the engine and its process group (a Linux, macOS or OpenBSD engine with `dieWithParent` is first asked to stop, so that it cleans up), and the sandboxed command dies with them, even one that started a session of its own. In full isolation every process the command started dies too. In reduced isolation there is no PID namespace: with `dieWithParent` a supervisor outside the group finds and kills all of them (not when `newSession` is off and the engine has a controlling terminal, where it has to stay in the group), and without it processes the command started can stay behind. The run then still returns, without their remaining output.
 
 With `dieWithParent`, the default in the library and the CLI, a run also ends with the process that started it. When Node.js exits, the wrapper ends the runs that are still active, on every POSIX platform. The library installs no signal handlers, so an application that a signal can end should handle it and call `process.exit()`; the CLI does this for SIGINT, SIGTERM and SIGHUP and exits with 128 plus the signal number.
 
 On Linux the engine does not depend on the wrapper for this. It asks the kernel for SIGTERM when its parent dies, and on SIGTERM, SIGINT or SIGHUP it stops the sandbox, does its usual cleanup and exits with 128 plus the signal number (a signal that the caller ignores, as under `nohup`, stays ignored). When the engine is killed with SIGKILL, the supervisor of the command kills it. Learning mode and dry runs are stopped in the same way.
 
 On macOS the engine enforces the timeout itself, and exits with 124 after it has killed the command and the processes it started. With `dieWithParent` it does the same on SIGTERM, SIGINT and SIGHUP and within half a second of the death of its parent, and exits with 128 plus the signal number. Nothing stops the command there when the engine itself is killed with SIGKILL.
+
+The OpenBSD engine does as the macOS engine does, and also stops on SIGQUIT. It has no way to follow a process that started a process group of its own and lost its parent (see [docs/platform-openbsd.md](docs/platform-openbsd.md#timeout-and-lifetime)).
 
 With `dieWithParent: false` (`--no-die-with-parent`) the command outlives the engine and the Node.js process. The timeout still applies while they live.
 
@@ -1907,7 +1909,7 @@ Policy files can extend built-in policies using the `extends` field. The base po
 | OpenBSD  | `unveil(2)` + `pledge(2)`                | Experimental |
 | Windows  | MXC process container + job objects      | Preview      |
 
-OpenBSD restricts paths, cuts the network with `disableNetwork`, limits memory and processes, blocks fork and `blockExec("*")`, and enforces the timeout. It cannot restrict hosts or ports and observes nothing, so such options, `allowHosts` among them, give a warning and fail a strict run. See [docs/platform-openbsd.md](docs/platform-openbsd.md).
+OpenBSD restricts paths, cuts the network with `disableNetwork`, limits memory and processes, blocks fork and `blockExec("*")`, enforces the timeout and ends the run with its caller under `dieWithParent`. It cannot restrict hosts or ports and observes nothing, so such options, `allowHosts` among them, give a warning and fail a strict run. See [docs/platform-openbsd.md](docs/platform-openbsd.md).
 
 ## Development
 

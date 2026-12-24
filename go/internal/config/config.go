@@ -444,8 +444,8 @@ type ExecConfig struct {
 	// DieWithParent, when true, kills the sandbox when the engine dies, and has
 	// the engine stop it and clean up on SIGTERM, SIGINT, SIGHUP and the death
 	// of its own parent. Prevents orphaned sandbox processes in CI/CD
-	// environments. On macOS nothing remains to kill the sandbox when the engine
-	// itself is killed with SIGKILL. Linux and macOS.
+	// environments. On macOS and OpenBSD nothing remains to kill the sandbox when
+	// the engine itself is killed with SIGKILL. Linux, macOS and OpenBSD.
 	DieWithParent bool `json:"dieWithParent,omitempty"`
 
 	// NewSession, when true, calls setsid() to disconnect the sandboxed process

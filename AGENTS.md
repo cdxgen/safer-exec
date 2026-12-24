@@ -51,6 +51,7 @@ go/                           — Go engine (platform-specific sandboxing)
     pidns_linux.go            (Linux) --spawn-init, the supervisor of the command (PID namespace, exit code, killing descendants)
     lifetime_linux.go         (Linux) dieWithParent: stops a run on signals and when the engine or its parent dies
     engine_openbsd.go         — OpenBSD: unveil(2) + pledge(2) engine
+    supervise_openbsd.go      — OpenBSD: timeout, dieWithParent and stream relay in a parent process
     engine_windows.go         — Windows: MXC ProcessContainer (wxc-exec.exe) + job objects
     allowexec_unix.go         — allowExec: names, paths and #! interpreters to program files (Linux, macOS);
                                 allowexec_linux.go holds the Landlock ruleset, allowexec_darwin.go the
@@ -483,6 +484,7 @@ timeout, and root resolution of observed chains runs in that post-run step
 
 - Seatbelt compares rules with the real path of a file and never resolves links in a rule. Pass every path in a rule that denies through `resolvePath`/`withResolved`, and every path in a rule that allows through `linkFollower` in `links.go`: an earlier run can plant a link in any directory it may write to, also in the middle of a path. `linkFollower` in `npm/src/visibility.js` mirrors it and has to change with it.
 - Landlock, `mount` and unveil follow the links in the path they are given, so on Linux and OpenBSD too no grant may reach them before `checkGrants`. An `Lstat` of the path only sees a link in its last component.
+- On OpenBSD, a program that asks about a socket it holds is killed without the `inet` or `unix` promise, and Node.js callers pass sockets as standard streams. Do not add `unix`: the parent engine relays the streams through pipes instead.
 - On OpenBSD, `execve` drops pledge and unveil unless execpromises are set. Test a restriction from inside the command, in a process of its own (`runEngine` in `engine_openbsd_test.go`): a call that succeeds in the engine proves nothing about the command.
 - MXC's denial report merges entries of all processes and adds the write check of every program start. Decide with the counts in the verbose report (`ReadWriteChecks`), not with the file name alone.
 - A learning run must not learn the engine's own footprint: `learner.UseProxy` leaves out the egress proxy's port and variables.
