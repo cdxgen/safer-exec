@@ -657,7 +657,7 @@ On macOS and OpenBSD every run can read and write the host's `/tmp` without aski
 safer-exec --no-default-tmp --read-path=/tmp/checkout -- ./analyze /tmp/checkout
 ```
 
-On macOS the command then gets `TMPDIR` pointing to a new directory of its own, which only this run is granted and which is removed when the run ends, after a timeout or a signal too. A `TMPDIR` that you set with `env` and that lies in a write path stays. A program that ignores `TMPDIR` has nowhere temporary to write: Java takes `java.io.tmpdir` from elsewhere, so pass `-Djava.io.tmpdir="$TMPDIR"`, and write paths you list yourself keep working. Reading under `/private/var`, where macOS keeps per-user temporary files, is part of the system read paths and stays. OpenBSD creates no directory, so set `TMPDIR` to a write path there.
+On macOS the command then gets `TMPDIR` pointing to a new directory of its own, which only this run is granted and which is removed when the run ends, after a timeout or a signal too. A `TMPDIR` that you set with `env` and that lies in a write path stays. A program that ignores `TMPDIR` has nowhere temporary to write: Java takes `java.io.tmpdir` from elsewhere, so pass `-Djava.io.tmpdir="$TMPDIR"`, and write paths you list yourself keep working. The folders where macOS keeps the temporary files of every program of the user, `/private/var/folders` and `/private/var/tmp`, cannot be read either, except for what you grant there. OpenBSD creates no directory, so set `TMPDIR` to a write path there.
 
 Linux has no default grant: the command sees the temporary directories only through your read and write paths, and `privateTmp` gives it fresh ones. Windows containers get a temporary directory of their own. The option changes nothing on either.
 

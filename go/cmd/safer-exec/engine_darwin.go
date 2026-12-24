@@ -895,7 +895,7 @@ func buildLearnProfile(cfg config.ExecConfig, tracePath string) string {
 	sb.WriteString("(allow network-outbound)\n")
 	sb.WriteString("(allow process-exec)\n")
 	sb.WriteString("(allow process-fork)\n")
-	sb.WriteString("(allow signal)\n")
+	sb.WriteString(processRules)
 	sb.WriteString("(allow file-read-metadata)\n")
 	sb.WriteString("(allow user-preference-read)\n")
 	sb.WriteString(graalVMSignalRule)
@@ -1242,6 +1242,18 @@ func seatbeltListenAddress(entry string) (address string, exact bool) {
 // shared by all processes of the host, so no other name is allowed.
 const graalVMSignalRule = `(allow ipc-posix-sem (ipc-posix-name-regex #"^/cSunMiscSignal-[0-9]+$"))` + "\n"
 
+// processRules keep a command to the processes of its own sandbox: it can signal
+// them and see their details, and no other process. A process can otherwise read
+// the arguments and the environment of every process of the same user, with the
+// API keys in it, through the sysctl kern.procargs2. The kernel lets that read
+// pass while either process-info or the sysctl is allowed, so both are denied.
+// "target others" would not do: it leaves out the process group of the command, in
+// which the engine itself can be.
+const processRules = "(allow signal (target same-sandbox))\n" +
+	"(deny process-info*)\n" +
+	"(allow process-info* (target same-sandbox))\n" +
+	"(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))\n"
+
 // buildSeatbeltProfile generates a macOS Seatbelt profile from the config.
 // proxyPort is the loopback port of the egress proxy when ProxyEgress is
 // active, 0 otherwise.
@@ -1251,7 +1263,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 	sb.WriteString("(version 1)\n")
 	sb.WriteString("(deny default)\n")
 	sb.WriteString("(import \"system.sb\")\n")
-	sb.WriteString("(allow signal)\n")
+	sb.WriteString(processRules)
 
 	// Trust and network-configuration services. TLS stacks that use the
 	// Security framework instead of reading certificate files directly
@@ -1374,6 +1386,13 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 			continue
 		}
 		sb.WriteString(fmt.Sprintf("(allow file-read* (subpath %q))\n", p))
+	}
+
+	// The temporary folders of all programs of the user lie below /private/var.
+	// The grants that follow open what the run may use there.
+	if cfg.NoDefaultTmp {
+		sb.WriteString("(deny file-read* (subpath \"/private/var/folders\"))\n")
+		sb.WriteString("(deny file-read* (subpath \"/private/var/tmp\"))\n")
 	}
 
 	// Explicitly block crypto libraries if BlockCrypto is true
