@@ -1379,6 +1379,8 @@ func runInitReduced(cfg config.ExecConfig) error {
 	// extraction target (used later in prepareExecEnv) is an allowed write path.
 	defer provisionAuditHelperDir(&cfg)()
 
+	cfg = resolvedGrants(cfg)
+
 	// Landlock restrict_self requires no_new_privs when the process is
 	// unprivileged (reduced-isolation mode has no user namespace / CAP_SYS_ADMIN),
 	// so it must be set before any Landlock call rather than later in applySeccomp.
@@ -1553,6 +1555,7 @@ func runInit(cfg config.ExecConfig) error {
 		defer cleanupCgroupV1(v1Paths)
 	}
 
+	cfg, _ = checkGrants(cfg)
 	if cfg.EnableDiff {
 		if err := setupFilesystemDiff(cfg); err != nil {
 			return fmt.Errorf("setting up filesystem diff: %w", err)
@@ -2288,6 +2291,9 @@ func cleanupCgroupV1(paths []string) {
 	}
 }
 
+// setupFilesystem mounts the grants of cfg, which has to come from checkGrants,
+// in a new root. The mounts use the real path of each grant, so that no link is
+// followed that was not checked.
 func setupFilesystem(cfg config.ExecConfig) error {
 	// Make root mount slave so sandbox mounts never propagate to the host.
 	syscall.Mount("", "/", "", syscall.MS_SLAVE|syscall.MS_REC, "")
@@ -2318,22 +2324,14 @@ func setupFilesystem(cfg config.ExecConfig) error {
 		}
 	}
 
-	cwd := cfg.WorkingDir
-	if cwd == "" {
-		if d, err := os.Getwd(); err == nil {
-			cwd = d
-		}
-	}
-	if cwd != "" {
-		alreadyInWrite := false
-		for _, w := range cfg.WritePaths {
-			if w == cwd {
-				alreadyInWrite = true
-				break
-			}
-		}
-		if !alreadyInWrite {
+	if cwd := workingDir(cfg); cwd != "" && !slices.Contains(cfg.WritePaths, cwd) {
+		// A link to the working directory that may have been planted must not
+		// make a read-only path writable.
+		links := grantFollower(cfg)
+		if real, planted := links.followGrant(cwd); !planted || withinAny(real, links.writable) {
 			cfg.WritePaths = append(cfg.WritePaths, cwd)
+		} else if _, ok := links.check("working directory", cwd, links.readable); ok && !slices.Contains(cfg.ReadPaths, cwd) {
+			cfg.ReadPaths = append(cfg.ReadPaths, cwd)
 		}
 	}
 
@@ -2376,6 +2374,8 @@ func setupFilesystem(cfg config.ExecConfig) error {
 		cfg.WritePaths = filteredWrites
 	}
 
+	_, sources := checkGrants(cfg)
+
 	newRoot, err := os.MkdirTemp("", "safer-exec-root-*")
 	if err != nil {
 		return fmt.Errorf("mkdir temp root: %w", err)
@@ -2397,30 +2397,14 @@ func setupFilesystem(cfg config.ExecConfig) error {
 	bindUseFd := cfg.BindUseFd
 
 	for _, path := range cfg.ReadPaths {
-		if path == "/" {
+		sourcePath, ok := sources[path]
+		if path == "/" || !ok {
 			continue
 		}
 		target := filepath.Join(newRoot, path)
-		fi, err := os.Lstat(path)
+		fi, err := os.Lstat(sourcePath)
 		if err != nil {
 			continue
-		}
-		sourcePath := path
-		if fi.Mode()&os.ModeSymlink != 0 {
-			resolved, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				warnf("cannot resolve symlink read path %s: %v", path, err)
-				continue
-			}
-			if !isPathAllowed(resolved, cfg.ReadPaths, cfg.WritePaths) {
-				warnf("symlink read path %s resolves to %s which is outside allowed paths, skipping", path, resolved)
-				continue
-			}
-			fi, err = os.Stat(resolved)
-			if err != nil {
-				continue
-			}
-			sourcePath = resolved
 		}
 
 		_, statErr := os.Stat(target)
@@ -2447,30 +2431,14 @@ func setupFilesystem(cfg config.ExecConfig) error {
 		_ = remountReadOnly(target)
 	}
 	for _, path := range cfg.WritePaths {
-		if path == "/" {
+		sourcePath, ok := sources[path]
+		if path == "/" || !ok {
 			continue
 		}
 		target := filepath.Join(newRoot, path)
-		fi, err := os.Lstat(path)
+		fi, err := os.Lstat(sourcePath)
 		if err != nil {
 			continue
-		}
-		sourcePath := path
-		if fi.Mode()&os.ModeSymlink != 0 {
-			resolved, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				warnf("cannot resolve symlink write path %s: %v", path, err)
-				continue
-			}
-			if !isPathAllowed(resolved, cfg.ReadPaths, cfg.WritePaths) {
-				warnf("symlink write path %s resolves to %s which is outside allowed paths, skipping", path, resolved)
-				continue
-			}
-			fi, err = os.Stat(resolved)
-			if err != nil {
-				continue
-			}
-			sourcePath = resolved
 		}
 
 		_, statErr := os.Stat(target)
@@ -2499,11 +2467,11 @@ func setupFilesystem(cfg config.ExecConfig) error {
 	// Registry settings files stay read-only even inside a writable mount, so
 	// they are bound again on top of the write paths.
 	for _, path := range cfg.SettingsPaths {
-		if !slices.Contains(cfg.ReadPaths, path) {
+		resolved, ok := sources[path]
+		if !ok || !slices.Contains(cfg.ReadPaths, path) {
 			continue
 		}
-		resolved, err := filepath.EvalSymlinks(path)
-		if err != nil {
+		if _, err := os.Lstat(resolved); err != nil {
 			continue
 		}
 		target := filepath.Join(newRoot, path)
@@ -3949,25 +3917,75 @@ func writeConfigToTempFile(data []byte) (string, error) {
 	return f.Name(), nil
 }
 
-// isPathAllowed checks if a resolved path is within any of the allowed read or write paths.
-// Used when resolving symlinks in read/write paths to prevent mounting targets
-// that fall outside the declared policy.
-func isPathAllowed(resolved string, readPaths, writePaths []string) bool {
-	// Explicitly allow systemd resolved files which are symlink targets of /etc/resolv.conf
-	if resolved == "/run/systemd/resolve/stub-resolv.conf" || resolved == "/run/systemd/resolve/resolv.conf" {
-		return true
+// Linux grants no path by default.
+var systemReadPaths, systemWritePaths []string
+
+// systemLinks are links that Linux distributions ship. Their directories belong
+// to root.
+var systemLinks = map[string]bool{
+	"/bin": true, "/sbin": true,
+	"/lib": true, "/lib32": true, "/lib64": true, "/libx32": true,
+	"/etc/nsswitch.conf": true, "/etc/resolv.conf": true,
+}
+
+// workingDir returns the directory the command starts in, or "" for the root
+// directory, which is never mounted.
+func workingDir(cfg config.ExecConfig) string {
+	dir := cfg.WorkingDir
+	if dir == "" {
+		dir, _ = os.Getwd()
 	}
-	for _, rp := range readPaths {
-		if resolved == rp || strings.HasPrefix(resolved, rp+"/") {
-			return true
+	if dir == "/" {
+		return ""
+	}
+	return dir
+}
+
+// grantFollower returns the link follower for the grants of cfg. Links may also
+// have been planted in the working directory, which full isolation mounts
+// writable.
+func grantFollower(cfg config.ExecConfig) *linkFollower {
+	cfg.WorkingDir = workingDir(cfg)
+	if cfg.WorkingDir == "" {
+		return newLinkFollower(cfg)
+	}
+	return newLinkFollower(cfg, resolvePath(cfg.WorkingDir))
+}
+
+// checkGrants returns cfg without the read and write paths that a link, which an
+// earlier run may have planted, leads out of the grants, and warns about each.
+// The map holds the real path of the others.
+func checkGrants(cfg config.ExecConfig) (config.ExecConfig, map[string]string) {
+	links := grantFollower(cfg)
+	sources := make(map[string]string)
+	check := func(kind string, paths, allowed []string) []string {
+		var kept []string
+		for _, p := range paths {
+			if p == "" {
+				continue
+			}
+			if real, ok := links.check(kind, p, allowed); ok {
+				sources[p] = real
+				kept = append(kept, p)
+			}
+		}
+		return kept
+	}
+	cfg.ReadPaths = check("read path", cfg.ReadPaths, links.readable)
+	cfg.WritePaths = check("write path", cfg.WritePaths, links.writable)
+	return cfg, sources
+}
+
+// resolvedGrants is checkGrants for reduced isolation: it returns cfg with the
+// real path of each remaining grant, which is what Landlock rules apply to.
+func resolvedGrants(cfg config.ExecConfig) config.ExecConfig {
+	cfg, sources := checkGrants(cfg)
+	for _, paths := range [][]string{cfg.ReadPaths, cfg.WritePaths} {
+		for i, p := range paths {
+			paths[i] = sources[p]
 		}
 	}
-	for _, wp := range writePaths {
-		if resolved == wp || strings.HasPrefix(resolved, wp+"/") {
-			return true
-		}
-	}
-	return false
+	return cfg
 }
 
 func dedupPaths(paths []string) []string {

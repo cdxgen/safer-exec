@@ -735,25 +735,6 @@ func TestSeatbeltProfileDeniesRunRegistry(t *testing.T) {
 	}
 }
 
-// linkedTree creates real/, link -> real and outside/, and returns the
-// directory that holds them by its resolved path.
-func linkedTree(t *testing.T) string {
-	t.Helper()
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, dir := range []string{"real/sub", "outside"} {
-		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.Symlink("real", filepath.Join(root, "link")); err != nil {
-		t.Fatal(err)
-	}
-	return root
-}
-
 func TestResolveGrants(t *testing.T) {
 	root := linkedTree(t)
 	in := func(p string) string { return filepath.Join(root, p) }

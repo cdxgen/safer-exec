@@ -28,7 +28,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1022,20 +1021,6 @@ func writeExecDeny(sb *strings.Builder, path, resolvedCmd string) {
 	}
 }
 
-// resolvePath returns path with every link in it resolved. The part that does
-// not exist is kept as it is.
-func resolvePath(path string) string {
-	path = filepath.Clean(path)
-	if real, err := filepath.EvalSymlinks(path); err == nil {
-		return real
-	}
-	parent := filepath.Dir(path)
-	if parent == path {
-		return path
-	}
-	return filepath.Join(resolvePath(parent), filepath.Base(path))
-}
-
 // withResolved returns every path and, after it, its resolved form where that
 // differs.
 func withResolved(paths []string) []string {
@@ -1067,111 +1052,8 @@ var systemReadPaths = []string{
 // systemLinks are links that macOS itself ships.
 var systemLinks = map[string]bool{"/tmp": true, "/var": true, "/etc": true}
 
-// linkFollower follows the links in the path grants of a run. A link that an
-// earlier run may have planted, because it lies in a writable grant, is followed
-// only into another grant.
-type linkFollower struct {
-	writeRoots         []string // where links may have been planted
-	readable, writable []string // where such a link may lead
-}
-
-func newLinkFollower(cfg config.ExecConfig) *linkFollower {
-	f := &linkFollower{writeRoots: []string{"/private/tmp"}}
-	for _, p := range cfg.WritePaths {
-		if p != "" {
-			at := filepath.Join(resolvePath(filepath.Dir(p)), filepath.Base(p))
-			f.writeRoots = append(f.writeRoots, at, resolvePath(p))
-		}
-	}
-	roots := func(paths []string) []string {
-		var out []string
-		for _, p := range paths {
-			if p == "" {
-				continue
-			}
-			if real, planted := f.followGrant(p); !planted {
-				out = append(out, real)
-			}
-		}
-		return out
-	}
-	f.writable = append(roots(cfg.WritePaths), "/private/tmp")
-	f.readable = slices.Concat(roots(append([]string{cfg.WorkingDir}, cfg.ReadPaths...)), f.writable, systemReadPaths)
-	return f
-}
-
-// followGrant resolves a path grant, and reports whether that led through a link
-// that may have been planted. A grant that is a link itself counts as one
-// wherever it lies.
-func (f *linkFollower) followGrant(p string) (real string, planted bool) {
-	p = filepath.Clean(p)
-	if systemLinks[p] {
-		return resolvePath(p), false
-	}
-	dir, planted := f.follow(filepath.Dir(p))
-	at := filepath.Join(dir, filepath.Base(p))
-	if _, err := os.Readlink(at); err != nil {
-		return at, planted
-	}
-	real, _ = f.follow(at)
-	return real, true
-}
-
-// follow resolves every link in p, and reports whether one of them lies in a
-// writable grant.
-func (f *linkFollower) follow(p string) (real string, planted bool) {
-	current, rest, links := "/", filepath.Clean(p), 0
-	for rest != "" {
-		name, tail, _ := strings.Cut(strings.TrimLeft(rest, "/"), "/")
-		rest = tail
-		if name == ".." {
-			current = filepath.Dir(current)
-			continue
-		}
-		at := filepath.Join(current, name)
-		target, err := os.Readlink(at)
-		if err != nil {
-			current = at
-			continue
-		}
-		if links++; links > 64 {
-			return p, true
-		}
-		planted = planted || withinAny(at, f.writeRoots)
-		if filepath.IsAbs(target) {
-			current = "/"
-		}
-		rest = target + "/" + tail
-	}
-	return current, planted
-}
-
-// withinAny reports whether path is one of roots or lies below one.
-func withinAny(path string, roots []string) bool {
-	return slices.ContainsFunc(roots, func(root string) bool {
-		root = strings.TrimSuffix(root, "/")
-		return path == root || strings.HasPrefix(path, root+"/")
-	})
-}
-
-// resolve returns each path and its resolved form, except for the paths that a
-// link leads out of allowed.
-func (f *linkFollower) resolve(kind string, paths, allowed []string) []string {
-	var out []string
-	for _, p := range paths {
-		if p == "" {
-			continue
-		}
-		out = append(out, p)
-		real, planted := f.followGrant(p)
-		if planted && !withinAny(real, allowed) {
-			warnf("%s %s leads through a link to %s, which is outside the allowed paths; it is not followed. Pass the real path to allow it.", kind, p, real)
-			continue
-		}
-		out = append(out, real)
-	}
-	return dedupeStrings(out)
-}
+// systemWritePaths can be written in every run.
+var systemWritePaths = []string{"/private/tmp"}
 
 // resolveGrants adds the resolved form of each path grant of cfg. Links are
 // followed, except for one that is a grant itself or lies in a writable grant:
@@ -1648,23 +1530,6 @@ func writeSettingsRules(sb *strings.Builder, paths []string) {
 			sb.WriteString(fmt.Sprintf("(allow file-read-metadata (literal %q))\n", dir))
 		}
 	}
-}
-
-// dedupeStrings returns the input with duplicate entries removed, preserving
-// first-seen order.
-func dedupeStrings(in []string) []string {
-	if len(in) == 0 {
-		return in
-	}
-	seen := make(map[string]bool, len(in))
-	out := make([]string, 0, len(in))
-	for _, s := range in {
-		if !seen[s] {
-			seen[s] = true
-			out = append(out, s)
-		}
-	}
-	return out
 }
 
 // hasWildcard checks if a slice contains the "*" wildcard.

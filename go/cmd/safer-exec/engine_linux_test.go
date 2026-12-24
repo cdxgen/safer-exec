@@ -33,6 +33,12 @@ func baseReadPaths() []string {
 
 func runSandbox(t *testing.T, cfg config.ExecConfig) (stdout string, stderr string, err error) {
 	t.Helper()
+	return captureOutput(t, run, cfg)
+}
+
+// captureOutput calls engine with cfg and returns what the run printed.
+func captureOutput(t *testing.T, engine func(config.ExecConfig) error, cfg config.ExecConfig) (stdout string, stderr string, err error) {
+	t.Helper()
 	oldStdout, oldStderr := os.Stdout, os.Stderr
 	rOut, wOut, _ := os.Pipe()
 	rErr, wErr, _ := os.Pipe()
@@ -42,7 +48,7 @@ func runSandbox(t *testing.T, cfg config.ExecConfig) (stdout string, stderr stri
 	go func() { data, _ := io.ReadAll(rOut); outChan <- string(data) }()
 	go func() { data, _ := io.ReadAll(rErr); errChan <- string(data) }()
 
-	runErr := run(cfg)
+	runErr := engine(cfg)
 	wOut.Close()
 	wErr.Close()
 	os.Stdout, os.Stderr = oldStdout, oldStderr
