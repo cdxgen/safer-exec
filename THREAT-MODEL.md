@@ -393,7 +393,8 @@ on this asymmetry, combine `blockExec: ['*']` with `blockFork`.
   command can read (`/lib64/ld-linux-x86-64.so.2 /usr/bin/id`), because Landlock
   does not check files that are mapped rather than executed.
 - `blockExec` with names is a deny list of paths. A copy of the program, or a
-  hard link to it under another name, still runs on Linux and macOS.
+  hard link to it under another name, still runs on Linux and macOS. So does
+  a program of that name outside the directories that the engine searches.
 - Wildcard blocking (`blockExec: ['*']`) without `blockFork` leaves the `execveat`
   syscall reachable by descendants, as described above.
 - The `traceExec` flag on Linux uses seccomp `SIGSYS` trapping on `execve`. This adds overhead to every child process spawn.

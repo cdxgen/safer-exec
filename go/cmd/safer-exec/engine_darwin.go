@@ -1132,7 +1132,7 @@ func writeExecDeny(sb *strings.Builder, path, resolvedCmd string) {
 // for, and apart from them those that cannot be blocked: links to a multi-call
 // program, which Seatbelt sees only as the program itself.
 func blockExecPrograms(cfg config.ExecConfig) (programs, shared []string) {
-	resolver := newProgramResolver(cfg, nil)
+	resolver := newBlockedResolver(cfg)
 	for _, entry := range cfg.BlockExec {
 		if entry == "" {
 			continue
@@ -1152,11 +1152,33 @@ func blockExecPrograms(cfg config.ExecConfig) (programs, shared []string) {
 // writeBlockExec blocks the programs that the blockExec entries of cfg stand for.
 func writeBlockExec(sb *strings.Builder, cfg config.ExecConfig, resolvedCmd string) {
 	programs, shared := blockExecPrograms(cfg)
+	warnUnknownBlocked(cfg)
 	for _, path := range shared {
 		warnf("blockExec: %s shares its file with other commands and can still be started", path)
 	}
 	for _, path := range programs {
 		writeExecDeny(sb, path, resolvedCmd)
+	}
+}
+
+// warnUnknownBlocked warns about each blocked name that no program has where it
+// is looked up, since a program in another place would run.
+func warnUnknownBlocked(cfg config.ExecConfig) {
+	if hasWildcard(cfg.BlockExec) {
+		return
+	}
+	exists := func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}
+	resolver := newBlockedResolver(cfg)
+	for _, entry := range cfg.BlockExec {
+		if entry == "" || strings.Contains(entry, "/") || namesEngine(entry) {
+			continue
+		}
+		if !slices.ContainsFunc(resolver.lookupBlocked(entry), exists) {
+			warnf("blockExec: no program %q was found; one in another place can still be started. Pass its path to block it.", entry)
+		}
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -181,5 +182,44 @@ func TestRelativeGrants(t *testing.T) {
 	f := newLinkFollower(config.ExecConfig{WritePaths: []string{"out"}})
 	if real, ok := f.check("write path", "out/build/cache", f.writable); ok {
 		t.Errorf("a planted link was followed to %s", real)
+	}
+}
+
+// contentOf returns the content of the files one after another. The test is
+// skipped when one is missing, since a sandbox cannot show it then.
+func contentOf(t *testing.T, files ...string) string {
+	t.Helper()
+	var all strings.Builder
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil || len(data) == 0 {
+			t.Skipf("%s has no content here: %v", file, err)
+		}
+		all.Write(data)
+	}
+	return all.String()
+}
+
+// A short PATH, as an app gets that no shell started, does not hide the programs
+// of nvm from blockExec, and does not allow them either.
+func TestLookupBlocked_InstalledPrograms(t *testing.T) {
+	home := t.TempDir()
+	node := filepath.Join(home, ".nvm/versions/node/v24.0.0/bin/node")
+	if err := os.MkdirAll(filepath.Dir(node), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(node, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("NVM_DIR", "")
+	t.Setenv("PATH", "/usr/bin:/bin")
+	cfg := config.ExecConfig{Cmd: "/bin/sh"}
+	if got := newBlockedResolver(cfg).lookupBlocked("node"); !slices.Contains(got, node) {
+		t.Errorf("%s is not among %q", node, got)
+	}
+	cfg.AllowExec = []string{"node"}
+	if slices.Contains(resolveAllowExec(cfg, newLinkFollower(cfg)).files, resolvePath(node)) {
+		t.Error("allowExec looked in the folder of nvm")
 	}
 }

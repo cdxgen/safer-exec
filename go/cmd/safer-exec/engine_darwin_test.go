@@ -916,6 +916,31 @@ func TestSeatbeltFollowsLinks(t *testing.T) {
 	}
 }
 
+func TestRun_BlockedNameOutsideOfPath(t *testing.T) {
+	home := resolvePath(t.TempDir())
+	tool := filepath.Join(home, ".nvm/versions/node/v24.0.0/bin/hypothetical-tool")
+	if err := os.MkdirAll(filepath.Dir(tool), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho ran\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("NVM_DIR", "")
+	t.Setenv("PATH", "/usr/bin:/bin")
+	for name, blocked := range map[string]bool{"hypothetical-tool": true, "no-such-tool": false} {
+		_, stdout, stderr := runEngine(t, config.ExecConfig{
+			Cmd: "/bin/sh", Args: []string{"-c", tool}, ReadPaths: []string{home}, BlockExec: []string{name}, AllowHidden: true,
+		})
+		if ran := strings.Contains(stdout, "ran"); ran == blocked {
+			t.Errorf("%s: ran is %v (stderr %q)", name, ran, stderr)
+		}
+		if warned := strings.Contains(stderr, "no program"); warned == blocked {
+			t.Errorf("%s: warned is %v (stderr %q)", name, warned, stderr)
+		}
+	}
+}
+
 func TestRun_ValidateProfileResult(t *testing.T) {
 	cfg := config.ExecConfig{Cmd: "/bin/echo", ValidateProfile: true}
 	if code, stdout, stderr := runEngine(t, cfg); code != 0 || !strings.Contains(stdout, `"valid":true`) {
