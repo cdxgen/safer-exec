@@ -7,10 +7,7 @@
 // Seatbelt is the macOS sandboxing mechanism used by system processes.
 // We generate a profile file, pass it to sandbox-exec, and stream output.
 //
-// Resource quotas are enforced via unix.Setrlimit:
-//   - RLIMIT_AS: maximum virtual memory (address space)
-//   - RLIMIT_CPU: max CPU time (seconds)
-//   - RLIMIT_NPROC: maximum child processes (anti-fork bomb)
+// Resource quotas are enforced via unix.Setrlimit, see setResourceLimits.
 //
 // Shadow Directory pattern for filesystem diffing
 // Seatbelt (trace ...) rules for behavioral auto-profiling
@@ -20,8 +17,10 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -31,19 +30,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
 	"github.com/cdxgen/safer-exec/go/internal/fsdiff"
 	"github.com/cdxgen/safer-exec/go/internal/learnermac"
-)
-
-// RLIMIT constants for macOS/Darwin.
-const (
-	rlimitAS    = 2 // RLIMIT_AS: max virtual memory (bytes)
-	rlimitCPU   = 5 // RLIMIT_CPU: max CPU time (seconds)
-	rlimitNPROC = 6 // RLIMIT_NPROC: max child processes
 )
 
 // run generates a Seatbelt profile from the config, applies RLIMIT quotas,
@@ -786,63 +779,64 @@ func buildLearnProfile(cfg config.ExecConfig, tracePath string) string {
 	return sb.String()
 }
 
-// setResourceLimits applies RLIMIT quotas for memory, CPU, and process count.
+// setResourceLimits applies the configured limits to the engine's own process,
+// from which the command inherits them. A limit that cannot be applied is
+// reported, and refused in strict mode.
 func setResourceLimits(cfg config.ExecConfig) error {
-	// RLIMIT_AS: Memory limit (address space).
+	var failures []error
+	fail := func(limit string, err error) {
+		failures = append(failures, fmt.Errorf("could not apply %s: %w", limit, err))
+	}
+
 	if cfg.MaxMemoryMB > 0 {
-		const rlimInfinity = ^uint64(0)
-		want := uint64(cfg.MaxMemoryMB) * 1024 * 1024
-		// Clamp the requested cap DOWN to the inherited hard limit when that
-		// hard limit is finite and lower — an unprivileged process cannot raise
-		// it. We must never raise `want` up to the (typically unlimited) current
-		// limit, which would silently disable the cap entirely.
-		var current syscall.Rlimit
-		if err := syscall.Getrlimit(rlimitAS, &current); err == nil {
-			if current.Max != rlimInfinity && uint64(current.Max) != 0 && want > uint64(current.Max) {
-				want = uint64(current.Max)
-			}
-		}
-		limit := syscall.Rlimit{Cur: want, Max: want}
-		if err := syscall.Setrlimit(rlimitAS, &limit); err != nil {
-			// macOS does not reliably enforce RLIMIT_AS and may reject the call
-			// with EINVAL. Treat this as best-effort: warn that the cap could not
-			// be applied rather than silently leaving memory unbounded (the prior
-			// behavior raised the request up to the unlimited soft limit, which
-			// disabled the cap without any indication).
-			warnf("could not apply memory limit (RLIMIT_AS): %v — memory will not be capped on this host", err)
+		// The kernel refuses a limit below the address space already in use,
+		// which on Apple silicon is hundreds of gigabytes for every process.
+		if err := lowerLimit(unix.RLIMIT_AS, uint64(cfg.MaxMemoryMB)<<20); err != nil {
+			fail("memory limit (RLIMIT_AS)", fmt.Errorf("%w, memory will not be capped on this host", err))
 		}
 	}
 
-	// RLIMIT_CPU: CPU time limit in seconds
-	var cpuSeconds uint64
 	if cfg.MaxCPUCores > 0 {
+		// There is no limit on the share of the CPU. A process that stays within
+		// its share uses at most this much time before the timeout.
 		if cfg.TimeoutMs > 0 {
-			wallSeconds := uint64(cfg.TimeoutMs / 1000)
-			cpuSeconds = wallSeconds * 2
-		} else {
-			cpuSeconds = 60
-		}
-	} else if cfg.TimeoutMs > 0 {
-		cpuSeconds = uint64(cfg.TimeoutMs/1000) * 2
-	}
-	if cpuSeconds > 0 {
-		var currentCPU syscall.Rlimit
-		if err := syscall.Getrlimit(rlimitCPU, &currentCPU); err == nil && currentCPU.Cur > 0 {
-			if cpuSeconds < currentCPU.Cur {
-				limit := syscall.Rlimit{Cur: cpuSeconds, Max: cpuSeconds}
-				_ = syscall.Setrlimit(rlimitCPU, &limit)
+			seconds := math.Ceil(cfg.MaxCPUCores * float64(cfg.TimeoutMs) / 1000)
+			if err := lowerLimit(unix.RLIMIT_CPU, uint64(seconds)); err != nil {
+				fail("CPU limit (RLIMIT_CPU)", err)
 			}
+		} else {
+			fail("CPU limit (RLIMIT_CPU)", errors.New("it needs a timeout on macOS"))
 		}
 	}
 
-	// RLIMIT_NPROC: Max child processes
 	if cfg.MaxProcesses > 0 {
-		nproc := uint64(cfg.MaxProcesses + 10)
-		limit := syscall.Rlimit{Cur: nproc, Max: nproc}
-		_ = syscall.Setrlimit(rlimitNPROC, &limit)
+		// The kernel compares the limit with all processes of the user.
+		if own, err := unix.SysctlKinfoProcSlice("kern.proc.uid", os.Getuid()); err != nil {
+			fail("process limit (RLIMIT_NPROC)", err)
+		} else if err := lowerLimit(unix.RLIMIT_NPROC, uint64(len(own)+cfg.MaxProcesses+10)); err != nil {
+			fail("process limit (RLIMIT_NPROC)", err)
+		} else if os.Getuid() == 0 {
+			fail("process limit (RLIMIT_NPROC)", errors.New("macOS does not apply it to root"))
+		}
 	}
 
+	if cfg.Strict {
+		return errors.Join(failures...)
+	}
+	for _, err := range failures {
+		warnf("%v", err)
+	}
 	return nil
+}
+
+// lowerLimit sets a resource limit for good, unless a lower one is in place.
+func lowerLimit(resource int, value uint64) error {
+	var current unix.Rlimit
+	if err := unix.Getrlimit(resource, &current); err != nil {
+		return err
+	}
+	value = min(value, current.Max)
+	return unix.Setrlimit(resource, &unix.Rlimit{Cur: value, Max: value})
 }
 
 // interpreterExecLiteralDenies lists the absolute paths of preinstalled
@@ -1574,30 +1568,36 @@ func runDiagnostics() config.DiagnosticsResult {
 		result.Capabilities["seatbelt_profile"] = config.CapabilityInfo{Available: false, Detail: "sandbox-exec not found"}
 	}
 
-	// RLIMIT_AS
-	var rlim syscall.Rlimit
-	if err := syscall.Getrlimit(rlimitAS, &rlim); err == nil {
+	// RLIMIT_AS is available when the kernel accepts a limit of ordinary size.
+	var rlim unix.Rlimit
+	err := unix.Getrlimit(unix.RLIMIT_AS, &rlim)
+	if err == nil {
+		if err = unix.Setrlimit(unix.RLIMIT_AS, &unix.Rlimit{Cur: min(1<<30, rlim.Max), Max: rlim.Max}); err == nil {
+			_ = unix.Setrlimit(unix.RLIMIT_AS, &rlim)
+		}
+	}
+	if err == nil {
 		result.Capabilities["rlimit_as"] = config.CapabilityInfo{Available: true, Detail: fmt.Sprintf("max address space: %d bytes", rlim.Max)}
 	} else {
-		result.Capabilities["rlimit_as"] = config.CapabilityInfo{Available: false, Detail: err.Error()}
+		result.Capabilities["rlimit_as"] = config.CapabilityInfo{Available: false, Detail: "the kernel refuses a memory limit: " + err.Error()}
 	}
 
 	// RLIMIT_CPU
-	if err := syscall.Getrlimit(rlimitCPU, &rlim); err == nil {
+	if err := unix.Getrlimit(unix.RLIMIT_CPU, &rlim); err == nil {
 		result.Capabilities["rlimit_cpu"] = config.CapabilityInfo{Available: true, Detail: fmt.Sprintf("max CPU time: %d seconds", rlim.Max)}
 	} else {
 		result.Capabilities["rlimit_cpu"] = config.CapabilityInfo{Available: false, Detail: err.Error()}
 	}
 
 	// RLIMIT_NPROC
-	if err := syscall.Getrlimit(rlimitNPROC, &rlim); err == nil {
+	if err := unix.Getrlimit(unix.RLIMIT_NPROC, &rlim); err == nil {
 		result.Capabilities["rlimit_nproc"] = config.CapabilityInfo{Available: true, Detail: fmt.Sprintf("max processes: %d", rlim.Max)}
 	} else {
 		result.Capabilities["rlimit_nproc"] = config.CapabilityInfo{Available: false, Detail: err.Error()}
 	}
 
 	// FIPS detection
-	_, err := exec.Command("/usr/bin/defaults", "read", "/Library/Preferences/com.apple.security", "FIPSMode").Output()
+	_, err = exec.Command("/usr/bin/defaults", "read", "/Library/Preferences/com.apple.security", "FIPSMode").Output()
 	detail := "defaults read available"
 	if err == nil {
 		detail = "FIPSMode plist key found"

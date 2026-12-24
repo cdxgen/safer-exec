@@ -481,6 +481,7 @@ timeout, and root resolution of observed chains runs in that post-run step
 - Landlock and `mount` follow the links in the path they are given, so on Linux too no grant may reach them before `checkGrants`. An `Lstat` of the path only sees a link in its last component.
 - MXC's denial report merges entries of all processes and adds the write check of every program start. Decide with the counts in the verbose report (`ReadWriteChecks`), not with the file name alone.
 - A learning run must not learn the engine's own footprint: `learner.UseProxy` leaves out the egress proxy's port and variables.
+- Take limit numbers and namespace flags from `golang.org/x/sys/unix` or the manual of the platform, and test that a limit stops a command: a wrong `RLIMIT_*` number or `unshare` flag fails without a visible sign. `RLIMIT_NPROC` counts all processes of the user, not those of the command.
 - In cgroupfs, writing a file that does not exist fails with "permission denied", not "not found". A cgroup limit needs its controller enabled in the parent, and `memory.max` does not cover swap. Check that a limit stops a command, not that it was written.
 
 ### Debugging Sandbox Issues

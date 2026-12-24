@@ -49,7 +49,13 @@ Several properties of this text are worth reading closely.
 
 ## Resource limits
 
-Three `setrlimit` calls apply the quotas: `RLIMIT_AS` for the address-space cap, `RLIMIT_CPU` for CPU seconds, `RLIMIT_NPROC` for the process count. Not every host accepts every limit; this machine, for instance, rejected `RLIMIT_AS` with EINVAL, and the engine degraded with an explicit warning in `result.messages` ("could not apply memory limit (RLIMIT_AS): invalid argument, memory will not be capped on this host") rather than failing the run. Under `--strict` that degradation becomes a hard error. One real limitation: Seatbelt cannot filter syscalls, so the Linux-only `blockJIT` option has no macOS counterpart, and process control beyond exec rules is not available.
+Three `setrlimit` calls apply the quotas, and the command inherits them. A limit that the kernel does not accept is reported in `result.messages`, and under `--strict` the run is refused.
+
+- `maxMemory` uses `RLIMIT_AS`. The kernel refuses a value below the address space that a process already has, which is hundreds of gigabytes on Apple silicon, so memory is not capped there. macOS has no other limit that would do it.
+- `maxCPUCores` uses `RLIMIT_CPU`, which limits the CPU time of each process and not its share of the CPU. The engine sets it to the cores multiplied by the timeout, so it never stops a process that stays within its share. It needs a timeout.
+- `maxProcesses` uses `RLIMIT_NPROC`. The kernel compares it with all processes of the user, so the engine sets it to the number that exist when the run starts, plus `maxProcesses`, plus 10 for its own helpers. Processes that the user starts elsewhere during the run count as well, which makes a small limit approximate. It does not apply to root.
+
+Seatbelt cannot filter system calls, so the Linux-only `blockJIT` option has no macOS counterpart, and process control beyond exec rules is not available.
 
 ## Violation auditing and dry-run
 

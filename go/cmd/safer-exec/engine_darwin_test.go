@@ -6,6 +6,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -19,55 +21,86 @@ import (
 	"github.com/cdxgen/safer-exec/go/internal/config"
 )
 
+// TestMain lets the test binary stand in for the engine: resource limits stay
+// in place for good, so they are tested in a process of their own.
+func TestMain(m *testing.M) {
+	if os.Getenv("SAFER_EXEC_TEST_ENGINE") == "1" {
+		main()
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// runEngine runs cfg in an engine process and returns its exit code and output.
+func runEngine(t *testing.T, cfg config.ExecConfig) (code int, stdout, stderr string) {
+	t.Helper()
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "SAFER_EXEC_TEST_ENGINE=1")
+	cmd.Stdin = bytes.NewReader(data)
+	var out, errOut strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
+		t.Fatal(err)
+	}
+	return cmd.ProcessState.ExitCode(), out.String(), errOut.String()
+}
+
 // --- Resource limits ---
 
-func TestSetResourceLimits_Memory(t *testing.T) {
-	cfg := config.ExecConfig{MaxMemoryMB: 256}
-	if err := setResourceLimits(cfg); err != nil {
-		t.Fatalf("setResourceLimits failed: %v", err)
+func TestRun_MemoryLimit(t *testing.T) {
+	cfg := config.ExecConfig{Cmd: "/usr/bin/true", MaxMemoryMB: 256}
+	code, _, stderr := runEngine(t, cfg)
+	if code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr)
 	}
-
-	var limit syscall.Rlimit
-	if err := syscall.Getrlimit(rlimitAS, &limit); err != nil {
-		t.Fatalf("Getrlimit failed: %v", err)
+	if !strings.Contains(stderr, "could not apply memory limit") {
+		t.Skip("this kernel accepts the memory limit")
 	}
-	expected := uint64(256 * 1024 * 1024)
-	if limit.Cur < expected {
-		t.Errorf("RLIMIT_AS Cur = %d, want >= %d", limit.Cur, expected)
-	}
-}
-
-func TestSetResourceLimits_Processes(t *testing.T) {
-	cfg := config.ExecConfig{MaxProcesses: 10}
-	if err := setResourceLimits(cfg); err != nil {
-		t.Fatalf("setResourceLimits failed: %v", err)
-	}
-
-	var limit syscall.Rlimit
-	if err := syscall.Getrlimit(rlimitNPROC, &limit); err != nil {
-		t.Fatalf("Getrlimit failed: %v", err)
-	}
-	if limit.Cur < 20 {
-		t.Errorf("RLIMIT_NPROC Cur = %d, want >= 20", limit.Cur)
+	cfg.Strict = true
+	if code, _, stderr := runEngine(t, cfg); code == 0 {
+		t.Errorf("a strict run started without its memory limit: %s", stderr)
 	}
 }
 
-func TestSetResourceLimits_CPUFromTimeout(t *testing.T) {
-	// RLIMIT_CPU can only be lowered, not raised.
-	// Set a reasonable timeout that won't conflict with prior tests.
-	cfg := config.ExecConfig{TimeoutMs: 10000, MaxCPUCores: 1.0}
-	if err := setResourceLimits(cfg); err != nil {
-		// RLIMIT_CPU might already be set by a prior test
-		t.Logf("setResourceLimits: %v (RLIMIT_CPU can only be lowered)", err)
-		return
+func TestRun_CPULimit(t *testing.T) {
+	cfg := config.ExecConfig{Cmd: "/bin/sh", Args: []string{"-c", "while :; do :; done"}, MaxCPUCores: 0.1, TimeoutMs: 10000, Strict: true}
+	if code, _, stderr := runEngine(t, cfg); code != 128+int(syscall.SIGXCPU) {
+		t.Errorf("exit code %d, want that of SIGXCPU: %s", code, stderr)
 	}
+	// A command within its share is left alone.
+	cfg.Args = []string{"-c", "echo done"}
+	if code, stdout, stderr := runEngine(t, cfg); code != 0 || !strings.Contains(stdout, "done") {
+		t.Errorf("exit code %d, %q, %s", code, stdout, stderr)
+	}
+	cfg.TimeoutMs = 0
+	if code, _, stderr := runEngine(t, cfg); code == 0 || !strings.Contains(stderr, "timeout") {
+		t.Errorf("a strict run started without its CPU limit: %d, %s", code, stderr)
+	}
+}
 
-	var limit syscall.Rlimit
-	if err := syscall.Getrlimit(rlimitCPU, &limit); err != nil {
-		t.Fatalf("Getrlimit failed: %v", err)
+func TestRun_ProcessLimit(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("macOS does not apply the limit to root")
 	}
-	if limit.Cur < 20 {
-		t.Errorf("RLIMIT_CPU Cur = %d, want >= 20", limit.Cur)
+	start := func(count int) (int, string) {
+		cfg := config.ExecConfig{
+			Cmd:  "/bin/sh",
+			Args: []string{"-c", fmt.Sprintf("i=0; while [ $i -lt %d ]; do /bin/sleep 1 & i=$((i+1)); done; wait; echo done", count)},
+			// Other programs of the user start and end during the test.
+			MaxProcesses: 60,
+		}
+		_, stdout, stderr := runEngine(t, cfg)
+		return strings.Count(stderr, "Resource temporarily unavailable"), stdout + stderr
+	}
+	if refused, out := start(5); refused != 0 || !strings.Contains(out, "done") {
+		t.Errorf("a command within the limit was refused processes: %s", out)
+	}
+	if refused, out := start(400); refused == 0 {
+		t.Errorf("400 processes started: %s", out)
 	}
 }
 
@@ -292,44 +325,6 @@ func TestRun_EnvironmentOverride(t *testing.T) {
 	out := captureRun(t, cfg)
 	if !strings.Contains(out, "/custom/path") && !strings.Contains(out, "/usr/bin") {
 		t.Errorf("should use overridden PATH, got: %s", out)
-	}
-}
-
-func TestRun_ProcessLimit(t *testing.T) {
-	cfg := config.ExecConfig{
-		Cmd:          "sh",
-		Args:         []string{"-c", "for i in $(seq 1 30); do echo $i & done; wait; echo done"},
-		MaxProcesses: 20,
-	}
-	out := captureRun(t, cfg)
-	if !strings.Contains(out, "done") {
-		t.Logf("process limit test: got %s", out)
-	}
-}
-
-func TestRun_MemoryLimit(t *testing.T) {
-	cfg := config.ExecConfig{
-		Cmd:         "perl",
-		Args:        []string{"-e", "my @a; for(1..5000000){push @a, \"x\" x 100} print \"done\\n\""},
-		MaxMemoryMB: 16,
-	}
-	out := captureRun(t, cfg)
-	if strings.Contains(out, "done") {
-		t.Log("perl memory bomb completed successfully (memory limit not enforced by OS)")
-	} else {
-		t.Log("perl memory bomb was killed by memory limit (expected)")
-	}
-}
-
-func TestRun_ForkBomb(t *testing.T) {
-	cfg := config.ExecConfig{
-		Cmd:          "sh",
-		Args:         []string{"-c", "for i in $(seq 1 50); do sh -c 'for j in $(seq 1 50); do echo $j & done' & done; wait; echo done"},
-		MaxProcesses: 50,
-		MaxMemoryMB:  64,
-	}
-	if err := run(cfg); err != nil {
-		t.Logf("fork bomb run failed (expected): %v", err)
 	}
 }
 

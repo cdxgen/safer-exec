@@ -214,14 +214,14 @@ an attacker server over 443). When host-pinning is requested:
 **How isolation works:**
 
 - **Linux:** cgroup v2 enforces `memory.max` (with swap disabled for the command), `cpu.max`, and `pids.max`. When its own cgroup does not hand out these controllers, the engine moves to a delegated systemd scope. Limits of the cgroup it was started in then no longer cover the command. Where no such scope is available either, it warns and runs the command without the limits it cannot apply; `strict` refuses the run if any configured limit cannot be written.
-- **macOS:** RLIMIT quotas enforce `RLIMIT_AS` (address space), `RLIMIT_CPU` (CPU seconds), and `RLIMIT_NPROC` (process count).
+- **macOS:** `RLIMIT_CPU` limits the CPU time of each process and `RLIMIT_NPROC` the number of processes. Memory is not limited on Apple silicon, where the kernel refuses `RLIMIT_AS`: the engine warns, and `strict` refuses the run.
 - **Windows:** A job object around the launcher enforces job-wide committed memory, a CPU-rate hard cap and the active-process count; see §3.18.
 
 **Residual risk:**
 
 - Memory, CPU, and process limits default to 0 (unlimited). The timeout defaults to 60 seconds. Users should explicitly set `maxMemory`, `maxCPUCores`, and `maxProcesses` for production use. Sensible recommendations: 512 MB memory, 1.0 CPU core, 100 processes.
-- RLIMIT_CPU on macOS limits total CPU time, not wall clock time. A single-threaded process gets the full allocation.
-- The process count limit on macOS adds 10 to the configured value to account for internal processes. On Linux the configured value is written to `pids.max` unchanged.
+- `RLIMIT_CPU` on macOS applies to each process. A command that starts several processes can use more than its share.
+- The process limit on macOS is the number of processes the user has when the run starts, plus the configured value, plus 10. What the user starts elsewhere meanwhile counts too. On Linux the configured value is written to `pids.max` unchanged.
 
 ### 3.5 Environment Inheritance
 
