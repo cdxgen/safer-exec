@@ -123,6 +123,9 @@ type linuxTracer struct {
 	denied    sync.Once              // warns that uprobes are not permitted
 	probed    map[fileID]*probedFile // executables searched for probe points, under mu
 	detached  bool                   // no probe may be attached any more, under mu
+	closing   bool                   // Close was called, under mu
+	attaching sync.WaitGroup         // executables being searched by PrepareProgram
+	slots     chan struct{}          // holds one value for each of those
 
 	// Set by TraceDescendants.
 	execReader ringReader
@@ -156,6 +159,7 @@ func newLinuxTracer() *linuxTracer {
 		readDone: make(chan struct{}),
 		done:     make(chan struct{}),
 		probed:   make(map[fileID]*probedFile),
+		slots:    make(chan struct{}, maxAttaching),
 		h2:       make(map[connKey]*HTTP2Decoder),
 		conns:    make(map[connKey]*negotiation),
 		ciphers:  make(map[sslCipherKey]sslCipher),
@@ -404,6 +408,7 @@ var sslCipherProbes = []probe{
 // which messages call name. The path of the descriptor leads to the file also
 // when name does not, as for a program in the mount namespace of the sandbox.
 func (t *linuxTracer) attachProgram(exe *os.File, name string, file *probedFile) {
+	defer close(file.done)
 	symbols, err := newProgramSymbols(exe)
 	if err != nil {
 		return // a script, or a program for another architecture
@@ -475,6 +480,9 @@ func (t *linuxTracer) Events() <-chan HTTPEvent {
 // The operation and lost-event counters are read here.
 func (t *linuxTracer) Close() error {
 	t.closeOnce.Do(func() {
+		t.mu.Lock()
+		t.closing = true
+		t.mu.Unlock()
 		if t.execReader != nil {
 			_ = t.execReader.Close()
 			select {
