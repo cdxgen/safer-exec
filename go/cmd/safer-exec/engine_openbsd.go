@@ -8,7 +8,7 @@
 //   - unveil(path, "rwc")    — allow read, write, and create
 //   - unveil(path, "rx")     — allow read and execute
 //   - unveil(path, "rwcx")   — allow read, write, create, and execute
-//   - pledge("stdio rpath wpath proc exec", NULL) — restrict syscall surface
+//   - pledge(promises, promises) — restrict the syscall surface, also after execve
 //
 // Unlike Linux/macOS engines, the OpenBSD engine does not use a separate
 // sandbox wrapper binary. It applies unveil/pledge directly before execve.
@@ -18,7 +18,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -28,9 +27,9 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"unsafe"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
+	"golang.org/x/sys/unix"
 )
 
 // OpenBSD has no RLIMIT_AS. Its memory allocations count towards RLIMIT_DATA.
@@ -39,49 +38,35 @@ const (
 	rlimitNPROC = 7 // RLIMIT_NPROC
 )
 
-// unveil is a wrapper around the unveil(2) system call.
-// It restricts filesystem access to the given path with the specified permissions.
-// Calling unveil(nil, nil) locks the list and prevents further unveil calls.
-//
-//go:noinline
-func unveil(path string, permissions string) error {
-	pathPtr, err := syscall.BytePtrFromString(path)
-	if err != nil {
-		return err
-	}
-	permPtr, err := syscall.BytePtrFromString(permissions)
-	if err != nil {
-		return err
-	}
-	_, _, errno := syscall.RawSyscall(386, uintptr(unsafe.Pointer(pathPtr)), uintptr(unsafe.Pointer(permPtr)), 0) // SYS_unveil = 114 on OpenBSD
-	if errno != 0 {
-		return errno
-	}
-	return nil
-}
+// systemReadPaths can be read in every run.
+var systemReadPaths = []string{"/usr/lib", "/usr/libexec", "/usr/share", "/usr/local/lib", "/etc", "/tmp"}
 
-// pledge is a wrapper around the pledge(2) system call.
-// It restricts the syscall surface to the specified promises.
-//
-//go:noinline
-func pledge(promises string, execpromises string) error {
-	promisesPtr, err := syscall.BytePtrFromString(promises)
-	if err != nil {
-		return err
-	}
-	var execpromisesPtr unsafe.Pointer
-	if execpromises != "" {
-		ptr, err := syscall.BytePtrFromString(execpromises)
-		if err != nil {
-			return err
+// systemWritePaths can be written in every run.
+var systemWritePaths = []string{"/tmp"}
+
+// systemLinks is empty: OpenBSD ships no link that a grant has to name.
+var systemLinks map[string]bool
+
+// checkGrants returns the real paths of the read and write paths of cfg, and
+// warns about those that a link, which an earlier run may have planted, leads
+// out of the grants. unveil follows every link in a path, so no other path may
+// reach it.
+func checkGrants(cfg config.ExecConfig) (read, write []string) {
+	cfg.WorkingDir = "" // not a grant on OpenBSD
+	links := newLinkFollower(cfg)
+	check := func(kind string, paths, allowed []string) []string {
+		var out []string
+		for _, p := range paths {
+			if p == "" {
+				continue
+			}
+			if real, ok := links.check(kind, p, allowed); ok {
+				out = append(out, real)
+			}
 		}
-		execpromisesPtr = unsafe.Pointer(ptr)
+		return out
 	}
-	_, _, errno := syscall.RawSyscall(108, uintptr(unsafe.Pointer(promisesPtr)), uintptr(execpromisesPtr), 0) // SYS_pledge = 108 on OpenBSD
-	if errno != 0 {
-		return errno
-	}
-	return nil
+	return check("read path", cfg.ReadPaths, links.readable), check("write path", cfg.WritePaths, links.writable)
 }
 
 // run applies unveil(2) and pledge(2) sandboxing, then executes the target command.
@@ -102,36 +87,28 @@ func run(cfg config.ExecConfig) error {
 		return fmt.Errorf("setting resource limits: %w", err)
 	}
 
-	// Apply unveil for read paths (read-only + execute)
-	for _, path := range cfg.ReadPaths {
-		if err := unveil(path, "rx"); err != nil {
-			warnf("unveil(%s, rx): %v", path, err)
-		}
-	}
+	readPaths, writePaths := checkGrants(cfg)
 
-	// Apply unveil for write paths (read, write, create, execute)
-	for _, path := range cfg.WritePaths {
-		if err := unveil(path, "rwcx"); err != nil {
-			warnf("unveil(%s, rwcx): %v", path, err)
-		}
-	}
-
-	// Always allow reading system paths
-	for _, path := range []string{"/usr/lib", "/usr/libexec", "/usr/share", "/usr/local/lib", "/etc", "/tmp"} {
+	// A later unveil of the same path replaces the permissions of an earlier
+	// one, so the write paths come last.
+	for _, path := range systemReadPaths {
 		if _, err := os.Stat(path); err == nil {
-			_ = unveil(path, "rx")
+			unveil(path, "rx")
 		}
 	}
+	for _, path := range readPaths {
+		unveil(path, "rx")
+	}
+	for _, path := range slices.Concat(systemWritePaths, writePaths) {
+		unveil(path, "rwcx")
+	}
+	if err := unix.UnveilBlock(); err != nil {
+		return fmt.Errorf("locking unveil: %w", err)
+	}
 
-	// Allow writing to /tmp by default
-	_ = unveil("/tmp", "rwcx")
-
-	// Lock the unveil list
-	// After this call, no further unveil calls can be made.
-	_ = unveil("", "")
-
-	// Build pledge promises based on config
-	promises := []string{"stdio", "rpath", "wpath", "cpath", "fattr", "flock", "dpath", "tty", "getpw", "proc", "exec"}
+	// Build pledge promises based on config. prot_exec lets a program load
+	// shared objects at run time, which interpreters do for their modules.
+	promises := []string{"stdio", "rpath", "wpath", "cpath", "fattr", "flock", "dpath", "tty", "getpw", "proc", "exec", "prot_exec"}
 	if cfg.DisableNetwork {
 		// No network promises — no inet/dns access
 	} else {
@@ -139,9 +116,9 @@ func run(cfg config.ExecConfig) error {
 	}
 	promiseStr := strings.Join(promises, " ")
 
-	// Apply pledge with execpromises
-	// execpromises is empty because the target process should apply its own pledge.
-	if err := pledge(promiseStr, ""); err != nil {
+	// execve drops both pledge and unveil unless execpromises are set, and the
+	// command would run without any restriction.
+	if err := unix.Pledge(promiseStr, promiseStr); err != nil {
 		return fmt.Errorf("pledge(%s): %w", promiseStr, err)
 	}
 
@@ -159,6 +136,14 @@ func run(cfg config.ExecConfig) error {
 		_ = os.Chdir(cfg.WorkingDir)
 	}
 	return syscall.Exec(cmdPath, append([]string{cfg.Cmd}, cfg.Args...), env)
+}
+
+// unveil makes path visible with the given permissions. A path that cannot be
+// unveiled stays hidden.
+func unveil(path, permissions string) {
+	if err := unix.Unveil(path, permissions); err != nil {
+		warnf("unveil(%s, %s): %v", path, permissions, err)
+	}
 }
 
 // setResourceLimitsOpenBSD applies setrlimit quotas for memory, CPU, and processes.
@@ -256,7 +241,3 @@ func runDiagnostics() config.DiagnosticsResult {
 
 	return result
 }
-
-// Ensure imports are used
-var _ = json.Marshal
-var _ = unsafe.Pointer(nil)

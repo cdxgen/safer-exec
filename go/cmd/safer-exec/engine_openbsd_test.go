@@ -3,34 +3,54 @@
 package main
 
 import (
-	"io"
+	"encoding/json"
+	"net"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
 )
 
-func TestUnveil_Permissions(t *testing.T) {
-	// unveil requires a real path; verify the wrapper doesn't panic
-	err := unveil("/tmp", "rx")
+// runEngine runs cfg in a process of its own: unveil and pledge cannot be undone,
+// and the engine replaces its process with the command.
+func runEngine(t *testing.T, cfg config.ExecConfig) (string, error) {
+	t.Helper()
+	data, err := json.Marshal(cfg)
 	if err != nil {
-		t.Logf("unveil(/tmp, rx): %v", err)
+		t.Fatal(err)
 	}
-	// Lock unveil — this is safe to call multiple times in tests
-	_ = unveil("", "")
+	cmd := exec.Command(os.Args[0], "--init")
+	cmd.Env = append(os.Environ(), "SAFER_EXEC_CONFIG="+string(data))
+	out, err := cmd.CombinedOutput()
+	t.Logf("%s %q: %v\n%s", cfg.Cmd, cfg.Args, err, out)
+	return string(out), err
 }
 
-func TestPledge_Basic(t *testing.T) {
-	err := pledge("stdio rpath", "")
+// homeDir returns a new directory outside /tmp, which every run can write to.
+func homeDir(t *testing.T) string {
+	t.Helper()
+	home, err := os.UserHomeDir()
 	if err != nil {
-		t.Logf("pledge(stdio rpath): %v", err)
+		t.Skip("no home directory")
 	}
+	dir, err := os.MkdirTemp(home, "safer-exec-test-*")
+	if err != nil {
+		t.Skipf("cannot write to the home directory: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
 }
 
-func TestPledge_WithNetwork(t *testing.T) {
-	err := pledge("stdio rpath inet dns", "")
-	if err != nil {
-		t.Logf("pledge(stdio inet dns): %v", err)
+// shell returns the configuration of a run of script.
+func shell(script string) config.ExecConfig {
+	return config.ExecConfig{
+		Cmd:       "/bin/sh",
+		Args:      []string{"-c", script},
+		ReadPaths: []string{"/usr", "/bin"},
+		Env:       map[string]string{"PATH": "/usr/bin:/bin"},
 	}
 }
 
@@ -58,54 +78,61 @@ func TestSetResourceLimitsOpenBSD_NoLimits(t *testing.T) {
 }
 
 func TestRun_OpenBSD_Basic(t *testing.T) {
-	oldStdout := os.Stdout
-	r, w, _ := os.Pipe()
-	os.Stdout = w
-
-	cfg := config.ExecConfig{
-		Cmd:        "/bin/echo",
-		Args:       []string{"echo", "hello-openbsd"},
-		ReadPaths:  []string{"/usr", "/etc", "/bin"},
-		WritePaths: []string{"/tmp"},
-	}
-	err := run(cfg)
-
-	w.Close()
-	os.Stdout = oldStdout
-
-	out, _ := io.ReadAll(r)
-	t.Logf("stdout: %s", string(out))
-
-	if err != nil {
-		t.Logf("run returned error (expected if already pledge'd): %v", err)
+	out, err := runEngine(t, shell("echo hello-openbsd"))
+	if err != nil || out != "hello-openbsd\n" {
+		t.Errorf("output %q, error %v", out, err)
 	}
 }
 
-func TestRun_OpenBSD_WithNetworkDisabled(t *testing.T) {
-	cfg := config.ExecConfig{
-		Cmd:            "/bin/cat",
-		Args:           []string{"cat", "/etc/hosts"},
-		ReadPaths:      []string{"/usr", "/etc", "/bin"},
-		WritePaths:     []string{"/tmp"},
-		DisableNetwork: true,
+// TestRun_OpenBSD_Files checks that the command, and not only the engine, is
+// held to the path grants.
+func TestRun_OpenBSD_Files(t *testing.T) {
+	dir := homeDir(t)
+	in := func(p string) string { return filepath.Join(dir, p) }
+	for _, d := range []string{"read", "write", "hidden"} {
+		if err := os.Mkdir(in(d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(in(d+"/file"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	err := run(cfg)
-	if err != nil {
-		t.Logf("run with network disabled: %v", err)
+	for _, tc := range []struct {
+		script string
+		want   bool
+	}{
+		{"cat " + in("read/file"), true},
+		{"echo y > " + in("read/file"), false},
+		{"cat " + in("write/file"), true},
+		{"echo y > " + in("write/new"), true},
+		{"cat " + in("hidden/file"), false},
+		{"echo y > " + in("hidden/new"), false},
+	} {
+		cfg := shell(tc.script)
+		cfg.ReadPaths = append(cfg.ReadPaths, in("read"), in("write"))
+		cfg.WritePaths = []string{in("write")}
+		if _, err := runEngine(t, cfg); (err == nil) != tc.want {
+			t.Errorf("%s: allowed %v, want %v", tc.script, err == nil, tc.want)
+		}
 	}
 }
 
-func TestRun_OpenBSD_WithWriteRestriction(t *testing.T) {
-	outDir := t.TempDir()
-	cfg := config.ExecConfig{
-		Cmd:        "/bin/sh",
-		Args:       []string{"sh", "-c", "echo test > " + outDir + "/out.txt"},
-		ReadPaths:  []string{"/usr", "/etc", "/bin", "/bin/sh"},
-		WritePaths: []string{"/tmp", outDir},
-	}
-	err := run(cfg)
+// TestRun_OpenBSD_NetworkDisabled checks that pledge holds for the command.
+func TestRun_OpenBSD_NetworkDisabled(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Logf("run with write paths: %v", err)
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+	cfg := shell("perl -MIO::Socket::INET -e 'exit !IO::Socket::INET->new(q(127.0.0.1:" + port + "))'")
+	cfg.ReadPaths = append(cfg.ReadPaths, "/dev/null")
+	if _, err := runEngine(t, cfg); err != nil {
+		t.Errorf("no connection with the network enabled: %v", err)
+	}
+	cfg.DisableNetwork = true
+	if _, err := runEngine(t, cfg); err == nil {
+		t.Error("connected with the network disabled")
 	}
 }
 
@@ -183,82 +210,29 @@ func TestRunDiagnostics_OpenBSD_Features(t *testing.T) {
 }
 
 func TestRun_OpenBSD_EnvironmentIsolation(t *testing.T) {
-	oldStdout := os.Stdout
-	r, w, _ := os.Pipe()
-	os.Stdout = w
-
-	cfg := config.ExecConfig{
-		Cmd:        "/bin/sh",
-		Args:       []string{"sh", "-c", "echo $SAFER_EXEC_OB_TEST"},
-		ReadPaths:  []string{"/usr", "/etc", "/bin", "/bin/sh"},
-		WritePaths: []string{"/tmp"},
-		Env: map[string]string{
-			"SAFER_EXEC_OB_TEST": "openbsd_isolated",
-		},
-	}
-	err := run(cfg)
-
-	w.Close()
-	os.Stdout = oldStdout
-
-	out, _ := io.ReadAll(r)
-	t.Logf("stdout: %s", string(out))
-
-	if err != nil {
-		t.Logf("env isolation run: %v", err)
+	t.Setenv("SAFER_EXEC_OB_HOST", "host")
+	cfg := shell("echo $SAFER_EXEC_OB_TEST:$SAFER_EXEC_OB_HOST")
+	cfg.Env["SAFER_EXEC_OB_TEST"] = "isolated"
+	if out, err := runEngine(t, cfg); err != nil || out != "isolated:\n" {
+		t.Errorf("output %q, error %v", out, err)
 	}
 }
 
 func TestRun_OpenBSD_WorkingDir(t *testing.T) {
-	cfg := config.ExecConfig{
-		Cmd:        "/bin/pwd",
-		Args:       []string{"pwd"},
-		ReadPaths:  []string{"/usr", "/etc", "/bin", "/tmp"},
-		WritePaths: []string{"/tmp"},
-		WorkingDir: "/tmp",
-	}
-	err := run(cfg)
-	if err != nil {
-		t.Logf("working dir run: %v", err)
+	cfg := shell("pwd")
+	cfg.WorkingDir = "/tmp"
+	if out, err := runEngine(t, cfg); err != nil || out != "/tmp\n" {
+		t.Errorf("output %q, error %v", out, err)
 	}
 }
 
-func TestUnveil_PathDoesNotExist(t *testing.T) {
-	// unveil on a non-existent path should fail gracefully
-	err := unveil("/nonexistent/path/xyz", "rx")
-	if err != nil {
-		t.Logf("unveil(nonexistent) error (expected): %v", err)
-	} else {
-		t.Log("unveil(nonexistent) succeeded (OpenBSD allows nonexistent paths in unveil)")
-	}
-}
-
-func TestPledge_EmptyPromises(t *testing.T) {
-	// After first pledge call, subsequent calls can only reduce promises
-	err := pledge("", "")
-	if err != nil {
-		t.Logf("pledge(empty) error (expected if already pledged): %v", err)
-	}
-}
-
-// verify SyscallNumbers tests the actual syscall numbers used by the engine.
-// These are the canonical numbers on OpenBSD.
-func TestUnveilSyscallNumber(t *testing.T) {
-	err := unveil("/tmp", "rx")
-	// unveil should succeed on a real path; even on a read-only filesystem
-	// the call itself should not panic. The important thing is the syscall
-	// number (114) is correct and doesn't crash.
-	if err != nil {
-		t.Logf("unveil returned error: %v", err)
-	}
-}
-
-func TestPledgeSyscallNumber(t *testing.T) {
-	err := pledge("stdio", "")
-	// pledge with basic promises should return nil on a fresh process.
-	// If already pledged, it returns eperm.
-	if err != nil {
-		t.Logf("pledge returned error: %v", err)
+// TestRun_OpenBSD_MissingPath checks that a grant that cannot be unveiled does
+// not stop the run.
+func TestRun_OpenBSD_MissingPath(t *testing.T) {
+	cfg := shell("echo ok")
+	cfg.ReadPaths = append(cfg.ReadPaths, "/nonexistent/path/xyz")
+	if out, err := runEngine(t, cfg); err != nil || !strings.Contains(out, "unveil(/nonexistent/path/xyz, rx)") || !strings.HasSuffix(out, "ok\n") {
+		t.Errorf("output %q, error %v", out, err)
 	}
 }
 
@@ -269,56 +243,6 @@ func TestRunDiagnostics_OpenBSD_ResourceLimits(t *testing.T) {
 	}
 	if _, ok := result.Capabilities["rlimit_nproc"]; !ok {
 		t.Error("rlimit_nproc should be present")
-	}
-}
-
-// TestRun_ReadOnlyFilesystem verifies that unveil with "rx" prevents writes.
-func TestRun_ReadOnlyFilesystem(t *testing.T) {
-	roDir := t.TempDir()
-	cfg := config.ExecConfig{
-		Cmd:        "/bin/sh",
-		Args:       []string{"sh", "-c", "echo write-attempt > " + roDir + "/should-fail.txt; echo $?"},
-		ReadPaths:  []string{"/usr", "/etc", "/bin", "/bin/sh", roDir},
-		WritePaths: []string{"/tmp"},
-	}
-	err := run(cfg)
-	if err != nil {
-		t.Logf("readonly filesystem restriction: %v", err)
-	}
-}
-
-// TestPledge_PromisesAfterExec verifies that pledge's execpromises parameter
-// is correctly empty, meaning the child process must set its own pledge.
-func TestPledge_PromisesAfterExec(t *testing.T) {
-	// run() calls pledge(promises, ""), so execpromises is empty
-	// This test verifies the call path doesn't panic
-	cfg := config.ExecConfig{
-		Cmd:        "/bin/echo",
-		Args:       []string{"echo", "pledge-execpromises-test"},
-		ReadPaths:  []string{"/usr", "/etc", "/bin"},
-		WritePaths: []string{"/tmp"},
-	}
-	err := run(cfg)
-	if err != nil {
-		t.Logf("pledge execpromises test: %v", err)
-	}
-}
-
-// TestUnveil_NullLock verifies that calling unveil(nil, nil) locks the list.
-// The wrapper function unveil("", "") passes empty strings, which on OpenBSD
-// is equivalent to (nil, nil) via the raw syscall as BytePtrFromString("")
-// returns a pointer to a null byte.
-func TestUnveil_NullLock(t *testing.T) {
-	_ = unveil("/tmp", "rwcx")
-	err := unveil("", "")
-	// After lock, further unveil calls should fail with EPERM
-	if err != nil {
-		t.Logf("unveil lock: %v", err)
-	}
-	// Attempting another unveil after lock should fail
-	err2 := unveil("/usr", "rx")
-	if err2 != nil {
-		t.Logf("unveil after lock (expected EPERM): %v", err2)
 	}
 }
 
@@ -335,22 +259,4 @@ func TestRunDiagnostics_OpenBSD_FeatureCount(t *testing.T) {
 		t.Errorf("expected at least 7 features enabled on OpenBSD, got %d", enabled)
 	}
 	t.Logf("OpenBSD features enabled: %d/%d", enabled, len(result.Features))
-}
-
-// BenchmarkPledge measures the overhead of pledge().
-func BenchmarkPledge(b *testing.B) {
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		// After first pledge, subsequent calls can only reduce; the syscall
-		// benchmark measures the call overhead rather than actual promise changes.
-		_ = pledge("", "")
-	}
-}
-
-// BenchmarkUnveil measures the overhead of unveil().
-func BenchmarkUnveil(b *testing.B) {
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_ = unveil("", "")
-	}
 }
