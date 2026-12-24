@@ -88,3 +88,20 @@ The macOS line is the one analysts most often get wrong: Seatbelt has no destina
 | GPU device allow, TPM block, anti-VM spoofing | no | bind-mount decisions on device nodes | no |
 | Kafel and custom seccomp stacking | no | yes | no |
 | FIPS mode detection | yes | yes | yes |
+
+## OpenBSD
+
+The OpenBSD engine confines a command and observes nothing. An option it cannot enforce gives a warning and fails a strict run; [Sandboxing on OpenBSD](platform-openbsd.md) lists them.
+
+| Capability | OpenBSD |
+| --- | --- |
+| Read and write restriction | `unveil(2)`; `/tmp` is always writable |
+| Disable all network | no `inet` or `dns` pledge promise |
+| Host and port allowlists, listen control, proxy egress | no |
+| Memory limit | `RLIMIT_DATA` for each process |
+| Process count | `RLIMIT_NPROC`, over all processes of the user; not applied to root |
+| CPU and I/O limits | no |
+| Fork blocking | no `proc` pledge promise for the command |
+| Exec allow/block | `blockExec: ["*"]` only |
+| Timeout | the engine kills the command and exits with 124 |
+| Audit, diff, tracing, learning, dry run | no; a dry run fails without running the command |
