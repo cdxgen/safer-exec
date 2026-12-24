@@ -42,6 +42,7 @@ go/                           — Go engine (platform-specific sandboxing)
     detect_linux.go           — Linux detection wiring: cgroup CPU/IO sampler and the seccomp user-notification
                                 egress watch (UDP / direct TCP outside the proxy; always continues the call)
     crypto_report.go, cbom.go — Crypto results, crypto audit entries and the CycloneDX CBOM (all platforms)
+    exechold_linux.go         (Linux) holds execve of traced programs until their TLS probes are attached
     links.go                  — Links in path grants, shared by macOS, Linux and OpenBSD (linkFollower)
     engine_darwin.go          — macOS: Seatbelt + RLIMIT engine
     engine_linux.go           — Linux: namespaces + seccomp + Landlock (net + fs) + cgroup
