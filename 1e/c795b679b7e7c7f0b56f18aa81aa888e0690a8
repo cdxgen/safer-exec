@@ -1,0 +1,29 @@
+docs/platform-linux.md
+  s_dbdd1200d21512::t_0fd9fb209a7139 22
+go/cmd/safer-exec/engine_linux.go
+  s_dbdd1200d21512::t_0fd9fb209a7139 254,389-393,407,487-488,491-496,1552
+npm/src/runner.test.js
+  s_dbdd1200d21512::t_0fd9fb209a7139 61-69
+README.md
+  s_dbdd1200d21512::t_0fd9fb209a7139 772
+go/cmd/safer-exec/pidns_linux_test.go
+  s_dbdd1200d21512::t_0fd9fb209a7139 1-56
+go/cmd/safer-exec/pidns_linux.go
+  s_dbdd1200d21512::t_0fd9fb209a7139 6,10,12-13,46,51-101
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1ec795b679b7e7c7f0b56f18aa81aa888e0690a8",
+  "prompts": {},
+  "sessions": {
+    "s_dbdd1200d21512": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7dba7905-4b0d-4da2-b39f-a26c8f08f414",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
