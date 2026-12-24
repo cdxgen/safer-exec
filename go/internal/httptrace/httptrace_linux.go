@@ -184,6 +184,15 @@ func New() (Tracer, error) {
 		delete(spec.Programs, name)
 	}
 
+	for _, prog := range spec.Programs {
+		// Kernels that have ring buffers ignore the version. Without one, the
+		// library looks it up in /proc/self/mem, which an executable with file
+		// capabilities cannot open.
+		if prog.Type == ebpf.Kprobe {
+			prog.KernelVersion = 1
+		}
+	}
+
 	coll, err := ebpf.NewCollection(spec)
 	if err != nil {
 		// A kernel's verifier may reject a crypto tracing program. Load the
