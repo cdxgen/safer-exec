@@ -44,6 +44,7 @@ go/                           — Go engine (platform-specific sandboxing)
     crypto_report.go, cbom.go — Crypto results, crypto audit entries and the CycloneDX CBOM (all platforms)
     links.go                  — Links in path grants, shared by macOS, Linux and OpenBSD (linkFollower)
     engine_darwin.go          — macOS: Seatbelt + RLIMIT engine
+    supervise_darwin.go       — macOS: timeout, signals and killing the command's process tree
     engine_linux.go           — Linux: namespaces + seccomp + Landlock (net + fs) + cgroup
     cgroup_linux.go           (Linux) delegated systemd scope for resource limits, report of limits that were hit
     pidns_linux.go            (Linux) --spawn-init, the parent of the inner process (PID namespace, exit code)

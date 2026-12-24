@@ -64,6 +64,13 @@ func exitCodeOf(state *os.ProcessState) int {
 	return state.ExitCode()
 }
 
+// killedBySignal reports whether a run ended with the exit code of a command
+// that a signal killed, such as the kernel's SIGKILL at the memory limit.
+func killedBySignal(err error) bool {
+	exitErr, ok := err.(*ExitError)
+	return ok && exitErr.Code > 128
+}
+
 func init() {
 	// Handle the re-exec patterns for Linux sandboxing.
 	// We intercept in init() so it works even when running under `go test`

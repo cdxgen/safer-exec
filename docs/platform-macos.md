@@ -57,11 +57,23 @@ Three `setrlimit` calls apply the quotas, and the command inherits them. A limit
 
 Seatbelt cannot filter system calls, so the Linux-only `blockJIT` option has no macOS counterpart, and process control beyond exec rules is not available.
 
+## Timeouts and signals
+
+When `timeoutMs` passes, the engine kills the command and everything it started, and exits with 124. It finds the processes by their parent PID, and stops all of them before it kills any, so that none is lost by being reparented and none forks unseen. A process whose parent had already exited belongs to PID 1. The engine finds it by its process group when the engine leads that group, as it does under the Node wrapper and when it is run as a command of its own in a shell. A process that left the group with `setsid` and lost its parent is not found. Nor is one found in the group of an engine that a script started without job control.
+
+On SIGTERM, SIGINT or SIGHUP the engine exits with 128 plus the signal number, after removing its temporary files. With `dieWithParent`, which the wrapper sets unless you turn it off, it first kills the command in the same way. Without it the command is left running, as on Linux, although a terminal sends Ctrl-C to the command too. A signal that was ignored when the engine started, as SIGHUP is under `nohup`, stays ignored. An engine killed with SIGKILL can do none of this: the Node wrapper kills the whole process group, which takes the command with it, but a `kill -9` of the engine alone leaves the command and the profile file behind.
+
+A filesystem diff is written for a command that succeeded and for one that a signal or the timeout stopped, but not for one that failed by itself. Learning mode and dry-run follow the same timeout and signal rules.
+
+## Settings that macOS cannot apply
+
+The I/O limits, `blockJIT`, `seccompFilters`, `protectSystem`, `protectHome`, `privateTmp`, `procHardening`, `submountEnforce`, `tmpOverlayPaths`, `lockFiles` and `bindFds` are ignored with a warning. `--strict` refuses a run that asks for one of them, or for `allowUrls`. A strict run is also refused when `allowHosts` or `allowIPs` is set without `proxyEgress` or `disableNetwork`, because Seatbelt cannot pin hosts, when a `blockExec` name is one command of a multi-call program, and when the egress proxy cannot start. `useReaper`, `spoofAntiVM`, `mapToTargetUid`, `allowUserns`, `allowChrootFallback` and `jsonStatusFd` restrict nothing and only warn. `setUpDev` and `newSession`, which the wrapper sets for every run, are ignored silently. With `disableNetwork` the egress proxy is not started.
+
 ## Violation auditing and dry-run
 
 With `--audit` the engine collects Seatbelt denial reports from the unified log: it queries `log show` from the run's start time with a predicate on sandbox messages and parses lines of the form `Sandbox: <name>(<pid>) deny(<n>) <op> <detail>`. Only deny verbs count, and noisy operation classes (mach-lookup, sysctl-read, user-preference-read, ipc, iokit, system-socket) are dropped. Because `sandbox-exec` execs in place, the launcher PID is the target's PID and attribution uses `pid >= rootPID`, so child attempts are captured too.
 
-`--dry-run` builds a deny-all variant of the profile and collects the same reports, producing the attempted-operations list documented in [observability](observability.md). `--validate-profile` writes the profile to disk and asks `sandbox-exec` to parse it, returning `{valid, profile, errors}`: the profile text in the result is the exact text that would run.
+`--dry-run` builds a deny-all variant of the profile and collects the same reports, producing the attempted-operations list documented in [observability](observability.md). `--validate-profile` writes the profile to disk and has `sandbox-exec` compile it for `/usr/bin/true`, returning `{valid, profile, errors}`: the profile text in the result is the exact text that would run.
 
 ## Learning mode
 

@@ -1536,7 +1536,7 @@ export class SaferExec extends EventEmitter {
   /**
    * Validate the generated Seatbelt profile syntax without executing the command.
    *
-   * Uses sandbox-exec -n to syntax-check the generated profile. Returns
+   * Uses sandbox-exec to syntax-check the generated profile. Returns
    * a validation result with any errors detected. Available on macOS only.
    *
    * @returns {SaferExec} This instance for chaining
