@@ -241,7 +241,7 @@ describe('handleHookEvent', () => {
     assert.match(cmd, /cli\.js/);
     assert.match(cmd, /--diff --audit --trace-exec/);
     assert.match(cmd, /SAFER_EXEC_WRAPPED_CMD=[A-Za-z0-9+/=]+/);
-    assert.match(cmd, /base64 -d/);
+    assert.match(cmd, /base64 -d|b64decode -r/);
     // original command round-trips through the b64 encoding
     const b64 = /SAFER_EXEC_WRAPPED_CMD=([A-Za-z0-9+/=]+)/.exec(cmd)[1];
     assert.equal(Buffer.from(b64, 'base64').toString(), 'echo "quotes && pipes" > $HOME/x');

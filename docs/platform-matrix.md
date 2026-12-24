@@ -104,4 +104,5 @@ The OpenBSD engine confines a command and observes nothing. An option it cannot 
 | Fork blocking | no `proc` pledge promise for the command |
 | Exec allow/block | `blockExec: ["*"]` only |
 | Timeout | the engine kills the command and exits with 124 |
+| End with the caller (`dieWithParent`) | the engine watches its parent and stops on SIGTERM, SIGINT, SIGHUP and SIGQUIT |
 | Audit, diff, tracing, learning, dry run | no; a dry run fails without running the command |

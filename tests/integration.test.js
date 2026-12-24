@@ -127,7 +127,7 @@ describe('Integration Tests', () => {
     it('should allow writing and redirecting to /dev/null', async () => {
       const result = await new SaferExec()
         .disableNetwork()
-        .run('/bin/sh', ['-c', 'echo x > /dev/null && echo y >> /dev/null && echo z 2>/dev/null && head -c 4 /dev/zero | wc -c']);
+        .run('/bin/sh', ['-c', 'echo x > /dev/null && echo y >> /dev/null && echo z 2>/dev/null && dd if=/dev/zero bs=4 count=1 2>/dev/null | wc -c']);
       strict.equal(result.exitCode, 0, `stderr: ${result.stderr}`);
       strict.ok(result.stdout.includes('z'), `stdout: ${result.stdout}`);
       strict.ok(result.stdout.trim().endsWith('4'), `expected 4 bytes from /dev/zero, got: ${result.stdout}`);
@@ -308,7 +308,8 @@ describe('Integration Tests', () => {
       );
     });
 
-    it('should report the trace-libraries diagnostic as an engine message', async () => {
+    const untraced = process.platform === 'openbsd' && 'the OpenBSD engine traces nothing';
+    it('should report the trace-libraries diagnostic as an engine message', { skip: untraced }, async () => {
       const result = await new SaferExec()
         .traceLibraries()
         .run('sh', ['-c', 'echo trace-diag-check']);

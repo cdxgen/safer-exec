@@ -18,18 +18,15 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
 	"golang.org/x/sys/unix"
@@ -42,8 +39,21 @@ const (
 )
 
 // systemReadPaths can be read in every run. ld.so finds the libraries of
-// /usr/local/lib through its hints file.
-var systemReadPaths = []string{"/usr/lib", "/usr/libexec", "/usr/share", "/usr/local/lib", "/var/run/ld.so.hints", "/etc", "/tmp"}
+// /usr/local/lib through its hints file. Of /etc only what ordinary programs
+// read is listed, so that the command, also as root, cannot read the password
+// hashes, host keys and private keys next to it.
+var systemReadPaths = []string{
+	"/usr/lib", "/usr/libexec", "/usr/share", "/usr/local/lib", "/var/run/ld.so.hints", "/tmp",
+	// users and groups, without their passwords
+	"/etc/group", "/etc/passwd", "/etc/pwd.db",
+	// names of hosts and services
+	"/etc/hosts", "/etc/protocols", "/etc/resolv.conf", "/etc/rpc", "/etc/services",
+	// public certificates and the TLS configuration
+	"/etc/ssl/cert.pem", "/etc/ssl/openssl.cnf", "/etc/ssl/x509v3.cnf",
+	// configuration of the C library, the shell and common tools
+	"/etc/gitconfig", "/etc/ksh.kshrc", "/etc/localtime", "/etc/login.conf", "/etc/login.conf.d",
+	"/etc/magic", "/etc/malloc.conf", "/etc/man.conf", "/etc/mime.types", "/etc/shells", "/etc/termcap",
+}
 
 // systemWritePaths can be written in every run.
 var systemWritePaths = []string{"/tmp"}
@@ -82,9 +92,7 @@ func run(cfg config.ExecConfig) error {
 	case cfg.DumpProfile, cfg.ValidateProfile:
 		return errors.New("OpenBSD has no sandbox profile to print or validate, the command was not run")
 	}
-	// execve replaces the engine with the command, so a timeout needs a second
-	// process that waits for it.
-	if cfg.TimeoutMs > 0 {
+	if needsSupervisor(cfg) {
 		return supervise(cfg)
 	}
 
@@ -140,13 +148,19 @@ func run(cfg config.ExecConfig) error {
 	for _, path := range slices.Concat(systemWritePaths, writePaths) {
 		unveil(path, "rwcx")
 	}
+	// Redirecting output to /dev/null needs "c" besides "w". As root that
+	// also lets the command remove the device.
+	unveil("/dev/null", "rwc")
 	if err := unix.UnveilBlock(); err != nil {
 		return fmt.Errorf("locking unveil: %w", err)
 	}
 
 	// Build pledge promises based on config. prot_exec lets a program load
 	// shared objects at run time, which interpreters do for their modules.
-	promises := []string{"stdio", "rpath", "wpath", "cpath", "fattr", "flock", "dpath", "tty", "getpw", "proc", "exec", "prot_exec"}
+	// "tape" allows the ioctl with which dd asks a character device such as
+	// /dev/zero whether it is a tape drive. A tape drive itself is reached only
+	// through a grant.
+	promises := []string{"stdio", "rpath", "wpath", "cpath", "fattr", "flock", "dpath", "tty", "getpw", "proc", "exec", "prot_exec", "tape"}
 	if cfg.DisableNetwork {
 		// No network promises — no inet/dns access
 	} else {
@@ -190,72 +204,6 @@ func run(cfg config.ExecConfig) error {
 	return fmt.Errorf("starting %s: %w", cmdPath, err)
 }
 
-// supervise runs cfg in a second engine process and ends it, with exit code
-// 124, when the timeout passes. The command shares the user with this process,
-// so the timeout does not hold against a command that works to escape it.
-func supervise(cfg config.ExecConfig) error {
-	self, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("finding the engine for the timeout: %w", err)
-	}
-	timeout := time.Duration(cfg.TimeoutMs) * time.Millisecond
-	cfg.TimeoutMs = 0
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		return err
-	}
-	cmd := exec.Command(self, "--init")
-	cmd.Env = append(os.Environ(), "SAFER_EXEC_CONFIG_PATH=", "SAFER_EXEC_CONFIG="+string(data))
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if reportActive() {
-		cmd.ExtraFiles = []*os.File{reportOut}
-		cmd.Env = append(cmd.Env, "SAFER_EXEC_REPORT_FD=3")
-	}
-	// Without a terminal the command gets a process group of its own, which the
-	// timeout kills with everything in it. With one it stays in the foreground
-	// group, where it can read and gets Ctrl-C itself.
-	_, noTerminal := unix.IoctlGetTermios(0, unix.TIOCGETA)
-	group := noTerminal != nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: group}
-
-	signals := make(chan os.Signal, 8)
-	for _, s := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT} {
-		if !signal.Ignored(s) {
-			signal.Notify(signals, s)
-		}
-	}
-	defer signal.Stop(signals)
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("starting the engine: %w", err)
-	}
-	target := cmd.Process.Pid
-	if group {
-		target = -target
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	expired := time.After(timeout)
-	for {
-		select {
-		case s := <-signals:
-			if group || s == syscall.SIGTERM || s == syscall.SIGHUP {
-				_ = syscall.Kill(target, s.(syscall.Signal))
-			}
-		case <-expired:
-			_ = syscall.Kill(target, syscall.SIGKILL)
-			<-done
-			return &ExitError{Code: 124}
-		case err := <-done:
-			var exit *exec.ExitError
-			if errors.As(err, &exit) {
-				return &ExitError{Code: exitCodeOf(exit.ProcessState)}
-			}
-			return err
-		}
-	}
-}
-
 // unenforced returns the protections that cfg asks for and this engine cannot
 // give. read and write are the grants of the run.
 func unenforced(cfg config.ExecConfig, read, write []string) []string {
@@ -268,7 +216,7 @@ func unenforced(cfg config.ExecConfig, read, write []string) []string {
 
 	// pledge allows the network as a whole or not at all.
 	if !cfg.DisableNetwork {
-		add(len(cfg.AllowHosts) > 0 || len(cfg.AllowIPs) > 0, "allowHosts/allowIPs (pledge cannot tell destinations apart, every host is reachable; disableNetwork cuts the network)")
+		add(pinsHosts(cfg), "allowHosts/allowIPs (pledge cannot tell destinations apart, every host is reachable; disableNetwork cuts the network)")
 		add(len(cfg.AllowPorts) > 0 && !slices.Contains(cfg.AllowPorts, 0), "allowPorts (every port is reachable)")
 		add(len(cfg.AllowListen) > 0, "allowListen (the command can listen on any address)")
 		add(cfg.ProxyEgress, "proxyEgress (no proxy is started, and nothing would confine the command to it)")

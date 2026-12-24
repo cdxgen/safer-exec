@@ -388,13 +388,13 @@ const RELEASE_AFTER_KILL_MS = 1000;
  * @returns {boolean}
  */
 function stopsOnSigterm(config) {
-  return (platform() === 'linux' || platform() === 'darwin') && !!config.dieWithParent;
+  return ['linux', 'darwin', 'openbsd'].includes(platform()) && !!config.dieWithParent;
 }
 
 /**
  * Ends the engines of the runs that are still active. The engine leads a
  * process group of its own, so nothing else tells it that this process is
- * gone (the Linux and macOS engines also watch for it).
+ * gone (the Linux, macOS and OpenBSD engines also watch for it).
  */
 function endActiveEngines() {
   for (const [child, config] of activeEngines) {
@@ -431,8 +431,8 @@ function trackEngine(child, config) {
 /**
  * Starts the timeout of a run. At the timeout the engine is killed, and a
  * moment later the output pipes are closed, which a process that left the
- * engine's process group would otherwise hold open. A Linux or macOS engine with
- * dieWithParent is first asked to stop, so that it removes its cgroup and
+ * engine's process group would otherwise hold open. A Linux, macOS or OpenBSD engine
+ * with dieWithParent is first asked to stop, so that it removes its cgroup and
  * temporary files, and is killed that moment later if it has not ended.
  *
  * @param {import('node:child_process').ChildProcess} child - The engine

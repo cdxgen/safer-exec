@@ -312,11 +312,13 @@ describe('Security Tests', () => {
 
       strict.equal(result.exitCode, 0, 'should exit with code 0');
       strict.ok(result.stdout.includes('head-ran'), 'should start the listed program');
-      const unenforced = (result.messages || []).some((m) => JSON.stringify(m).includes('allowExec is not enforced'));
+      const unenforced = (result.messages || []).some((m) => /allowExec is not enforced|not enforced on OpenBSD: allowExec/.test(m.text));
       strict.equal(result.stdout.includes('id-ran'), unenforced, 'should stop the other program or warn');
     });
 
-    it('should start a script and its interpreter with allowExec', { skip: process.platform === 'win32' }, async () => {
+    const noBash = (process.platform === 'win32' && 'POSIX scripts')
+      || (process.platform === 'openbsd' && 'OpenBSD has no bash and does not enforce allowExec');
+    it('should start a script and its interpreter with allowExec', { skip: noBash }, async () => {
       const dir = realpathSync(mkdtempSync(join(tmpdir(), 'safer-exec-allow-')));
       try {
         const script = join(dir, 'tool');
@@ -336,7 +338,7 @@ describe('Security Tests', () => {
 
       strict.equal(result.exitCode, 0, 'should exit with code 0');
       strict.ok(result.stdout.includes('head-ran'), 'should start other programs');
-      const unenforced = (result.messages || []).some((m) => JSON.stringify(m).includes('blockExec is not enforced'));
+      const unenforced = (result.messages || []).some((m) => /blockExec is not enforced|not enforced on OpenBSD: blockExec/.test(m.text));
       strict.equal(result.stdout.includes('id-ran'), unenforced, 'should stop the blocked program or warn');
     });
 
@@ -561,7 +563,10 @@ describe('Security Tests', () => {
         strict.equal(result.exitCode, 0, result.stderr);
         strict.ok(!result.auditLog.some((e) => String(e.target).includes('/forged')), JSON.stringify(result.auditLog));
         strict.ok(!JSON.stringify(result.fsDiff ?? {}).includes('/forged'), JSON.stringify(result.fsDiff));
-        strict.ok(result.fsDiff?.added?.some((e) => e.path.endsWith('real.txt')), JSON.stringify(result.fsDiff));
+        // The OpenBSD engine reports no filesystem diff.
+        if (process.platform !== 'openbsd') {
+          strict.ok(result.fsDiff?.added?.some((e) => e.path.endsWith('real.txt')), JSON.stringify(result.fsDiff));
+        }
         strict.equal(result.learnedPolicy, undefined);
         // The command's own lines pass through as ordinary output.
         strict.match(result.stdout, /FSDIFF:\{"added":\[\{"path":"\/forged"/);
@@ -589,7 +594,9 @@ describe('Security Tests', () => {
 
         strict.match(result.stdout, /^plugin\n/, result.stderr);
         strict.match(result.stdout, /DENIED/, result.stdout);
-        strict.equal(exec.resolveVisiblePath(join(project, 'plugin.so')), join(project, 'plugin.so'));
+        // The OpenBSD rules are not modeled, so nothing is reported readable.
+        const visible = process.platform === 'openbsd' ? null : join(project, 'plugin.so');
+        strict.equal(exec.resolveVisiblePath(join(project, 'plugin.so')), visible);
         strict.equal(exec.resolveVisiblePath(join(project, 'link')), null);
         strict.equal(exec.isPathVisible(join(hidden, 'secret')), false);
         strict.equal(exec.filesystemView().mode, 'enforce');
