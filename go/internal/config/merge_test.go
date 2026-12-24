@@ -846,3 +846,20 @@ func TestWritePolicyFile_InvalidPath(t *testing.T) {
 		t.Logf("expected error for missing parent dir: %v", err)
 	}
 }
+
+// TestMergeKeepsPortsAndProtocols checks that requests to two ports of one host
+// and a suite negotiated with two groups stay apart.
+func TestMergeKeepsPortsAndProtocols(t *testing.T) {
+	request := HTTPAccessEntry{Method: "GET", Protocol: "https", Host: "example.com", Port: 443, Path: "/"}
+	other := request
+	other.Port = 8443
+	if got := mergeHTTPAccess([]HTTPAccessEntry{request}, []HTTPAccessEntry{other, request}); len(got) != 2 {
+		t.Errorf("merged requests = %+v, want both ports once", got)
+	}
+	cipher := CipherInfo{Name: "TLS_AES_256_GCM_SHA384", IANAID: 0x1302, Protocol: "TLSv1.3", Group: "x25519"}
+	hybrid := cipher
+	hybrid.Group = "X25519MLKEM768"
+	if got := mergeCiphers([]CipherInfo{cipher}, []CipherInfo{hybrid, cipher}); len(got) != 2 {
+		t.Errorf("merged ciphers = %+v, want both groups once", got)
+	}
+}

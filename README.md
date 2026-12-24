@@ -415,15 +415,15 @@ Every configuration method returns `this` for chaining. The `.run()` method retu
 | `blockTPM`               | `boolean`  | `false`         | Restrict hardware access to TPM device                                                                                                                                                                                                                                        |
 | `spoofAntiVM`            | `boolean`  | `false`         | Intercept debugger & virtualization checks                                                                                                                                                                                                                                    |
 | `traceLibraries`         | `boolean`  | `false`         | Track dynamic library loading (opt-in)                                                                                                                                                                                                                                        |
-| `traceHTTPURLs`          | `boolean`  | `false`         | Capture HTTPS request URLs via eBPF uprobes (Linux only, requires CAP_BPF)                                                                                                                                                                                                    |
+| `traceHTTPURLs`          | `boolean`  | `false`         | Capture HTTPS request URLs via eBPF uprobes (Linux only, requires root or `CAP_BPF`, `CAP_PERFMON` and `CAP_SYS_ADMIN`)                                                                                                                                                                                                    |
 | `allowEnvs`              | `string[]` | `[]`            | Host env vars to pass through (sanitized by default; also the opt-in for loader-control vars like `DYLD_*`, `LD_*`, `NODE_OPTIONS`, `DEVELOPER_DIR`, which are stripped otherwise)                                                                                            |
 | `allowHidden`            | `boolean`  | `false`         | Allow read/write access to hidden files and directories (dotfiles)                                                                                                                                                                                                            |
 | `registrySettings`       | `boolean` or `string[]` | follows the policy | The [registry settings](#registry-settings-registry-settings) preset: `false` turns it off, a list selects tool families                                                                                                                                                      |
 | `allowListen`            | `string[]` | `[]`            | IP addresses or ip:port strings to allow listening on (blocked by default, even on loopback)                                                                                                                                                                                  |
-| `traceCrypto`            | `boolean`  | `false`         | Enable cryptographic tracing. Linux: cipher suites and libraries through eBPF (needs `CAP_BPF`; the shared eBPF tracer also records `http-request` entries). All platforms: the TLS parameters of each connection through the egress proxy. Windows: crypto DLLs through ETW. |
+| `traceCrypto`            | `boolean`  | `false`         | Enable cryptographic tracing. Linux: cipher suites and libraries through eBPF (needs `CAP_BPF`, `CAP_PERFMON` and `CAP_SYS_ADMIN`; the shared eBPF tracer also records `http-request` entries). All platforms: the TLS parameters of each connection through the egress proxy. Windows: crypto DLLs through ETW. |
 | `cbomOutputPath`         | `string`   | `""`            | Write a CycloneDX CBOM JSON document to this path when `traceCrypto` is active                                                                                                                                                                                                |
 | `fetchTLS13Chains`       | `boolean`  | `false`         | After the run, fetch the TLS 1.3 certificate chains the proxy cannot observe, one handshake per allowed target that negotiated TLS 1.3, and resolve every recorded chain against the system roots (requires `proxyEgress`)                                                       |
-| `cryptoProbeMode`        | `string`   | `"tls-only"`    | Crypto probe depth: `"tls-only"` (default) captures TLS ciphers; `"operations"` also captures digest, encrypt, sign operations (higher overhead)                                                                                                                              |
+| `cryptoProbeMode`        | `string`   | `"tls-only"`    | Crypto probe depth: `"tls-only"` (default) captures TLS ciphers; `"operations"` also counts digest and AES operations (higher overhead)                                                                                                                              |
 
 ### Instance Methods
 
@@ -480,10 +480,10 @@ All methods return `this` for chaining except `.run()`, `.runPipe()` and the rea
 | `.registrySettings(setting?)`       | Keep, or with `false` drop, the registry variables and configuration files of package tools                                                                                                                               |
 | `.allowHidden(allow)`               | Allow/disallow access to hidden files and directories (dotfiles)                                                                                                                                                          |
 | `.allowListen(list)`                | Allow listening/binding on specific IP addresses or ip:port strings (blocked by default, even loopback)                                                                                                                   |
-| `.traceCrypto()`                    | Enable TLS cipher suite and crypto library detection: eBPF uprobes on Linux (which also record `http-request` entries), handshake parameters read by the egress proxy on every platform, crypto DLLs from ETW on Windows. |
+| `.traceCrypto()`                    | Enable TLS cipher suite and crypto library detection: handshakes read with eBPF on Linux (which also records `http-request` entries), handshake parameters read by the egress proxy on every platform, crypto DLLs from ETW on Windows. |
 | `.cbom(path)`                       | Set the output path for the CycloneDX CBOM JSON document (requires `.traceCrypto()`)                                                                                                                                      |
 | `.fetchTLS13Chains()`               | Fetch the TLS 1.3 chains the egress proxy cannot observe (TLS 1.3 encrypts the Certificate message), after the run, from each allowed target, and record the trust anchors the chains resolve to (requires `.proxyEgress()`)                                                              |
-| `.cryptoProbeMode(mode)`            | Set crypto probe depth: `"tls-only"` (default) or `"operations"` (also captures digest/sign ops)                                                                                                                          |
+| `.cryptoProbeMode(mode)`            | Set crypto probe depth: `"tls-only"` (default) or `"operations"` (also counts digest and AES operations)                                                                                                                          |
 | `.setUpDev(enable)`                 | Enabled by default. Pass `false` to disable minimal `/dev` setup inside sandbox. Linux-only.                                                                                                                              |
 | `.dieWithParent()`                  | Enabled by default. Kill sandboxed process with SIGKILL when parent dies (PR_SET_PDEATHSIG). Linux-only. Pass `false` to disable.                                                                                         |
 | `.newSession()`                     | Enabled by default. Disconnect from controlling terminal via setsid(). Linux-only. Pass `false` to disable.                                                                                                               |
@@ -509,7 +509,7 @@ All methods return `this` for chaining except `.run()`, `.runPipe()` and the rea
 | `.allowListen(...)`                    |   Yes   |  Yes  | Partial | No  | None (macOS), Unprivileged User Namespaces (Linux)                          | Blocks loopback port binding by default unless explicitly permitted. Windows: inbound cannot be scoped by port, so allowing listeners admits private-network inbound (an error under `.strict()`).                                                                                                                                                       |
 | `.allowPorts(...)`                     |   Yes   |  Yes  |   Yes   | No  | None                                                                        | Restricts outbound ports. macOS uses Seatbelt; Linux uses Landlock. Windows: WFP TCP port rules.                                                                                                                                                                                                                                                         |
 | `.proxyEgress()`                       |   Yes   |  Yes  |   Yes   | No  | None                                                                        | Local CONNECT proxy + `HTTP(S)_PROXY` injection; hostname allowlist enforced at CONNECT time. macOS additionally confines all egress to the proxy port. Windows: WFP confines all container egress to the proxy endpoint; clients that ignore the proxy variables cannot connect.                                                                        |
-| `.allowUrls(...)`                      |   No    |  Yes  |   No    | No  | `CAP_BPF`, `CAP_PERFMON`                                                    | Requires eBPF tracing engine.                                                                                                                                                                                                                                                                                                                            |
+| `.allowUrls(...)`                      |   No    |  Yes  |   No    | No  | `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_ADMIN`                                   | Requires eBPF tracing engine.                                                                                                                                                                                                                                                                                                                            |
 | `.readPaths(...)` / `.writePaths(...)` |   Yes   |  Yes  |   Yes   | No  | None (macOS), Unprivileged User Namespaces (Linux)                          | Restricts filesystem access. macOS uses Seatbelt; Linux uses Mount Namespaces. Windows: BaseContainer grants; everything else is invisible except the read-only Windows directory.                                                                                                                                                                       |
 | `.disableNetwork()`                    |   Yes   |  Yes  |   Yes   | No  | None (macOS), Unprivileged User Namespaces (Linux)                          | macOS blocks outbound; Linux unshares Net Namespace. Windows: blocks inbound and outbound traffic.                                                                                                                                                                                                                                                       |
 | `.maxMemory(...)`                      |   Yes   |  Yes  |   Yes   | No  | None (macOS), Cgroups write permission (Linux)                              | macOS: `RLIMIT_AS`. Linux: cgroups v2 `memory.max`. Windows: Job-wide committed-memory limit; the workload is terminated (exit 137) when it is exceeded.                                                                                                                                                                                                 |
@@ -532,8 +532,8 @@ All methods return `this` for chaining except `.run()`, `.runPipe()` and the rea
 | `.blockTPM()`                          |   No    |  Yes  |   No    | No  | Unprivileged User Namespaces                                                | Linux-only. Restricts access to `/dev/tpm*`.                                                                                                                                                                                                                                                                                                             |
 | `.spoofAntiVM()`                       |   No    |  Yes  |   No    | No  | Unprivileged User Namespaces                                                | Linux-only. Conceals sandbox execution details.                                                                                                                                                                                                                                                                                                          |
 | `.traceLibraries()`                    |   Yes   |  Yes  |   Yes   | No  | None (macOS, Linux); an elevated process (Windows)                          | macOS: `DYLD_INSERT_LIBRARIES`. Linux: `LD_AUDIT`. Windows: ETW image-load events, outside the container.                                                                                                                                                                                                                                                |
-| `.traceHTTPURLs()`                     |   No    |  Yes  |   No    | No  | `CAP_BPF`, `CAP_PERFMON`                                                    | Linux eBPF TLS uprobes.                                                                                                                                                                                                                                                                                                                                  |
-| `.traceCrypto()`                       | Partial |  Yes  | Partial | No  | `CAP_BPF`, `CAP_PERFMON` (Linux eBPF); an elevated process for Windows DLLs | Linux: eBPF uprobes. Every platform: TLS version, cipher suite and key-exchange group of each connection through `.proxyEgress()`. Windows: crypto DLLs from ETW.                                                                                                                                                                                        |
+| `.traceHTTPURLs()`                     |   No    |  Yes  |   No    | No  | `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_ADMIN`                                   | Linux eBPF TLS uprobes.                                                                                                                                                                                                                                                                                                                                  |
+| `.traceCrypto()`                       | Partial |  Yes  | Partial | No  | `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_ADMIN` (Linux eBPF); an elevated process for Windows DLLs | Linux: handshakes read from system calls with eBPF. Every platform: TLS version, cipher suite and key-exchange group of each connection through `.proxyEgress()`. Windows: crypto DLLs from ETW.                                                                                                                                                                                        |
 
 ### Static Methods
 
@@ -1219,15 +1219,15 @@ Enable opt-in capture of outbound HTTPS request URLs and methods by attaching eB
 Both **HTTP/1.x** and **HTTP/2** are supported:
 
 - HTTP/1.x: request line and `Host` header are parsed directly from the plaintext write buffer.
-- HTTP/2: HEADERS frames are decoded using HPACK (RFC 7541). The tracer maintains a per-connection dynamic compression table (keyed by the `SSL*` pointer) so headers compressed with dynamic table references are correctly decoded across successive writes on the same connection.
+- HTTP/2: HEADERS frames are decoded using HPACK (RFC 7541). The tracer maintains a per-connection dynamic compression table (keyed by the process and the `SSL*` pointer) so headers compressed with dynamic table references are correctly decoded across successive writes on the same connection.
 
 **Platform requirements:**
 
 - Linux kernel ≥ 5.8 (BPF ring buffer support), `amd64` or `arm64`
-- `CAP_BPF` + `CAP_PERFMON` in the init user namespace (typically requires running as root or with those capabilities granted)
+- `CAP_BPF`, `CAP_PERFMON` and `CAP_SYS_ADMIN` in the init user namespace (run as root, or grant them to the engine with `setcap`). The kernel requires `CAP_SYS_ADMIN` for the probes on TLS libraries
 - Supported TLS libraries: OpenSSL/BoringSSL (`libssl.so`), GnuTLS (`libgnutls.so`), Go's built-in `crypto/tls`
 
-When requirements are not met the flag is silently ignored; execution continues without HTTP tracing.
+When the requirements are not met, the engine prints a warning and the command runs without HTTP tracing.
 
 ```bash
 # Capture HTTPS URLs during audit mode
@@ -1276,7 +1276,9 @@ On Linux only the requests of the command and of the processes it starts are rec
 | `go_tls_uprobe`    | Go built-in `crypto/tls` (Go binaries) |
 | `gnutls_uprobe`    | GnuTLS (`libgnutls.so`)                |
 
-Enable opt-in capture of TLS cipher suites and cryptographic library identities using eBPF uretprobes on OpenSSL/GnuTLS cipher negotiation functions. On Linux, crypto tracing starts the same eBPF tracer as `--trace-http-urls`, so `http-request` entries are recorded too. It does not turn URL tracing on: macOS and Windows, where URL tracing is unavailable, read TLS parameters through the egress proxy instead and do not warn about URL tracing.
+## Crypto Tracing (`--trace-crypto`)
+
+Enable opt-in capture of TLS cipher suites and cryptographic library identities by reading the TLS handshakes of the command and of the processes it starts, whatever TLS library they use. On Linux, crypto tracing starts the same eBPF tracer as `--trace-http-urls`, so `http-request` entries are recorded too. It does not turn URL tracing on: macOS and Windows, where URL tracing is unavailable, read TLS parameters through the egress proxy instead and do not warn about URL tracing.
 
 ### TLS parameters through the egress proxy (all platforms)
 
@@ -1292,19 +1294,17 @@ Because a server can present a different chain to a different ClientHello, the f
 
 On Windows, `traceCrypto` also records crypto DLLs the workload loads (CNG, Schannel, CryptoAPI providers, and bundled OpenSSL, GnuTLS, wolfSSL, libsodium, NSS and others) with their file versions, from the same ETW session as `traceLibraries` (an elevated process is needed). Programs that build their TLS stack in (Node.js, Go, Rust, Java) load no crypto DLL; their connections still appear through the proxy.
 
-### Unified Socket-Level Handshake & SNI Fallback Tracing
+### Handshakes read from system calls (Linux)
 
-To ensure robustness, `safer-exec` intercepts TCP socket handshakes at the socket level using kernel tracepoints (`sys_enter_connect`, `sys_enter_write`, `sys_enter_sendto`, etc.). It automatically parses TLS `ClientHello` (SNI) and `ServerHello` records from socket buffers to resolve hostnames and negotiated ciphers for statically-compiled languages (such as Go or Rust) that bypass dynamic library wrappers.
+On Linux, `safer-exec` reads the negotiated parameters from the `ServerHello`, which is not encrypted even in TLS 1.3. eBPF programs on the `read`, `recvfrom`, `readv` and `recvmsg` system calls, and on their sending counterparts, put the start of the record together again when a program reads it in several pieces, as OpenSSL, GnuTLS, Java and Go do. No symbol of the TLS library is needed, so statically linked and stripped programs are covered, and a handshake is reported whether or not an HTTP request was recorded on the connection. A TLS 1.3 handshake also gives the key-exchange group (`group`, `postQuantum`).
+
+If HTTPS requests were recorded but their TLS details are unknown, or if the kernel had to drop events, the engine prints a warning, so that an incomplete CBOM can be told apart from that of a program without TLS. See [crypto tracing](docs/crypto-tracing.md#ebpf-tracing-on-linux) for the cases that are not covered.
 
 ### Cryptographic Operations Auditing (beyond TLS)
 
-When `cryptoProbeMode` is set to `"operations"`, `safer-exec` attaches uprobes to common system cryptography functions (such as OpenSSL `MD5_Init`, `SHA1_Init`, `SHA224_Init`, `SHA256_Init`, `SHA384_Init`, `SHA512_Init`, `AES_set_encrypt_key` and `AES_set_decrypt_key` or Go internal crypto routines `crypto/sha256.block`, `crypto/aes.encryptBlock`). This captures local, non-network cryptographic operations (hashing, symmetric encryption/decryption) and exports them in the CycloneDX Cryptography Bill of Materials (CBOM).
+When `cryptoProbeMode` is set to `"operations"`, `safer-exec` counts the calls each process makes to the digest and AES key setup functions of the system's OpenSSL (`MD5_Init`, `SHA1_Init`, `SHA224_Init`, `SHA256_Init`, `SHA384_Init`, `SHA512_Init`, `AES_set_encrypt_key` and `AES_set_decrypt_key`) and adds them to the crypto result and the CBOM, also for processes that make no network connection. Programs that contain their own crypto library are not covered, and OpenSSL uses other, internal functions for AES on processors with AES instructions.
 
-### File and Execution Auditing via LSM BPF
-
-On kernels supporting Linux Security Modules (LSM) BPF (kernel ≥ 5.7), `safer-exec` attaches to LSM hooks (`bprm_check_security` and `file_open`). Using the kernel `bpf_d_path` helper, it dynamically audits process context, absolute files, and executions, providing kernel-level runtime observability and policy verification.
-
-**Platform requirements:** identical to `--trace-http-urls` (Linux ≥ 5.8, `CAP_BPF` + `CAP_PERFMON`, `amd64` or `arm64`).
+**Platform requirements:** identical to `--trace-http-urls` (Linux ≥ 5.8, `amd64` or `arm64`, `CAP_BPF`, `CAP_PERFMON` and `CAP_SYS_ADMIN`). Without `CAP_SYS_ADMIN`, handshakes are still read, but HTTPS requests and operations are not recorded.
 
 ### CLI
 
@@ -1312,7 +1312,7 @@ On kernels supporting Linux Security Modules (LSM) BPF (kernel ≥ 5.7), `safer-
 # Capture cipher suites and emit a CycloneDX CBOM
 safer-exec --trace-crypto --cbom-output=cbom.json -- node index.js
 
-# Also capture digest, encrypt, sign operations (higher overhead)
+# Also count digest and AES operations (higher overhead)
 safer-exec --trace-crypto --crypto-probe-mode=operations --cbom-output=cbom.json -- node index.js
 
 # Combine with learn mode to record ciphers in the policy file
@@ -1331,7 +1331,7 @@ const result = await new SaferExec()
   .traceCrypto() // enable cipher + library tracing
   .cbom("./cbom.json") // write CycloneDX CBOM on exit
   .fetchTLS13Chains() // fetch the TLS 1.3 chains the proxy cannot see
-  .cryptoProbeMode("operations") // also capture digest/sign ops
+  .cryptoProbeMode("operations") // also count digest and AES operations
   .run("node", ["index.js"]);
 
 // result.crypto — cryptographic observations
@@ -1363,7 +1363,7 @@ const result = await new SaferExec()
 
 ### Real-Time Event-Driven Crypto Auditing
 
-When both `.enableAudit()` and `.traceCrypto()` are enabled, cryptographic events are parsed and emitted in real-time as `audit` events on the `SaferExec` instance:
+When both `.enableAudit()` and `.traceCrypto()` are enabled, the crypto results are emitted as `audit` events on the `SaferExec` instance. On Linux they arrive when the command has ended, whether or not it succeeded, because only then has every handshake been read:
 
 ```js
 const exec = new SaferExec().traceCrypto().enableAudit();
@@ -1408,11 +1408,6 @@ Additionally, standard `"http-request"` audit events are enriched with cipher, p
 ### Cipher Allowlisting
 
 When `--trace-crypto` / `.traceCrypto()` is active, you can restrict the allowed TLS cipher suites. If a sandboxed command negotiates a TLS connection using a cipher suite not explicitly in the allowlist, a `cipher-violation` audit event is emitted.
-
-To ensure high reliability across stripped libraries and older or unprivileged kernels (e.g., GitHub Actions runner environments), `safer-exec` employs a dual-mechanism fallback architecture:
-
-1. **Map-Based Entry Tracing:** Function parameters (such as the `SSL*` or `cipher*` pointers) are captured at the function entry `uprobes` and stored in BPF maps indexed by thread IDs. Exit `uretprobes` look up the connection context from these maps rather than trying to read parameters directly from registers at return, avoiding verifier rejections.
-2. **TLS Handshake Record Parsing Fallback:** A fallback packet decoder hooks standard read/recv library calls or intercept socket connection state (`sys_enter_connect` tracepoint / socket-level events) to parse unencrypted ClientHello and ServerHello records directly from raw TCP buffers, extracting negotiated cipher suites and destination hostnames (SNI) even if target libraries lack symbol tables. The SNI parsing (`parseSNI` function) tracks the standard TLS Handshake Record (record type `0x16` and Handshake type `0x01` ClientHello), navigating through the TLS header, ClientHello session parameters, cipher suite list, compression formats, and extension blocks to pinpoint the Server Name Indication list (type `0x0000` per RFC 6066) and extract the exact HostName.
 
 **CLI:**
 
@@ -1701,7 +1696,7 @@ await exec.run("npm", ["install"]);
 
 | Platform                      | Behaviour                                                                          |
 | ----------------------------- | ---------------------------------------------------------------------------------- |
-| **Linux ≥ 5.8, root/CAP_BPF** | Full enforcement — violations logged, ports auto-allowed in Landlock               |
+| **Linux ≥ 5.8, root** (or the capabilities above) | Full enforcement — violations logged, ports auto-allowed in Landlock               |
 | **Linux — eBPF unavailable**  | Warning printed (`http-trace: eBPF HTTP tracing not supported`); URL rules ignored |
 | **macOS**                     | Warning printed (`http-trace: ... will be ignored on macOS`); URL rules ignored    |
 

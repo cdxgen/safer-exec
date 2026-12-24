@@ -125,7 +125,7 @@ Options:
   --trace-libraries          Track dynamically loaded libraries at runtime (Windows: needs an elevated prompt)
   --trace-output-file=<file> Write tracked libraries to file (implies trace-libraries)
   --trace-temp-dir=<dir>     Temporary directory to extract dynamic library helper to (implies trace-libraries)
-  --trace-http-urls          Capture HTTPS request URLs/methods via eBPF TLS uprobes (Linux only, requires CAP_BPF)
+  --trace-http-urls          Capture HTTPS request URLs/methods via eBPF TLS uprobes (Linux only, requires root or CAP_BPF, CAP_PERFMON and CAP_SYS_ADMIN)
   --trace-crypto             Enable cryptographic tracing: cipher suites, libraries (on Linux also records HTTP requests)
   --cbom-output=<file>       Write CycloneDX CBOM JSON to file (requires --trace-crypto)
   --fetch-tls13-chains       Fetch TLS 1.3 chains the proxy could not observe, after

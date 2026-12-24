@@ -3,6 +3,7 @@ package httptrace
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"testing"
 
 	"golang.org/x/net/http2/hpack"
@@ -285,6 +286,16 @@ func TestIsHTTP2(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "DATA frame before the next request",
+			data: append(buildH2Frame(0x0, 0x1, 1, []byte("body")), buildH2Frame(0x1, 0x5, 3, []byte{0x82, 0x84})...),
+			want: true,
+		},
+		{
+			name: "zero bytes",
+			data: make([]byte, 16),
+			want: false,
+		},
+		{
 			name: "HTTP/1.x request",
 			data: []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"),
 			want: false,
@@ -309,7 +320,7 @@ func TestIsHTTP2(t *testing.T) {
 	}
 }
 
-func TestParseHTTP2Frames(t *testing.T) {
+func TestHTTP2DecoderFrames(t *testing.T) {
 	tests := []struct {
 		name       string
 		buildData  func() []byte
@@ -417,11 +428,8 @@ func TestParseHTTP2Frames(t *testing.T) {
 			wantOK: false,
 		},
 		{
-			name: "dynamic table: second request reuses prior entry",
+			name: "two requests in one buffer",
 			buildData: func() []byte {
-				// This test uses a shared decoder to verify that the dynamic
-				// table carries over between calls, handled by the caller.
-				// We just verify the second HEADERS frame is parseable.
 				var buf bytes.Buffer
 				block1 := encodeH2Headers("GET", "/first", "example.com", "https")
 				buf.Write(buildH2Frame(http2FrameTypeHeaders, 0x5, 1, block1))
@@ -430,7 +438,7 @@ func TestParseHTTP2Frames(t *testing.T) {
 				return buf.Bytes()
 			},
 			wantMethod: "GET",
-			wantPath:   "/first", // first HEADERS wins
+			wantPath:   "/first",
 			wantHost:   "example.com",
 			wantOK:     true,
 		},
@@ -438,25 +446,155 @@ func TestParseHTTP2Frames(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			dec := hpack.NewDecoder(4096, nil)
-			method, path, query, host, ok := ParseHTTP2Frames(tc.buildData(), dec)
-			if ok != tc.wantOK {
-				t.Errorf("ok=%v want=%v (method=%q path=%q host=%q)", ok, tc.wantOK, method, path, host)
+			got := NewHTTP2Decoder().Requests(tc.buildData())
+			if !tc.wantOK {
+				if len(got) != 0 {
+					t.Errorf("unexpected requests %+v", got)
+				}
 				return
 			}
-			if !ok {
-				return
+			want := HTTP2Request{Method: tc.wantMethod, Path: tc.wantPath, Host: tc.wantHost}
+			if len(got) == 0 || got[0] != want {
+				t.Errorf("got %+v, want first %+v", got, want)
 			}
-			if method != tc.wantMethod {
-				t.Errorf("method=%q want=%q", method, tc.wantMethod)
-			}
-			if path != tc.wantPath {
-				t.Errorf("path=%q want=%q", path, tc.wantPath)
-			}
-			if host != tc.wantHost {
-				t.Errorf("host=%q want=%q", host, tc.wantHost)
-			}
-			_ = query
 		})
 	}
+}
+
+// h2Client encodes header blocks the way a client does, with one dynamic table
+// for the connection.
+type h2Client struct {
+	buf bytes.Buffer
+	enc *hpack.Encoder
+}
+
+func newH2Client() *h2Client {
+	c := &h2Client{}
+	c.enc = hpack.NewEncoder(&c.buf)
+	return c
+}
+
+// block encodes name, value pairs.
+func (c *h2Client) block(pairs ...string) []byte {
+	c.buf.Reset()
+	for i := 0; i < len(pairs); i += 2 {
+		c.enc.WriteField(hpack.HeaderField{Name: pairs[i], Value: pairs[i+1]})
+	}
+	return append([]byte(nil), c.buf.Bytes()...)
+}
+
+func (c *h2Client) get(path string) []byte {
+	return c.block(":method", "GET", ":authority", "example.com", ":path", path)
+}
+
+func headersFrame(stream uint32, block []byte) []byte {
+	return buildH2Frame(http2FrameTypeHeaders, 0x4, stream, block)
+}
+
+func checkRequests(t *testing.T, step string, got []HTTP2Request, want ...HTTP2Request) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Errorf("%s: got %+v, want %+v", step, got, want)
+	}
+}
+
+func getRequest(path, host string) HTTP2Request {
+	return HTTP2Request{Method: "GET", Path: path, Host: host}
+}
+
+func TestHTTP2DecoderSeveralRequests(t *testing.T) {
+	c, d := newH2Client(), NewHTTP2Decoder()
+	data := slices.Concat(http2Preface,
+		headersFrame(1, c.get("/a?x=1")),
+		buildH2Frame(http2FrameTypeData, 0, 1, []byte("body")),
+		headersFrame(1, c.block("grpc-status", "0", "x-trailer", "yes")), // trailers
+		headersFrame(3, c.get("/b")),
+	)
+	checkRequests(t, "first write", d.Requests(data),
+		HTTP2Request{Method: "GET", Path: "/a", Query: "x=1", Host: "example.com"},
+		getRequest("/b", "example.com"))
+	// Refers to entries added by the first write, the trailers' among them.
+	checkRequests(t, "second write",
+		d.Requests(headersFrame(5, c.block(":method", "GET", ":authority", "example.com", ":path", "/b", "x-trailer", "yes"))),
+		getRequest("/b", "example.com"))
+	checkRequests(t, "CONNECT",
+		d.Requests(headersFrame(7, c.block(":method", "CONNECT", ":authority", "proxy:443"))),
+		HTTP2Request{Method: "CONNECT", Host: "proxy:443"})
+}
+
+func TestHTTP2DecoderContinuation(t *testing.T) {
+	c, d := newH2Client(), NewHTTP2Decoder()
+	block := c.get("/long")
+	first := buildH2Frame(http2FrameTypeHeaders, 0, 1, block[:3])
+	second := buildH2Frame(http2FrameTypeContinuation, 0, 1, block[3:5])
+	third := buildH2Frame(http2FrameTypeContinuation, 0x4, 1, block[5:])
+	checkRequests(t, "HEADERS", d.Requests(first))
+	checkRequests(t, "CONTINUATION", d.Requests(second))
+	checkRequests(t, "END_HEADERS", d.Requests(third), getRequest("/long", "example.com"))
+}
+
+// TestHTTP2DecoderLostData loses the block that added "/lost" to the client's
+// table. Later references must never resolve to another entry.
+func TestHTTP2DecoderLostData(t *testing.T) {
+	for name, lose := range map[string]func(frame []byte) []byte{
+		"cut inside the frame":        func(f []byte) []byte { return f[:len(f)-2] },
+		"cut inside the frame header": func(f []byte) []byte { return f[:5] },
+		"cut after a whole DATA frame": func([]byte) []byte {
+			return buildH2Frame(http2FrameTypeData, 0, 1, make([]byte, 100))[:50]
+		},
+	} {
+		c, d := newH2Client(), NewHTTP2Decoder()
+		checkRequests(t, name, d.Requests(headersFrame(1, c.get("/old"))), getRequest("/old", "example.com"))
+		checkRequests(t, name, d.Requests(lose(headersFrame(3, c.get("/lost")))))
+		// The host and "/lost" are references to entries that are gone.
+		checkRequests(t, name, d.Requests(headersFrame(5, c.get("/lost"))))
+		checkRequests(t, name, d.Requests(headersFrame(7, c.get("/new"))), getRequest("/new", ""))
+		checkRequests(t, name, d.Requests(headersFrame(9, c.get("/new"))), getRequest("/new", ""))
+		// The preface starts a connection with a table of its own.
+		fresh := newH2Client()
+		checkRequests(t, name, d.Requests(slices.Concat(http2Preface, headersFrame(1, fresh.get("/again")))),
+			getRequest("/again", "example.com"))
+		checkRequests(t, name, d.Requests(headersFrame(3, fresh.get("/again"))), getRequest("/again", "example.com"))
+	}
+}
+
+func TestHTTP2DecoderRejects(t *testing.T) {
+	c := newH2Client()
+	block := c.get("/x")
+	huge := make([]byte, 16<<10)
+	oversized := buildH2Frame(http2FrameTypeHeaders, 0, 1, huge)
+	for i := 0; i < 8; i++ {
+		oversized = append(oversized, buildH2Frame(http2FrameTypeContinuation, 0, 1, huge)...)
+	}
+	for name, data := range map[string][]byte{
+		"even stream":                 headersFrame(2, block),
+		"stream zero":                 headersFrame(0, block),
+		"lone CONTINUATION":           buildH2Frame(http2FrameTypeContinuation, 0x4, 1, block),
+		"padding longer than payload": buildH2Frame(http2FrameTypeHeaders, 0xc, 1, []byte{200, 0x82}),
+		"frame inside a header block": slices.Concat(buildH2Frame(http2FrameTypeHeaders, 0, 1, block), buildH2Frame(http2FrameTypeData, 0, 1, nil)),
+		"oversized header block":      oversized,
+		"bad HPACK":                   headersFrame(1, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}),
+	} {
+		d := NewHTTP2Decoder()
+		checkRequests(t, name, d.Requests(data))
+		if len(d.block) > http2MaxHeaderBlock {
+			t.Errorf("%s: %d bytes held", name, len(d.block))
+		}
+		checkRequests(t, name+", next write", d.Requests(headersFrame(1, []byte{0x82, 0x84})), getRequest("/", ""))
+	}
+}
+
+func FuzzHTTP2Decoder(f *testing.F) {
+	c := newH2Client()
+	f.Add(slices.Concat(http2Preface, headersFrame(1, c.get("/a"))), headersFrame(3, c.get("/a")))
+	f.Add(buildH2Frame(http2FrameTypeHeaders, 0x2c, 1, []byte{2, 0, 0, 0, 0, 9, 0x82, 0x84, 0, 0}), []byte{0, 0})
+	f.Fuzz(func(t *testing.T, first, second []byte) {
+		d := NewHTTP2Decoder()
+		IsHTTP2(first)
+		d.Requests(first)
+		d.Requests(second)
+		if len(d.block) > http2MaxHeaderBlock {
+			t.Fatalf("%d bytes held", len(d.block))
+		}
+	})
 }

@@ -26,6 +26,7 @@ import (
 	"github.com/cdxgen/safer-exec/go/internal/fsdiff"
 	"github.com/cdxgen/safer-exec/go/internal/httptrace"
 	"github.com/cdxgen/safer-exec/go/internal/learner"
+	"github.com/cdxgen/safer-exec/go/internal/tlsobserve"
 )
 
 const cgroupV2Root = "/sys/fs/cgroup"
@@ -268,8 +269,8 @@ func run(cfg config.ExecConfig) error {
 	var followed bool // the tracer follows the processes this one starts
 	var cryptoResult *config.CryptoResult
 
-	// emitDiff and emitCrypto report a finished run's filesystem diff and
-	// crypto observations, in full and in reduced isolation alike.
+	// emitDiff and reportTrace report a finished run's filesystem diff and
+	// traced observations, in full and in reduced isolation alike.
 	emitDiff := func() {
 		if !cfg.EnableDiff || beforeSnap == nil {
 			return
@@ -280,14 +281,19 @@ func run(cfg config.ExecConfig) error {
 			}
 		}
 	}
-	// emitCrypto combines the eBPF observations with the TLS parameters the
-	// egress proxy saw (the only source when eBPF is missing).
-	emitCrypto := func() {
+	// reportTrace is called once the tracer is closed. It combines the eBPF
+	// observations with the TLS parameters the egress proxy saw (the only
+	// source when eBPF is missing).
+	reportTrace := func() {
+		if httpTracer != nil {
+			reportURLViolations(cfg.AllowURLRules, httpEvents)
+			if cfg.TraceCrypto {
+				cryptoResult = buildCryptoResult(httpTracer, httpEvents, cfg.CryptoProbeMode == "operations")
+			}
+			warnTraceGaps(httpTracer, cfg.TraceCrypto, httpEvents)
+		}
 		if !cfg.TraceCrypto {
 			return
-		}
-		if httpTracer != nil {
-			cryptoResult = buildCryptoResult(httpTracer, httpEvents, cfg.CryptoProbeMode == "operations")
 		}
 		if proxy != nil {
 			proxy.fetchMissingChains(cfg)
@@ -301,7 +307,7 @@ func run(cfg config.ExecConfig) error {
 		if err == nil {
 			emitDiff()
 		}
-		emitCrypto()
+		reportTrace()
 		return err
 	}
 
@@ -317,7 +323,7 @@ func run(cfg config.ExecConfig) error {
 
 			// Enable crypto tracing if requested
 			if cfg.TraceCrypto {
-				if err3 := httpTracer.EnableCryptoTracing(); err3 != nil {
+				if err3 := httpTracer.EnableCryptoTracing(cfg.CryptoProbeMode == "operations"); err3 != nil {
 					warnf("crypto-trace: %v", err3)
 				} else if !followed {
 					// Cipher probes run against all PIDs so they fire before we
@@ -485,15 +491,18 @@ func run(cfg config.ExecConfig) error {
 				closeHTTPTracer()
 				// Output diff even if killed by limits
 				emitDiff()
+				reportTrace()
 				return nil
 			}
 			closeHTTPTracer()
+			reportTrace()
 			if code == -1 {
 				infof("process killed by signal: %v", exitErr.ProcessState.String())
 			}
 			return &ExitError{Code: code}
 		}
 		closeHTTPTracer()
+		reportTrace()
 		return fmt.Errorf("running sandboxed process: %w", err)
 	}
 
@@ -506,24 +515,6 @@ func run(cfg config.ExecConfig) error {
 
 	closeHTTPTracer()
 
-	// Enforce AllowURLRules against captured HTTP events (Linux-only, requires TraceHTTPURLs).
-	// This is observational enforcement: Landlock already restricts ports; we surface
-	// per-URL violations as structured audit entries so callers know exactly which
-	// URL patterns the command tried to reach outside the declared policy.
-	if len(cfg.AllowURLRules) > 0 && len(httpEvents) > 0 {
-		compiledRules := config.CompileURLRules(cfg.AllowURLRules)
-		for i := range httpEvents {
-			e := &httpEvents[i]
-			if !config.MatchesAny(compiledRules, e.Method, e.Protocol, e.Host, e.Port, e.Path) {
-				e.Blocked = true
-				targetURL := e.Protocol + "://" + e.Host + e.Path
-				logAuditEntry("url-violation", targetURL)
-				infof("url-violation: %s %s://%s%s (pid %d) — no matching AllowURLRule",
-					e.Method, e.Protocol, e.Host, e.Path, e.PID)
-			}
-		}
-	}
-
 	// If EnableLearn was true, send the learning events to the learner
 	if cfg.EnableLearn && len(httpEvents) > 0 {
 		// Ensure learner gets http events as file access events
@@ -532,7 +523,7 @@ func run(cfg config.ExecConfig) error {
 		}
 	}
 
-	emitCrypto()
+	reportTrace()
 
 	return nil
 }
@@ -648,9 +639,30 @@ func collectHTTPEvents(tracer httptrace.Tracer, audit bool, entries *[]config.HT
 	return done
 }
 
-// buildCryptoResult aggregates detected libraries, cipher suites and, with
-// operations, the primitives called by the processes that made requests. Call
-// it after closing the tracer: only then has every handshake been processed.
+// reportURLViolations marks and reports the requests no rule allows. It is an
+// audit, not a block: Landlock restricts the ports, and the request has already
+// been made. Without rules every request is allowed.
+func reportURLViolations(rules []config.AllowURLRule, httpEvents []config.HTTPAccessEntry) {
+	if len(rules) == 0 {
+		return
+	}
+	compiled := config.CompileURLRules(rules)
+	for i := range httpEvents {
+		e := &httpEvents[i]
+		if config.MatchesAny(compiled, e.Method, e.Protocol, e.Host, e.Port, e.Path) {
+			continue
+		}
+		e.Blocked = true
+		logAuditEntry("url-violation", e.Protocol+"://"+e.Host+e.Path)
+		infof("url-violation: %s %s://%s%s (pid %d): no matching AllowURLRule",
+			e.Method, e.Protocol, e.Host, e.Path, e.PID)
+	}
+}
+
+// buildCryptoResult aggregates detected libraries, the cipher suites of every
+// TLS handshake and request and, with operations, the primitives each process
+// called. Call it after closing the tracer: only then has every handshake been
+// processed.
 func buildCryptoResult(tracer httptrace.Tracer, httpEvents []config.HTTPAccessEntry, operations bool) *config.CryptoResult {
 	result := &config.CryptoResult{Platform: "linux"}
 
@@ -672,7 +684,7 @@ func buildCryptoResult(tracer httptrace.Tracer, httpEvents []config.HTTPAccessEn
 		if e.Cipher != "" {
 			continue
 		}
-		if cr, found := tracer.CipherForConnID(0, e.PID); found {
+		if cr, found := tracer.CipherForConnID(0, e.PID); found && cr.Name != "" {
 			e.Cipher = cr.Name
 			e.CipherIANAName = cr.IANAName
 			e.CipherIANAID = cr.IANAID
@@ -681,49 +693,20 @@ func buildCryptoResult(tracer httptrace.Tracer, httpEvents []config.HTTPAccessEn
 		}
 	}
 
-	// Deduplicate ciphers and collect operations
-	seenCiphers := make(map[string]bool)
-	seenPIDs := make(map[uint32]bool)
+	result.Ciphers = tracedCiphers(tracer.Handshakes(), httpEvents)
 
-	for _, e := range httpEvents {
-		if operations && !seenPIDs[e.PID] {
-			seenPIDs[e.PID] = true
-			for _, op := range tracer.OperationsForPID(e.PID) {
+	if operations {
+		for _, pid := range tracer.OperationPIDs() {
+			for _, op := range tracer.OperationsForPID(pid) {
 				result.Operations = append(result.Operations, config.CryptoOperation{
 					Type:      op.Type,
 					Algorithm: op.Algorithm,
 					Library:   "OpenSSL/Go internal",
-					PID:       e.PID,
+					PID:       pid,
 					Count:     uint64(op.Count),
 				})
 			}
 		}
-		if e.Cipher == "" {
-			continue
-		}
-		key := e.Cipher + ":" + e.CryptoLibrary
-		if seenCiphers[key] {
-			continue
-		}
-		seenCiphers[key] = true
-
-		dec := httptrace.DecomposeCipherName(e.Cipher)
-		result.Ciphers = append(result.Ciphers, config.CipherInfo{
-			Name:           e.Cipher,
-			IANAName:       e.CipherIANAName,
-			IANAID:         e.CipherIANAID,
-			Protocol:       e.TLSVersion,
-			Bits:           e.CipherBits,
-			KeyExchange:    dec.KeyExchange,
-			Authentication: dec.Authentication,
-			Encryption:     dec.Encryption,
-			EncryptionBits: dec.EncryptionBits,
-			Hash:           dec.Hash,
-			Mode:           dec.Mode,
-			Library:        e.CryptoLibrary,
-			LibraryVersion: e.CryptoLibraryVersion,
-			PID:            e.PID,
-		})
 	}
 
 	if result.Libraries == nil {
@@ -737,6 +720,138 @@ func buildCryptoResult(tracer httptrace.Tracer, httpEvents []config.HTTPAccessEn
 	}
 
 	return result
+}
+
+// tracedCiphers describes what was negotiated: every handshake, then what only
+// a request shows. A handshake does not name its library, so it takes the one
+// its process's requests went through, when they agree on one. A suite a
+// process negotiated with a known protocol version is not repeated without one.
+func tracedCiphers(handshakes []httptrace.CipherResult, httpEvents []config.HTTPAccessEntry) []config.CipherInfo {
+	type library struct{ name, version string }
+	libraries := map[uint32]library{}
+	mixed := map[uint32]bool{}
+	for _, e := range httpEvents {
+		if e.CryptoLibrary == "" {
+			continue
+		}
+		l := library{e.CryptoLibrary, e.CryptoLibraryVersion}
+		if known, ok := libraries[e.PID]; ok && known != l {
+			mixed[e.PID] = true
+		}
+		libraries[e.PID] = l
+	}
+	for pid := range mixed {
+		delete(libraries, pid)
+	}
+
+	type negotiation struct {
+		pid             uint32
+		suite, protocol string
+	}
+	covered := map[negotiation]bool{}
+	var all []config.CipherInfo
+	for _, h := range handshakes {
+		if h.Name == "" && h.Protocol == "" {
+			continue
+		}
+		covered[negotiation{h.PID, h.Name, h.Protocol}] = true
+		info := tracedCipher(h)
+		info.Library, info.LibraryVersion = libraries[h.PID].name, libraries[h.PID].version
+		all = append(all, info)
+	}
+	for _, e := range httpEvents {
+		if e.Cipher == "" || covered[negotiation{e.PID, e.Cipher, e.TLSVersion}] {
+			continue
+		}
+		info := tracedCipher(httptrace.CipherResult{
+			Name:     e.Cipher,
+			IANAName: e.CipherIANAName,
+			IANAID:   e.CipherIANAID,
+			Protocol: e.TLSVersion,
+			Bits:     e.CipherBits,
+			PID:      e.PID,
+		})
+		info.Library, info.LibraryVersion = e.CryptoLibrary, e.CryptoLibraryVersion
+		all = append(all, info)
+	}
+
+	versioned := map[negotiation]bool{}
+	for _, c := range all {
+		if c.Protocol != "" {
+			versioned[negotiation{pid: c.PID, suite: c.Name}] = true
+		}
+	}
+	return deduplicateCiphers(slices.DeleteFunc(all, func(c config.CipherInfo) bool {
+		return c.Protocol == "" && versioned[negotiation{pid: c.PID, suite: c.Name}]
+	}))
+}
+
+// tracedCipher describes a traced negotiation in the form proxyCipherInfo uses
+// for the egress proxy's observations.
+func tracedCipher(h httptrace.CipherResult) config.CipherInfo {
+	info := config.CipherInfo{
+		Name:     h.Name,
+		IANAName: h.IANAName,
+		IANAID:   h.IANAID,
+		Protocol: h.Protocol,
+		Bits:     h.Bits,
+		PID:      h.PID,
+	}
+	if s := tlsobserve.Suite(h.IANAID); s.Known {
+		info.KeyExchange, info.Authentication = s.KeyExchange, s.Authentication
+		info.Encryption, info.EncryptionBits = s.Encryption, s.EncryptionBits
+		info.Hash, info.Mode = s.Hash, s.Mode
+	} else {
+		d := httptrace.DecomposeCipherName(h.Name)
+		info.KeyExchange, info.Authentication = d.KeyExchange, d.Authentication
+		info.Encryption, info.EncryptionBits = d.Encryption, d.EncryptionBits
+		info.Hash, info.Mode = d.Hash, d.Mode
+	}
+	if h.Group != 0 {
+		info.Group = tlsobserve.GroupName(h.Group)
+		info.PostQuantum = tlsobserve.GroupPostQuantum(h.Group)
+		if info.KeyExchange == "" {
+			info.KeyExchange = tlsobserve.GroupKeyExchange(h.Group)
+		}
+	}
+	return info
+}
+
+// deduplicateCiphers keeps the first of each distinct suite, protocol version,
+// group and library.
+func deduplicateCiphers(ciphers []config.CipherInfo) []config.CipherInfo {
+	type key struct{ name, protocol, group, library string }
+	seen := make(map[key]bool, len(ciphers))
+	var result []config.CipherInfo
+	for _, c := range ciphers {
+		k := key{c.Name, c.Protocol, c.Group, c.Library}
+		if !seen[k] {
+			seen[k] = true
+			result = append(result, c)
+		}
+	}
+	return result
+}
+
+// warnTraceGaps says what a closed tracer's report is missing, so that an
+// incomplete or empty one is not read as the whole of the run's traffic. With
+// crypto, the requests in httpEvents have been through buildCryptoResult.
+func warnTraceGaps(tracer httptrace.Tracer, crypto bool, httpEvents []config.HTTPAccessEntry) {
+	if lost := tracer.LostEvents(); lost > 0 {
+		warnf("http-trace: %d events were lost because a ring buffer was full; the report may be incomplete", lost)
+	}
+	if !crypto {
+		return
+	}
+	unknown := 0
+	for _, e := range httpEvents {
+		if e.Protocol == "https" && e.Cipher == "" && e.TLSVersion == "" {
+			unknown++
+		}
+	}
+	if unknown > 0 {
+		warnf("crypto-trace: %d HTTPS requests were recorded without TLS details; the report does not cover their connections", unknown)
+	}
 }
 
 // runLearn executes the command in learning mode using strace to observe behavior.
@@ -758,7 +873,7 @@ func runLearn(cfg config.ExecConfig) error {
 
 			// Enable crypto tracing if requested
 			if cfg.TraceCrypto {
-				if err2 := httpTracer.EnableCryptoTracing(); err2 != nil {
+				if err2 := httpTracer.EnableCryptoTracing(cfg.CryptoProbeMode == "operations"); err2 != nil {
 					warnf("crypto-trace: %v", err2)
 				}
 			}
@@ -769,27 +884,7 @@ func runLearn(cfg config.ExecConfig) error {
 				_ = tr.SetTraceAll(true)
 			}
 			attachCommandProbes(tr, cfg)
-			done := make(chan struct{})
-			httpEntriesDone = done
-			go func() {
-				defer close(done)
-				for ev := range tr.Events() {
-					httpEntries = append(httpEntries, config.HTTPAccessEntry{
-						Method:               ev.Method,
-						Host:                 ev.Host,
-						Path:                 ev.Path,
-						Source:               ev.Source.String(),
-						PID:                  ev.PID,
-						Cipher:               ev.CipherName,
-						CipherIANAName:       httptrace.IANACipherName(ev.CipherName),
-						CipherIANAID:         ev.CipherSuite,
-						TLSVersion:           ev.TLSVersion,
-						CipherBits:           ev.CipherBits,
-						CryptoLibrary:        ev.CryptoLibrary,
-						CryptoLibraryVersion: ev.CryptoLibraryVersion,
-					})
-				}
-			}()
+			httpEntriesDone = collectHTTPEvents(tr, cfg.EnableAudit, &httpEntries)
 		} else {
 			warnf("http-trace unavailable: %v", err)
 		}
@@ -811,28 +906,22 @@ func runLearn(cfg config.ExecConfig) error {
 	// The learner already merged (and wrote) the on-disk policy file without
 	// these flags, so write the overlaid result back when merging was active.
 	policy = config.OverlayExecConfigToPolicy(cfg, policy)
+
+	// The crypto result comes first: building it completes the entries.
+	var cryptoResult *config.CryptoResult
+	if httpTracer != nil {
+		if cfg.TraceCrypto {
+			cryptoResult = buildCryptoResult(httpTracer, httpEntries, cfg.CryptoProbeMode == "operations")
+		}
+		warnTraceGaps(httpTracer, cfg.TraceCrypto, httpEntries)
+	}
+	addTracedObservations(policy, httpEntries, cryptoResult)
 	if cfg.PolicyFilePath != "" {
 		if err := config.WritePolicyFile(cfg.PolicyFilePath, policy); err != nil {
 			warnf("write merged policy file: %v", err)
 		}
 	}
-
-	// Merge HTTP access entries into the learned policy.
-	if len(httpEntries) > 0 {
-		policy.HTTPAccess = deduplicateHTTPAccess(httpEntries)
-		// Synthesise AllowURLRules from observed HTTP access for use as an
-		// enforcement policy in subsequent runs with --policy-file.
-		policy.AllowURLRules = config.SynthesiseURLRules(httpEntries)
-	}
-
-	// Build and emit crypto result if tracing was enabled
-	if cfg.TraceCrypto && httpTracer != nil {
-		cryptoResult := buildCryptoResult(httpTracer, httpEntries, cfg.CryptoProbeMode == "operations")
-		policy.CryptoCiphers = cryptoResult.Ciphers
-		policy.CryptoLibraries = cryptoResult.Libraries
-		policy.CryptoOperations = cryptoResult.Operations
-		emitCryptoResult(cfg, cryptoResult)
-	}
+	emitCryptoResult(cfg, cryptoResult)
 
 	data, _ := json.Marshal(policy)
 	writeStructured(cfg, "LEARNED:", data)
@@ -1057,16 +1146,45 @@ func firstQuoted(s string) string {
 	return rest[:end]
 }
 
-// deduplicateHTTPAccess removes duplicate (method, host, path) tuples,
-// keeping the first occurrence.
+// addTracedObservations adds a learning run's requests, the URL rules that
+// allow them and its crypto observations to what the policy already holds.
+func addTracedObservations(policy *config.PolicyFile, httpEntries []config.HTTPAccessEntry, crypto *config.CryptoResult) {
+	// MergePolicies is given only these fields: merging whole policies would
+	// drop the relaxations that both sides have to ask for.
+	held := &config.PolicyFile{
+		AllowURLRules:    policy.AllowURLRules,
+		CryptoLibraries:  policy.CryptoLibraries,
+		CryptoOperations: policy.CryptoOperations,
+	}
+	observed := &config.PolicyFile{AllowURLRules: config.SynthesiseURLRules(httpEntries)}
+	if crypto != nil {
+		observed.CryptoLibraries = crypto.Libraries
+		observed.CryptoOperations = crypto.Operations
+		policy.CryptoCiphers = deduplicateCiphers(append(policy.CryptoCiphers, crypto.Ciphers...))
+	}
+	merged := config.MergePolicies(held, observed)
+	policy.AllowURLRules = merged.AllowURLRules
+	policy.CryptoLibraries = merged.CryptoLibraries
+	policy.CryptoOperations = merged.CryptoOperations
+	policy.HTTPAccess = deduplicateHTTPAccess(append(policy.HTTPAccess, httpEntries...))
+}
+
+// deduplicateHTTPAccess removes duplicate (method, protocol, host, port, path)
+// tuples, keeping the first occurrence. It is for learned policies, which are
+// stored and shared, so query strings and request bodies are removed.
 func deduplicateHTTPAccess(entries []config.HTTPAccessEntry) []config.HTTPAccessEntry {
-	type key struct{ method, host, path string }
+	type key struct {
+		method, protocol, host string
+		port                   int
+		path                   string
+	}
 	seen := make(map[key]bool, len(entries))
 	var result []config.HTTPAccessEntry
 	for _, e := range entries {
-		k := key{e.Method, e.Host, e.Path}
+		k := key{e.Method, e.Protocol, e.Host, e.Port, e.Path}
 		if !seen[k] {
 			seen[k] = true
+			e.Query, e.Body = "", ""
 			result = append(result, e)
 		}
 	}
@@ -4178,7 +4296,7 @@ func runDiagnostics() config.DiagnosticsResult {
 		}
 		// Verify if we have actually load privilege or if root/sudo is needed
 		if os.Getuid() != 0 {
-			detail += " - WARNING: running as non-root user (UID != 0). eBPF tracing requires sudo or CAP_BPF+CAP_PERFMON+CAP_SYS_RESOURCE capabilities."
+			detail += " - WARNING: running as non-root user (UID != 0). eBPF tracing requires sudo or CAP_BPF+CAP_PERFMON+CAP_SYS_ADMIN+CAP_SYS_RESOURCE capabilities."
 		}
 		result.Capabilities["ebpf"] = config.CapabilityInfo{Available: true, Detail: detail}
 	} else {

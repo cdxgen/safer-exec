@@ -1,8 +1,12 @@
 package httptrace
 
 import (
+	"os"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/cdxgen/safer-exec/go/internal/tlsobserve"
 )
 
 func TestDecomposeCipherName(t *testing.T) {
@@ -88,6 +92,7 @@ func TestDecomposeCipherName(t *testing.T) {
 				Authentication: "ECDSA",
 				Encryption:     "CHACHA20",
 				EncryptionBits: 256,
+				Hash:           "SHA256",
 				Mode:           "POLY1305",
 			},
 		},
@@ -109,6 +114,8 @@ func TestDecomposeCipherName(t *testing.T) {
 			input: "AES256-GCM-SHA384",
 			expected: CipherDecomposed{
 				RawName:        "AES256-GCM-SHA384",
+				KeyExchange:    "RSA",
+				Authentication: "RSA",
 				Encryption:     "AES",
 				EncryptionBits: 256,
 				Hash:           "SHA384",
@@ -233,6 +240,7 @@ func TestDecomposeCipherName_LegacyAndEdgeCases(t *testing.T) {
 				Authentication: "RSA",
 				Encryption:     "AES",
 				EncryptionBits: 256,
+				Mode:           "CBC",
 				Hash:           "SHA256",
 			},
 		},
@@ -245,6 +253,7 @@ func TestDecomposeCipherName_LegacyAndEdgeCases(t *testing.T) {
 				Authentication: "RSA",
 				Encryption:     "AES",
 				EncryptionBits: 128,
+				Mode:           "CBC",
 				Hash:           "SHA256",
 			},
 		},
@@ -275,10 +284,13 @@ func TestDecomposeCipherName_LegacyAndEdgeCases(t *testing.T) {
 			},
 		},
 		{
-			name:  "AES128-SHA256 (RSA, no KX/Auth)",
+			name:  "AES128-SHA256 (RSA)",
 			input: "AES128-SHA256",
 			expected: CipherDecomposed{
 				RawName:        "AES128-SHA256",
+				KeyExchange:    "RSA",
+				Authentication: "RSA",
+				Mode:           "CBC",
 				Encryption:     "AES",
 				EncryptionBits: 128,
 				Hash:           "SHA256",
@@ -289,9 +301,12 @@ func TestDecomposeCipherName_LegacyAndEdgeCases(t *testing.T) {
 			input: "DES-CBC3-SHA",
 			expected: CipherDecomposed{
 				RawName:        "DES-CBC3-SHA",
-				Encryption:     "DES",
-				EncryptionBits: 56,
-				Hash:           "SHA",
+				KeyExchange:    "RSA",
+				Authentication: "RSA",
+				Encryption:     "3DES",
+				EncryptionBits: 112,
+				Hash:           "SHA1",
+				Mode:           "CBC",
 			},
 		},
 		{
@@ -330,6 +345,7 @@ func TestDecomposeCipherName_LegacyAndEdgeCases(t *testing.T) {
 				Authentication: "ECDSA",
 				Encryption:     "AES",
 				EncryptionBits: 256,
+				Mode:           "CBC",
 				Hash:           "SHA384",
 			},
 		},
@@ -491,5 +507,134 @@ func TestIsDigits(t *testing.T) {
 		if isDigits(s) {
 			t.Errorf("isDigits(%q) should be false", s)
 		}
+	}
+}
+
+// TestOpenSSLSuites checks every suite OpenSSL lists, against what OpenSSL
+// itself says about its algorithms.
+func TestOpenSSLSuites(t *testing.T) {
+	data, err := os.ReadFile("testdata/openssl_suites.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) != 7 {
+			t.Fatalf("bad line %q", line)
+		}
+		n, err := strconv.ParseUint(f[0], 0, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, iana, ossl, kx, au, enc, mac := uint16(n), f[1], f[2], f[3], f[4], f[5], f[6]
+		seen++
+
+		if got, ok := CipherNameByID(id); !ok || got != ossl {
+			t.Errorf("CipherNameByID(%s) = %q, want %q", f[0], got, ossl)
+		}
+		if s := tlsobserve.Suite(id); !s.Known || s.Name != iana {
+			t.Errorf("Suite(%s).Name = %q, want %q", f[0], s.Name, iana)
+		}
+		for _, name := range []string{ossl, iana, strings.ToLower(ossl), strings.ToLower(iana)} {
+			if got, ok := knownIANACipher(name); !ok || got != id {
+				t.Errorf("knownIANACipher(%q) = %#04x, %v, want %s", name, got, ok, f[0])
+			}
+			if got := IANACipherName(name); got != iana {
+				t.Errorf("IANACipherName(%q) = %q, want %q", name, got, iana)
+			}
+		}
+
+		want := opensslAlgorithms(t, iana, kx, au, enc, mac)
+		for _, name := range []string{ossl, iana} {
+			want.RawName = name
+			if got := DecomposeCipherName(name); got != want {
+				t.Errorf("DecomposeCipherName(%q) =\n %+v, want\n %+v", name, got, want)
+			}
+		}
+	}
+	if seen != len(opensslNames) {
+		t.Errorf("testdata has %d suites, the table %d", seen, len(opensslNames))
+	}
+}
+
+// opensslAlgorithms turns the Kx, Au, Enc and Mac columns of "openssl ciphers
+// -V" into the expected decomposition. OpenSSL does not print the hash of an
+// AEAD suite, so that one comes from the end of the IANA name.
+func opensslAlgorithms(t *testing.T, iana, kx, au, enc, mac string) CipherDecomposed {
+	t.Helper()
+	var d CipherDecomposed
+
+	kx = strings.TrimPrefix(kx, "Kx=")
+	au = strings.TrimPrefix(au, "Au=")
+	switch kx {
+	case "any":
+		d.Protocol, d.KeyExchange, d.Authentication = "TLSv1.3", "inline", "inline"
+	default:
+		d.KeyExchange = strings.TrimSuffix(kx, "PSK")
+		if d.KeyExchange == "" {
+			d.KeyExchange = "PSK"
+		}
+		// OpenSSL writes ephemeral and anonymous (EC)DH alike.
+		if kx == "DH" || kx == "ECDH" {
+			d.KeyExchange, _, _ = strings.Cut(strings.TrimPrefix(iana, "TLS_"), "_")
+		}
+		switch {
+		case au == "None":
+			d.Authentication = "anon"
+		case kx == "RSAPSK": // RSA_PSK is reported as RSA with PSK
+			d.Authentication = "PSK"
+		default:
+			d.Authentication = au
+		}
+	}
+
+	cipher, bits, _ := strings.Cut(strings.TrimSuffix(strings.TrimPrefix(enc, "Enc="), ")"), "(")
+	d.EncryptionBits, _ = strconv.Atoi(bits)
+	switch cipher {
+	case "None":
+		d.Encryption = "NULL"
+	case "AES", "Camellia", "SEED", "IDEA", "3DES":
+		d.Encryption, d.Mode = strings.ToUpper(cipher), "CBC"
+		if cipher == "3DES" {
+			d.EncryptionBits = 112 // the effective strength of the 168-bit key
+		}
+	case "RC4":
+		d.Encryption = "RC4"
+	case "CHACHA20/POLY1305":
+		d.Encryption, d.Mode = "CHACHA20", "POLY1305"
+	default:
+		for _, mode := range []string{"GCM", "CCM8", "CCM"} {
+			if base, ok := strings.CutSuffix(cipher, mode); ok {
+				d.Encryption, d.Mode = base, mode
+				break
+			}
+		}
+	}
+
+	switch mac = strings.TrimPrefix(mac, "Mac="); mac {
+	case "AEAD":
+		if i := strings.LastIndex(iana, "_SHA"); i >= 0 {
+			d.Hash = iana[i+1:]
+		}
+	default:
+		d.Hash = mac
+	}
+	return d
+}
+
+// TestDecomposeCipherNameUnknownSuite covers IANA names outside the table: one
+// with "_WITH_" is not a TLS 1.3 suite.
+func TestDecomposeCipherNameUnknownSuite(t *testing.T) {
+	const name = "TLS_RSA_WITH_DES_CBC_SHA" // removed in OpenSSL 1.1.0
+	want := CipherDecomposed{
+		RawName: name, KeyExchange: "RSA", Authentication: "RSA",
+		Encryption: "DES", EncryptionBits: 56, Mode: "CBC", Hash: "SHA",
+	}
+	if got := DecomposeCipherName(name); got != want {
+		t.Errorf("got %+v, want %+v", got, want)
 	}
 }

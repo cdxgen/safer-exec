@@ -223,13 +223,14 @@ jobs:
           go test ./...
 
       # The eBPF tests skip themselves without these capabilities. The variable
-      # makes them fail instead, and dac_read_search lets them read tracefs.
+      # makes them fail instead. Without dac_read_search they cannot read tracefs,
+      # which is also missing in most containers.
       - name: Run HTTP tracing tests with eBPF capabilities (Linux)
         if: contains(matrix.os, 'ubuntu')
         run: |
           cd go
           go test -c -o "$RUNNER_TEMP/httptrace.test" ./internal/httptrace/
-          sudo setcap cap_bpf,cap_perfmon,cap_sys_admin,cap_sys_resource,cap_dac_read_search+ep "$RUNNER_TEMP/httptrace.test"
+          sudo setcap cap_bpf,cap_perfmon,cap_sys_admin,cap_sys_resource+ep "$RUNNER_TEMP/httptrace.test"
           cd internal/httptrace
           SAFER_EXEC_TEST_EBPF=1 "$RUNNER_TEMP/httptrace.test" -test.count=5
 

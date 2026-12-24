@@ -2006,7 +2006,7 @@ export class SaferExec extends EventEmitter {
    * encryption. Observed requests are emitted as "http-request" audit entries and
    * included in the learned policy when combined with enableLearn().
    *
-   * Requirements: Linux kernel >= 5.8, CAP_BPF + CAP_PERFMON (effectively root).
+   * Requirements: Linux kernel >= 5.8, CAP_BPF, CAP_PERFMON and CAP_SYS_ADMIN (effectively root).
    * Gracefully falls back with a warning on unsupported platforms/kernels.
    *
    * @returns {SaferExec} This instance for chaining
@@ -2017,8 +2017,8 @@ export class SaferExec extends EventEmitter {
   }
 
   /**
-   * Enable cryptographic tracing via eBPF uprobes on TLS cipher negotiation and
-   * crypto operation functions on Linux, and through the egress proxy and (on
+   * Enable cryptographic tracing via eBPF on Linux, which reads the TLS
+   * handshakes of the command and its child processes, and through the egress proxy and (on
    * Windows) ETW everywhere else. On Linux the engine starts the eBPF tracer
    * that URL tracing uses, so `http-request` audit entries are recorded too;
    * URL tracing itself stays off, so macOS and Windows do not warn about it.
@@ -2026,13 +2026,12 @@ export class SaferExec extends EventEmitter {
    * Captures:
    * - Negotiated TLS cipher suites per connection (name, IANA ID, protocol version, key size)
    * - Detected cryptographic library identities and versions (OpenSSL, GnuTLS, Go crypto/tls)
-   * - Optionally: digest, encrypt, sign operations (when cryptoProbeMode is "operations")
+   * - Optionally: digest and AES operations of the system OpenSSL (when cryptoProbeMode is "operations")
    *
    * Cipher info is attached to HTTP access entries and included in audit logs,
    * learned policies, and CBOM output.
    *
-   * Requirements: Linux kernel >= 5.8, CAP_BPF + CAP_PERFMON.
-   * Falls back to library detection from /proc/pid/maps when eBPF probes fail.
+   * Requirements: Linux kernel >= 5.8, CAP_BPF, CAP_PERFMON and CAP_SYS_ADMIN.
    *
    * @returns {SaferExec} This instance for chaining
    */

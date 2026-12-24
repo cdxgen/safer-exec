@@ -108,7 +108,7 @@ workload.
 
 Seatbelt profiles start with `(deny default)` then add allow rules. The profile imports `system.sb` which includes base system rules.
 
-### Linux (Namespaces + Seccomp + Landlock + cgroup v2 + eBPF LSM)
+### Linux (Namespaces + Seccomp + Landlock + cgroup v2)
 
 | Mechanism         | What it enforces          | How                                                                        |
 | ----------------- | ------------------------- | -------------------------------------------------------------------------- |
@@ -122,7 +122,6 @@ Seatbelt profiles start with `(deny default)` then add allow rules. The profile 
 | Landlock network  | TCP port filtering        | Landlock ABI 4 (kernel 6.7+) for connect/bind; skipped when the kernel reports a lower ABI |
 | Landlock fs       | Filesystem confinement    | `path_beneath` rules for read/write/execute/truncate/refer access          |
 | cgroup v2         | Resource quotas           | `cpu.max`, `memory.max`, `pids.max`, `io.max`                              |
-| LSM BPF           | Kernel-level audits       | Attaches BPF hooks to `bprm_check_security` / `file_open`                  |
 | MS_SLAVE          | Mount propagation control | Prevents sandbox mounts from leaking to host                               |
 | Submount remount  | Read-only enforcement     | Parses `/proc/self/mountinfo`, remounts each submount as read-only         |
 | /proc hardening   | Dangerous entry blockage  | Covers `sys`, `sysrq-trigger`, `irq`, `bus` with read-only bind mounts     |
@@ -365,7 +364,7 @@ makes the guarantee precise rather than absolute:
   blocked, but a child invoking the `execveat` syscall directly is an irreducible
   residual; the engine emits a warning recommending `blockFork`.
 - `traceExec`: tracing observes rather than blocks, so no exec syscall is filtered
-  at the seccomp layer; exec events are surfaced by the eBPF/audit layer.
+  at the seccomp layer; exec events are reported by the audit layer.
 
 For a hard guarantee against arbitrary subprocess execution that does not depend
 on this asymmetry, combine `blockExec: ['*']` with `blockFork`.

@@ -45,7 +45,7 @@ On Linux the "deny list" is an illusion: the sandbox builds a new mount tree con
 | Host allowlist | resolved to Seatbelt rules, port-level only | DNS resolved to IPs, Landlock rules | Resolved to CIDRs, pinned by WFP; same-address sites stay reachable |
 | Hostname enforcement | only via the local CONNECT proxy | Landlock on resolved IPs, or proxy at CONNECT time | WFP on resolved addresses, or proxy at CONNECT time |
 | Port restriction | Seatbelt | Landlock TCP connect and bind | WFP TCP port filters |
-| URL rules (path, method) | not expressible | eBPF HTTP tracing, needs `CAP_BPF` + `CAP_PERFMON` | not expressible |
+| URL rules (path, method) | not expressible | eBPF HTTP tracing, needs `CAP_BPF`, `CAP_PERFMON` and `CAP_SYS_ADMIN` | not expressible |
 | Listen control | Seatbelt bind rules | Landlock bind rules | inbound cannot be scoped by port; allowing listeners admits private-network inbound (error under strict mode) |
 | Proxy-only egress | Seatbelt confines all egress to the proxy port | Landlock confines connects to the proxy port when no explicit ports are set | WFP confines all container egress to the proxy endpoint |
 
@@ -75,7 +75,7 @@ The macOS line is the one analysts most often get wrong: Seatbelt has no destina
 | Dry run | deny-all profile plus `log show` collection | deny-all plus strace of the denied run | deny-all run through MXC denial capture |
 | Learning | Seatbelt trace log parsing into a policy | strace parsing, with ptrace prerequisites | contained run: hostnames via the recording proxy, files via denial capture |
 | HTTP URL tracing | no | eBPF TLS uprobes | no |
-| Crypto tracing | TLS handshakes observed at the proxy | eBPF uprobes on TLS libraries, plus proxy observation | proxy observation, plus crypto DLL identity from ETW |
+| Crypto tracing | TLS handshakes observed at the proxy | handshakes read from system calls with eBPF, plus proxy observation | proxy observation, plus crypto DLL identity from ETW |
 
 ## Exec and hardening extras
 

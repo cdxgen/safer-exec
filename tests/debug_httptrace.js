@@ -13,7 +13,7 @@ try {
   console.log('User:', execSync('whoami').toString().trim(), 'UID:', uid);
   if (uid !== 0) {
     console.log('\n[!WARNING] running as non-root user (UID !== 0).');
-    console.log('eBPF tracing requires sudo or CAP_BPF+CAP_PERFMON+CAP_SYS_RESOURCE capabilities.');
+    console.log('eBPF tracing requires sudo or CAP_BPF+CAP_PERFMON+CAP_SYS_ADMIN+CAP_SYS_RESOURCE capabilities.');
     console.log('Consider running: sudo node tests/debug_httptrace.js\n');
   }
   console.log('Capabilities:', execSync('capsh --print 2>/dev/null || echo "capsh not available"').toString().trim());

@@ -259,19 +259,19 @@ type ExecConfig struct {
 	// plaintext HTTP/1.x and HTTP/2 requests before encryption. HTTP/2 HEADERS
 	// frames are decoded via per-connection HPACK decoders; the dynamic
 	// compression table is maintained across successive TLS writes on the same
-	// connection. Requires Linux kernel >= 5.8 and CAP_BPF + CAP_PERFMON in the
-	// init user namespace.
+	// connection. Requires Linux kernel >= 5.8, and CAP_BPF, CAP_PERFMON
+	// and CAP_SYS_ADMIN in the init user namespace.
 	// Captured requests are emitted as "http-request" audit entries when
 	// EnableAudit is true, and as httpAccess entries in --learn mode output.
 	TraceHTTPURLs bool `json:"traceHTTPURLs"`
 
-	// TraceCrypto, when true, attaches eBPF uprobes to TLS cipher negotiation
-	// functions (SSL_get_current_cipher, SSL_CIPHER_get_name for OpenSSL/BoringSSL;
-	// gnutls_cipher_suite_get_name for GnuTLS) and crypto operation functions
-	// (EVP_DigestInit, EVP_EncryptInit_ex, EVP_PKEY_sign for OpenSSL) to capture
-	// the negotiated TLS cipher suite per connection and crypto algorithm usage.
-	// Requires Linux kernel >= 5.8, CAP_BPF + CAP_PERFMON. Automatically enables
-	// TraceHTTPURLs if not already set.
+	// TraceCrypto, when true, records the TLS parameters each process negotiates
+	// and the crypto libraries in use. On Linux an eBPF tracer reads the
+	// ServerHello from the system calls that carry it, and uprobes on OpenSSL
+	// add the connection; CryptoProbeMode "operations" also counts digest and
+	// AES calls of the system's libcrypto. Elsewhere the egress proxy is the source.
+	// Requires Linux kernel >= 5.8, CAP_BPF, CAP_PERFMON and CAP_SYS_ADMIN. The
+	// Linux tracer records HTTPS requests too, as TraceHTTPURLs does.
 	// Captured cipher info is included in HTTPAccess entries, audit logs, and
 	// the learned policy.
 	TraceCrypto bool `json:"traceCrypto,omitempty"`
@@ -608,9 +608,8 @@ type HTTPAccessEntry struct {
 	CryptoLibraryVersion string `json:"cryptoLibraryVersion,omitempty"`
 }
 
-// CipherInfo describes a single negotiated TLS cipher suite observed during
-// eBPF crypto tracing. Captured via uretprobes on SSL_get_current_cipher
-// and related functions.
+// CipherInfo describes a single negotiated TLS cipher suite observed by
+// the eBPF tracer or the egress proxy, both of which read the ServerHello.
 type CipherInfo struct {
 	// ConnID is the TLS connection identifier (SSL* pointer) — same value
 	// used in HTTPAccessEntry for cross-referencing HTTP requests to ciphers.
@@ -745,7 +744,7 @@ type CertChainEntry struct {
 }
 
 // CryptoOperation describes a single cryptographic operation observed via
-// eBPF uprobes on OpenSSL/GnuTLS/Go crypto functions.
+// eBPF uprobes on the system's libcrypto.
 type CryptoOperation struct {
 	// Type is the operation type: "digest", "encrypt", "decrypt", "sign", "verify", "keygen".
 	Type string `json:"type"`
@@ -769,7 +768,8 @@ type CryptoLibrary struct {
 	Version string `json:"version,omitempty"`
 	// Path is the absolute path to the shared library (e.g. "/usr/lib/x86_64-linux-gnu/libssl.so.3").
 	Path string `json:"path,omitempty"`
-	// Source indicates how the library was detected: "ebpf_uprobe", "proc_maps", "buildinfo", "symbol_table".
+	// Source indicates how the library was detected: "ebpf_uprobe" on Linux,
+	// "etw_image_load" on Windows.
 	Source string `json:"source,omitempty"`
 }
 

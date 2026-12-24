@@ -70,4 +70,4 @@ The result object is additive: fields appear only when their mode is on (`fsDiff
 
 ## Versioning and distribution
 
-The npm package and the engine share a version (1.4.3 at the time of writing). Platform binaries ship as optional dependencies so a single `npm install @cdxgen/safer-exec` works on darwin, linux and windows for arm64 and amd64; standalone SEA binaries are also published on GitHub Releases with checksum files for verification. The BPF objects for amd64 and arm64 are pre-compiled and embedded in the engine so Linux crypto tracing needs no clang or kernel headers at run time.
+The npm package and the engine share a version (1.4.4 at the time of writing). Platform binaries ship as optional dependencies so a single `npm install @cdxgen/safer-exec` works on darwin, linux and windows for arm64 and amd64; standalone SEA binaries are also published on GitHub Releases with checksum files for verification. The BPF objects for amd64 and arm64 are pre-compiled and embedded in the engine so Linux crypto tracing needs no clang or kernel headers at run time.

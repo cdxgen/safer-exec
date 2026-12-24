@@ -394,13 +394,17 @@ func pickNonZeroInt64(a, b int64) int64 {
 }
 
 // mergeHTTPAccess returns the union of two HTTPAccessEntry slices, deduplicated
-// by (method, host, path). Source and PID from the first occurrence are kept.
+// by (method, protocol, host, port, path). Source and PID from the first occurrence are kept.
 func mergeHTTPAccess(a, b []HTTPAccessEntry) []HTTPAccessEntry {
-	type key struct{ method, host, path string }
+	type key struct {
+		method, protocol, host string
+		port                   int
+		path                   string
+	}
 	seen := make(map[key]bool)
 	var result []HTTPAccessEntry
 	for _, e := range append(a, b...) {
-		k := key{e.Method, e.Host, e.Path}
+		k := key{e.Method, e.Protocol, e.Host, e.Port, e.Path}
 		if !seen[k] {
 			seen[k] = true
 			result = append(result, e)
@@ -460,16 +464,18 @@ func mergeURLRules(a, b []AllowURLRule) []AllowURLRule {
 	return result
 }
 
-// mergeCiphers returns the union of two CipherInfo slices, deduplicated by (Name, IANAID).
+// mergeCiphers returns the union of two CipherInfo slices, deduplicated by
+// (Name, IANAID, Protocol, Group).
 func mergeCiphers(a, b []CipherInfo) []CipherInfo {
 	type key struct {
-		name   string
-		ianaID uint16
+		name            string
+		ianaID          uint16
+		protocol, group string
 	}
 	seen := make(map[key]bool)
 	var result []CipherInfo
 	for _, c := range append(a, b...) {
-		k := key{c.Name, c.IANAID}
+		k := key{c.Name, c.IANAID, c.Protocol, c.Group}
 		if !seen[k] {
 			seen[k] = true
 			result = append(result, c)
