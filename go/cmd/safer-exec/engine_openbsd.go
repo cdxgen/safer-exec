@@ -38,8 +38,9 @@ const (
 	rlimitNPROC = 7 // RLIMIT_NPROC
 )
 
-// systemReadPaths can be read in every run.
-var systemReadPaths = []string{"/usr/lib", "/usr/libexec", "/usr/share", "/usr/local/lib", "/etc", "/tmp"}
+// systemReadPaths can be read in every run. ld.so finds the libraries of
+// /usr/local/lib through its hints file.
+var systemReadPaths = []string{"/usr/lib", "/usr/libexec", "/usr/share", "/usr/local/lib", "/var/run/ld.so.hints", "/etc", "/tmp"}
 
 // systemWritePaths can be written in every run.
 var systemWritePaths = []string{"/tmp"}
@@ -101,10 +102,14 @@ func run(cfg config.ExecConfig) error {
 
 	// A later unveil of the same path replaces the permissions of an earlier
 	// one, so the write paths come last.
-	for _, path := range systemReadPaths {
-		if _, err := os.Stat(path); err == nil {
-			unveil(path, "rx")
-		}
+	// The first unveil already hides other paths from the engine, so whether
+	// a system path exists is found out before it.
+	system := slices.DeleteFunc(slices.Clone(systemReadPaths), func(path string) bool {
+		_, err := os.Stat(path)
+		return err != nil
+	})
+	for _, path := range system {
+		unveil(path, "rx")
 	}
 	for _, path := range readPaths {
 		unveil(path, "rx")

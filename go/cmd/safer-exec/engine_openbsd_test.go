@@ -117,6 +117,21 @@ func TestRun_OpenBSD_Files(t *testing.T) {
 	}
 }
 
+// TestRun_OpenBSD_SystemPaths checks that every system path is there for the
+// command, and not only the first one.
+func TestRun_OpenBSD_SystemPaths(t *testing.T) {
+	for _, script := range []string{
+		"test -r /usr/lib", "test -r /usr/libexec/ld.so", "test -r /usr/share/zoneinfo/UTC",
+		"test -r /usr/local/lib", "test -r /var/run/ld.so.hints", "test -r /etc/hosts", "echo x > /tmp/safer-exec-$$ && rm /tmp/safer-exec-$$",
+	} {
+		cfg := shell(script)
+		cfg.ReadPaths = []string{"/bin"}
+		if _, err := runEngine(t, cfg); err != nil {
+			t.Errorf("%s: %v", script, err)
+		}
+	}
+}
+
 // TestRun_OpenBSD_NetworkDisabled checks that pledge holds for the command.
 func TestRun_OpenBSD_NetworkDisabled(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
