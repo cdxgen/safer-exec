@@ -1,9 +1,12 @@
 package mxc
 
 import (
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
@@ -14,7 +17,7 @@ const sampleReport = `{
     {"resource": "C:\\WINDOWS", "resourceType": "file", "accessType": "write", "pid": 1, "filetime": "1"},
     {"resource": "\\REGISTRY\\USER\\S-1-5-21-1-2-3-1000\\Console", "resourceType": "other", "accessType": "read", "pid": 1, "filetime": "2"},
     {"resource": "ConvertToGui", "resourceType": "ui", "accessType": "unknown", "pid": 1, "filetime": "3"},
-    {"resource": "C:\\Windows\\system32\\IMM32.DLL", "resourceType": "file", "accessType": "write", "pid": 1, "filetime": "3b"},
+    {"resource": "C:\\Windows\\system32\\IMM32.DLL", "resourceType": "file", "accessType": "write", "pid": 1, "filetime": "3"},
     {"resource": "C:\\work\\proj\\ro\\out.txt", "resourceType": "file", "accessType": "write", "pid": 2, "filetime": "4"},
     {"resource": "C:\\secrets\\key.pem", "resourceType": "file", "accessType": "read", "pid": 2, "filetime": "5"},
     {"resource": "C:\\tools\\helper.exe", "resourceType": "file", "accessType": "execute", "pid": 2, "filetime": "6"},
@@ -39,7 +42,7 @@ func loadSample(t *testing.T) *DenialReport {
 }
 
 func TestDenialReportBaselineAndAudit(t *testing.T) {
-	r := loadSample(t).WithoutBaseline(`C:\Windows`)
+	r := loadSample(t).WithoutBaseline(`C:\Windows`, map[uint32]int{1: 1, 2: 1})
 	if r.Summary.TotalDenials != 6 || len(r.Denials) != 6 {
 		t.Fatalf("baseline not removed: %+v", r.Denials)
 	}
@@ -63,7 +66,7 @@ func TestDenialReportBaselineAndAudit(t *testing.T) {
 }
 
 func TestDenialReportDryRunEvents(t *testing.T) {
-	events := loadSample(t).WithoutBaseline(`C:\Windows`).DryRunEvents()
+	events := loadSample(t).WithoutBaseline(`C:\Windows`, map[uint32]int{1: 1, 2: 1}).DryRunEvents()
 	if events[0].Path != `C:\work\proj\ro\out.txt` || events[0].Type != "file-write" {
 		t.Errorf("file event = %+v", events[0])
 	}
@@ -79,7 +82,7 @@ func TestIsBaselineNoiseIsNarrow(t *testing.T) {
 	keep := []Denial{
 		{Resource: `C:\Windows\System32\drivers\etc\hosts`, ResourceType: "file", AccessType: "write"},
 		{Resource: `C:\Windows\System32\plant.dll`, ResourceType: "file", AccessType: "write"},
-		{Resource: `C:\work\IMM32.DLL`, ResourceType: "file", AccessType: "write"},
+		{Resource: `C:\Windows\System32\IMM32.DLL`, ResourceType: "file", AccessType: "write"},
 		{Resource: `C:\Windows`, ResourceType: "file", AccessType: "read"},
 		{Resource: `\REGISTRY\USER\S-1\Software`, ResourceType: "other", AccessType: "read"},
 		{Resource: "Clipboard", ResourceType: "ui"},
@@ -90,13 +93,91 @@ func TestIsBaselineNoiseIsNarrow(t *testing.T) {
 		}
 	}
 	noise := []Denial{
-		{Resource: `C:\Windows\system32\IMM32.DLL`, ResourceType: "file", AccessType: "write"},
-		{Resource: `C:\WINDOWS\System32\imm32.dll`, ResourceType: "file", AccessType: "write"},
+		{Resource: `C:\WINDOWS`, ResourceType: "file", AccessType: "write"},
+		{Resource: `\REGISTRY\USER\S-1\Console`, ResourceType: "other", AccessType: "read"},
+		{Resource: "ConvertToGui", ResourceType: "ui"},
 	}
 	for _, d := range noise {
 		if !IsBaselineNoise(d, `C:\Windows`) {
 			t.Errorf("%+v not classified as noise", d)
 		}
+	}
+}
+
+// TestStartupWriteCheck covers the write check every program is refused while
+// it starts. The counts are those of real runs on Windows 11 build 26300.
+func TestStartupWriteCheck(t *testing.T) {
+	write := func(pid uint32, filetime, path string) Denial {
+		return Denial{Resource: path, ResourceType: "file", AccessType: "write", PID: pid, Filetime: filetime}
+	}
+	const kernel32, wldp = `C:\WINDOWS\System32\KERNEL32.DLL`, `C:\WINDOWS\System32\Wldp.dll`
+	const imm32, file = `C:\WINDOWS\System32\IMM32.DLL`, `C:\work\out.txt`
+	for _, tc := range []struct {
+		name      string
+		denials   []Denial
+		checks    map[uint32]int
+		truncated bool
+		want      []string // a trailing "?" stands for Startup
+	}{
+		{name: "startup only", denials: []Denial{write(1, "10", kernel32)}, checks: map[uint32]int{1: 1}},
+		{name: "two programs start", denials: []Denial{write(1, "10", kernel32), write(2, "20", wldp)}, checks: map[uint32]int{1: 1, 2: 1}},
+		{name: "write to the same DLL", denials: []Denial{write(1, "10", kernel32)}, checks: map[uint32]int{1: 2}, want: []string{kernel32}},
+		{name: "write to the same DLL by a child", denials: []Denial{write(1, "10", kernel32)}, checks: map[uint32]int{1: 1, 2: 2}, want: []string{kernel32}},
+		{name: "write to another file", denials: []Denial{write(1, "10", kernel32), write(1, "20", file)}, checks: map[uint32]int{1: 3}, want: []string{kernel32 + "?", file}},
+		{name: "child writes, parent only starts", denials: []Denial{write(1, "10", kernel32), write(2, "20", file)}, checks: map[uint32]int{1: 1, 2: 2}, want: []string{kernel32 + "?", file}},
+		{name: "later DLL is a real attempt", denials: []Denial{write(1, "20", wldp), write(1, "9", kernel32)}, checks: map[uint32]int{1: 2}, want: []string{wldp, kernel32 + "?"}},
+		{name: "directory of Windows and a DLL", denials: []Denial{write(1, "5", `C:\Windows`), write(1, "10", imm32)}, checks: map[uint32]int{1: 2}, want: []string{imm32 + "?"}},
+		{name: "no counts", denials: []Denial{write(1, "10", kernel32)}, want: []string{kernel32 + "?"}},
+		{name: "truncated report", denials: []Denial{write(1, "10", kernel32)}, checks: map[uint32]int{1: 1}, truncated: true, want: []string{kernel32 + "?"}},
+		{name: "not a DLL of Windows", denials: []Denial{write(1, "10", `C:\work\KERNEL32.DLL`), write(2, "10", `C:\Windows\win.ini`)}, checks: map[uint32]int{1: 1, 2: 1}, want: []string{`C:\work\KERNEL32.DLL`, `C:\Windows\win.ini`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := &DenialReport{Denials: tc.denials, Summary: DenialSummary{DeniedResourcesTruncated: tc.truncated}}
+			out := report.WithoutBaseline(`C:\Windows`, tc.checks)
+			var got []string
+			for i, d := range out.Denials {
+				name := d.Resource
+				if d.Startup {
+					name += "?"
+				}
+				if explained := strings.Contains(out.AuditEntries()[i].Detail, startupDetail); explained != d.Startup {
+					t.Errorf("audit entry of %s: explained = %v", name, explained)
+				}
+				if explained := out.DryRunEvents()[i].Detail == startupDetail; explained != d.Startup {
+					t.Errorf("dry-run event of %s: explained = %v", name, explained)
+				}
+				got = append(got, name)
+			}
+			if !slices.Equal(got, tc.want) || out.Summary.TotalDenials != len(tc.want) {
+				t.Errorf("got %q (total %d), want %q", got, out.Summary.TotalDenials, tc.want)
+			}
+		})
+	}
+}
+
+func TestReadWriteChecks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "denials.1_a.verbose.json")
+	signature := func(reason, resource, access string, pid, count int) string {
+		return fmt.Sprintf(`{"signature": {"reason": %q, "resourceType": %q, "accessType": %q, "pid": %d, "properties": [["AccessMask", "0x10001"]]}, "count": %d}`,
+			reason, resource, access, pid, count)
+	}
+	report := `{"version": 4, "signatures": [` + strings.Join([]string{
+		signature("actionable", "file", "write", 7, 2),
+		signature("actionable", "file", "write", 7, 1),
+		signature("actionable", "file", "read", 7, 5),
+		signature("actionable", "file", "write", 8, 1),
+		signature("unresolvedCapability", "capability", "unknown", 7, 11),
+		signature("notActionable", "other", "write", 9, 4),
+	}, ",") + `]}`
+	if err := os.WriteFile(path, []byte(report), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checks, err := ReadWriteChecks(path)
+	if want := map[uint32]int{7: 3, 8: 1}; err != nil || !maps.Equal(checks, want) {
+		t.Errorf("checks = %v, %v, want %v", checks, err, want)
+	}
+	if _, err := ReadWriteChecks(path + ".missing"); err == nil {
+		t.Error("a missing report was accepted")
 	}
 }
 

@@ -851,6 +851,8 @@ func readCaptureReport(workDir, systemRoot string) *mxc.DenialReport {
 		return &mxc.DenialReport{}
 	}
 	report, err := mxc.ReadDenialReport(path)
+	// Without the counts, a write that may only be startup noise is kept.
+	checks, _ := mxc.ReadWriteChecks(mxc.VerboseSibling(path))
 	// The reports can name sensitive paths; they never outlive the run (the
 	// run directory itself is removed when the run ends).
 	_ = os.Remove(path)
@@ -862,7 +864,7 @@ func readCaptureReport(workDir, systemRoot string) *mxc.DenialReport {
 	if report.Summary.DeniedResourcesTruncated {
 		warnf("the denial report was truncated by MXC's analysis bounds")
 	}
-	return report.WithoutBaseline(systemRoot)
+	return report.WithoutBaseline(systemRoot, checks)
 }
 
 // collectAudit emits the run's denials as audit entries.

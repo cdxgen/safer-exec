@@ -1032,6 +1032,8 @@ type DryRunEvent struct {
 	Path   string `json:"path,omitempty"`
 	Target string `json:"target,omitempty"`
 	Port   int    `json:"port,omitempty"`
+	// Detail says why the operation may not be the command's own.
+	Detail string `json:"detail,omitempty"`
 }
 
 // DryRunSummary provides counts by event type.

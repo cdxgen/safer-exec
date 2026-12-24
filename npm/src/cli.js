@@ -1434,6 +1434,9 @@ function formatDryRunReport(dryRun) {
       const val = cfg.fmt ? cfg.fmt(e) : (e[cfg.key] || '(unknown)');
       const truncated = val.length > 36 ? val.slice(0, 33) + '...' : val;
       out.write(`║  ${truncated}${' '.repeat(Math.max(0, 38 - truncated.length))}║\n`);
+      if (e.detail) {
+        out.write(`║  ${'  (may be the program starting)'.padEnd(38)}║\n`);
+      }
     }
     if (items.length > 25) {
       out.write(`║  ... and ${items.length - 25} more${' '.repeat(Math.max(0, 22 - String(items.length - 25).length))}║\n`);
