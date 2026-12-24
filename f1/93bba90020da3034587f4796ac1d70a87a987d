@@ -1,0 +1,23 @@
+go/internal/httptrace/follow_linux.go
+  s_9788a004718a02::t_529e60321fe1ab 122-124,137-140,143,168-187,189-225,238,246-252,258
+go/internal/httptrace/follow_linux_test.go
+  s_9788a004718a02::t_09df897a2af9b7 262-320
+go/internal/httptrace/httptrace_linux.go
+  s_9788a004718a02::t_70267b2c9e06bc 126-128,162,411,483-485
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f193bba90020da3034587f4796ac1d70a87a987d",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
