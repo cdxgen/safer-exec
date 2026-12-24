@@ -51,13 +51,6 @@ function fakeFs(entries) {
   };
   return {
     realpath,
-    lstat: (p) => {
-      const k = kind(p);
-      if (k === undefined) {
-        throw new Error(`ENOENT ${p}`);
-      }
-      return { isSymbolicLink: () => k.startsWith('->') };
-    },
     readlink: (p) => {
       const k = kind(p);
       if (!k?.startsWith('->')) {
@@ -177,6 +170,46 @@ describe('buildFilesystemView: linux', () => {
   it('reports nothing readable in dry-run and everything in learn mode', () => {
     strict.equal(linuxView({ enableDryRun: true }).visible('/usr/lib/libc.so.6'), null);
     strict.equal(linuxView({ enableLearn: true }).visible('/etc/shadow'), '/etc/shadow');
+  });
+
+  it('follows links to a grant as the engine does', () => {
+    const tree = {
+      '/w/proj/build': '->../victim',
+      '/w/proj/lib': '->/w/ro',
+      '/w/proj/src/a': 'file',
+      '/w/victim/cache/v': 'file',
+      '/w/ro/cache/r': 'file',
+      '/w/data': '->/mnt/data',
+      '/mnt/data/cache/d': 'file',
+      '/etc/resolv.conf': '->/run/resolver/resolv.conf',
+      '/run/resolver/resolv.conf': 'file',
+      '/usr/bin/sh': 'file',
+      '/bin': '->usr/bin',
+    };
+    const roots = (readPaths, writePaths, more = {}) => {
+      const { view } = linuxView({ readPaths, writePaths, workingDir: '/srv', cwd: '/srv', ...more }, tree);
+      return { read: [...view.readRoots], write: [...view.writeRoots] };
+    };
+
+    // A link in a writable grant, relative or absolute, may have been planted.
+    strict.deepEqual(roots([], ['/w/proj', '/w/proj/build/cache']), { read: ['/w/proj'], write: ['/w/proj'] });
+    strict.deepEqual(roots([], ['/w/proj', '/w/proj/lib/cache']), { read: ['/w/proj'], write: ['/w/proj'] });
+    // The order of the grants does not matter, nor does a grant that is the link.
+    strict.deepEqual(roots([], ['/w/proj/build/cache', '/w/proj', '/w/proj/build']), { read: ['/w/proj'], write: ['/w/proj'] });
+    // A link does not make a read-only grant writable.
+    strict.deepEqual(roots(['/w/ro'], ['/w/proj', '/w/proj/lib/cache']), { read: ['/w/proj', '/w/ro'], write: ['/w/proj'] });
+    // It is followed into a writable grant.
+    strict.deepEqual(
+      roots([], ['/w/proj', '/w/victim', '/w/proj/build/cache']),
+      { read: ['/w/proj', '/w/victim'], write: ['/w/proj', '/w/victim'] },
+    );
+    // Reads follow the same rule, also in the working directory.
+    strict.deepEqual(roots(['/w/proj/build/cache'], ['/w/proj']), { read: ['/w/proj'], write: ['/w/proj'] });
+    strict.deepEqual(roots(['/w/proj/build/cache'], [], { cwd: '/w/proj', workingDir: '' }), { read: [], write: [] });
+    // Links elsewhere in the parent directories are followed.
+    strict.deepEqual(roots([], ['/w/data/cache']), { read: ['/mnt/data/cache'], write: ['/mnt/data/cache'] });
+    // So are the links that distributions ship.
+    strict.deepEqual(roots(['/bin', '/etc/resolv.conf'], []), { read: ['/run/resolver/resolv.conf', '/usr/bin'], write: [] });
   });
 
   it('collapses nested roots and freezes the view', () => {

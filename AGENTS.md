@@ -42,6 +42,7 @@ go/                           — Go engine (platform-specific sandboxing)
     detect_linux.go           — Linux detection wiring: cgroup CPU/IO sampler and the seccomp user-notification
                                 egress watch (UDP / direct TCP outside the proxy; always continues the call)
     crypto_report.go, cbom.go — Crypto results, crypto audit entries and the CycloneDX CBOM (all platforms)
+    links.go                  — Links in path grants, shared by macOS and Linux (linkFollower)
     engine_darwin.go          — macOS: Seatbelt + RLIMIT engine
     engine_linux.go           — Linux: namespaces + seccomp + Landlock (net + fs) + cgroup
     engine_openbsd.go         — OpenBSD: unveil(2) + pledge(2) engine
@@ -49,7 +50,6 @@ go/                           — Go engine (platform-specific sandboxing)
     allowexec_unix.go         — allowExec: names, paths and #! interpreters to program files (Linux, macOS);
                                 allowexec_linux.go holds the Landlock ruleset, allowexec_darwin.go the
                                 macOS program directories
-    links_unix.go             — link resolution that does not trust links in writable grants
     nnp_nonlinux.go           — no-op no_new_privs stub for non-Linux builds
     engine_linux_amd64.go     — x86_64 syscall numbers
     engine_linux_arm64.go     — arm64 syscall numbers
@@ -474,7 +474,8 @@ timeout, and root resolution of observed chains runs in that post-run step
 
 **Lessons from the platforms:**
 
-- Seatbelt compares rules with the real path of a file and never resolves links in a rule. Pass every path in a rule that denies through `resolvePath`/`withResolved` in `engine_darwin.go`, and every path in a rule that allows through `linkFollower`: an earlier run can plant a link in any directory it may write to, also in the middle of a path. `darwinLinkFollower` in `npm/src/visibility.js` mirrors it and has to change with it.
+- Seatbelt compares rules with the real path of a file and never resolves links in a rule. Pass every path in a rule that denies through `resolvePath`/`withResolved`, and every path in a rule that allows through `linkFollower` in `links.go`: an earlier run can plant a link in any directory it may write to, also in the middle of a path. `linkFollower` in `npm/src/visibility.js` mirrors it and has to change with it.
+- Landlock and `mount` follow the links in the path they are given, so on Linux too no grant may reach them before `checkGrants`. An `Lstat` of the path only sees a link in its last component.
 - MXC's denial report merges entries of all processes and adds the write check of every program start. Decide with the counts in the verbose report (`ReadWriteChecks`), not with the file name alone.
 - A learning run must not learn the engine's own footprint: `learner.UseProxy` leaves out the egress proxy's port and variables.
 - In cgroupfs, writing a file that does not exist fails with "permission denied", not "not found". A cgroup limit needs its controller enabled in the parent, and `memory.max` does not cover swap. Check that a limit stops a command, not that it was written.

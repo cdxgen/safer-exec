@@ -115,6 +115,22 @@ func (r *programResolver) add(entry string, depth int) bool {
 	return found
 }
 
+// allowedExecutable returns path and, where links lead somewhere else, its
+// resolved form. A link in a writable grant is followed only to a program that
+// is writable as well: an earlier run may have planted it to have another
+// program allowed. For any other such link the result is empty.
+func (f *linkFollower) allowedExecutable(path string) []string {
+	real, planted := f.follow(path)
+	if real == filepath.Clean(path) {
+		return []string{path}
+	}
+	if planted && !withinAny(real, f.writeRoots) {
+		warnf("allowed executable %s leads through a link in a writable path to %s; it is not followed. Pass the real path to allow it.", path, real)
+		return nil
+	}
+	return []string{path, real}
+}
+
 // addPath allows the program at path, or every program below it when it is a
 // directory. Seatbelt and Landlock both check the file that links lead to, so
 // that is the one listed.

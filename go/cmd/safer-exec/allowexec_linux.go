@@ -55,13 +55,7 @@ func applyLandlockExec(cfg config.ExecConfig) error {
 		return errors.New("the kernel does not provide Landlock (Linux 5.13 or later, enabled at boot)")
 	}
 
-	links := &linkFollower{}
-	for _, p := range cfg.WritePaths {
-		if p != "" {
-			links.writeRoots = append(links.writeRoots, filepath.Clean(p), resolvePath(p))
-		}
-	}
-	allowed := resolveAllowExec(cfg, links)
+	allowed := resolveAllowExec(cfg, grantFollower(cfg))
 	if len(allowed.dirs) > 0 {
 		for _, pattern := range programLoaders {
 			loaders, _ := filepath.Glob(pattern)
