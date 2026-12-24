@@ -60,7 +60,7 @@ The engines differ structurally, which is why capabilities differ per platform:
 
 ## Spawning, timeouts and results
 
-The spawn is `detached: true` on POSIX, giving the engine its own process group so a timeout can `kill(-pid, SIGKILL)` the whole tree; on Windows the job object's kill-on-close does the equivalent. The configured timeout gets 2000 ms of slack before the runner's timer fires, and a timed-out run surfaces as `timedOut: true` with exit code 124 at the CLI. The report stream is drained to its end before the result is assembled, so no late audit entry is lost.
+The spawn is `detached: true` on POSIX, giving the engine its own process group so a timeout can `kill(-pid, SIGKILL)` the whole tree; on Windows the job object's kill-on-close does the equivalent. A Linux engine with `dieWithParent` is sent SIGTERM first, so that it cleans up. A second later the runner kills the group if it still exists and closes the output pipes, which a process that left the group may still hold, so the run always settles. With `dieWithParent` a single `exit` listener ends the engines of the runs still active when Node.js exits. The configured timeout gets 2000 ms of slack before the runner's timer fires, and a timed-out run surfaces as `timedOut: true` with exit code 124 at the CLI. The report stream is drained to its end before the result is assembled, so no late audit entry is lost.
 
 The result object is additive: fields appear only when their mode is on (`fsDiff` only under `--diff`, `dryRun` only under `--dry-run`, and so on), and `messages` appears only when the engine had something to say. Consumers therefore distinguish "nothing happened" from "was not observed".
 

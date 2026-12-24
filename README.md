@@ -388,7 +388,7 @@ Every configuration method returns `this` for chaining. The `.run()` method retu
 | `maxWriteIOPS`           | `number`   | `0`             | Max write IO operations per second — I/O bomb prevention (Linux only)                                                                                                                                                                                                         |
 | `maxReadBps`             | `number`   | `0`             | Max read bandwidth in bytes per second (Linux only)                                                                                                                                                                                                                           |
 | `maxWriteBps`            | `number`   | `0`             | Max write bandwidth in bytes per second (Linux only)                                                                                                                                                                                                                          |
-| `timeoutMs`              | `number`   | `60000`         | Hard kill timeout in milliseconds (default: 60000)                                                                                                                                                                                                                            |
+| `timeoutMs`              | `number`   | `60000`         | Hard kill timeout in milliseconds (default: 60000, 0 for none). See [process lifetime](#process-lifetime) |
 | `workingDir`             | `string`   | `process.cwd()` | Working directory                                                                                                                                                                                                                                                             |
 | `binaryPath`             | `string`   | auto-resolved   | Override Go binary path                                                                                                                                                                                                                                                       |
 | `enableAudit`            | `boolean`  | `false`         | Enable violation auditing                                                                                                                                                                                                                                                     |
@@ -485,7 +485,7 @@ All methods return `this` for chaining except `.run()`, `.runPipe()` and the rea
 | `.fetchTLS13Chains()`               | Fetch the TLS 1.3 chains the egress proxy cannot observe (TLS 1.3 encrypts the Certificate message), after the run, from each allowed target, and record the trust anchors the chains resolve to (requires `.proxyEgress()`)                                                              |
 | `.cryptoProbeMode(mode)`            | Set crypto probe depth: `"tls-only"` (default) or `"operations"` (also counts digest and AES operations)                                                                                                                          |
 | `.setUpDev(enable)`                 | Enabled by default. Pass `false` to disable minimal `/dev` setup inside sandbox. Linux-only.                                                                                                                              |
-| `.dieWithParent()`                  | Enabled by default. Kill sandboxed process with SIGKILL when parent dies (PR_SET_PDEATHSIG). Linux-only. Pass `false` to disable.                                                                                         |
+| `.dieWithParent()`                  | Enabled by default. End the sandbox with the process that started it. See [process lifetime](#process-lifetime). Pass `false` to disable. |
 | `.newSession()`                     | Enabled by default. Disconnect from controlling terminal via setsid(). Linux-only. Pass `false` to disable.                                                                                                               |
 | `.tmpOverlayPaths(...)`             | Create ephemeral writable overlays at paths (overlayfs, Linux only)                                                                                                                                                       |
 | `.bindUseFd(use)`                   | Opt-in. Use fd-based bind mounting for TOCTTOU safety. Linux-only.                                                                                                                                                        |
@@ -578,7 +578,9 @@ interface ExecResult {
 }
 ```
 
-`exitCode` is the command's own exit code. When a signal ended the command it is 128 plus the signal number, as in a shell: 132 for SIGILL, 137 for SIGKILL, 153 for SIGXFSZ. On Linux a command that exceeds `maxMemory` is killed with SIGKILL, so 137 is the usual result, but the kernel may pick a child process instead and leave the command to handle that. `messages` then holds a warning such as `memory limit of 512 MB reached: the kernel killed 1 process(es) of the command`, and a similar one when `maxProcesses` stopped the command from starting a process. After a timeout `timedOut` is true and the CLI exits with 124.
+`exitCode` is the command's own exit code. When a signal ended the command it is 128 plus the signal number, as in a shell: 132 for SIGILL, 137 for SIGKILL, 153 for SIGXFSZ. On Linux the engine also says so in `messages`, but a command that itself exits with such a code cannot be told apart from one a signal ended, and the message says that too. In full isolation without `useReaper` the command is PID 1 of its namespace, so the kernel ignores signals it sends to itself, such as `kill -TERM $$`, unless it handles them, and `abort()` ends it with another signal than SIGABRT (SIGTRAP on arm64); use `useReaper` when that matters.
+
+On Linux a command that exceeds `maxMemory` is killed with SIGKILL, so 137 is the usual result, but the kernel may pick a child process instead and leave the command to handle that. `messages` then holds a warning such as `memory limit of 512 MB reached: the kernel killed 1 process(es) of the command`, and a similar one when `maxProcesses` stopped the command from starting a process. When a parent cgroup or the host ran out of memory instead, the warning says that the kernel killed the processes for lack of memory. After a timeout `timedOut` is true and the CLI exits with 124.
 
 ### `.runPipe(cmd, args?, options?)`
 
@@ -752,13 +754,25 @@ sudo systemctl daemon-reload
 # Log out and back in for the change to take effect.
 ```
 
-The scope is outside the cgroup the engine was started in, so limits that the caller's own service or scope sets no longer cover the command, and stopping that service does not stop it. To keep the caller's limits, start the caller in a delegated cgroup that already hands out the controllers.
+The scope is outside the cgroup the engine was started in, so limits that the caller's own service or scope sets no longer cover the command. Set the same limits on the run, or set them on a slice that holds the scope, such as `user-<uid>.slice`. Stopping the caller's service ends the sandbox only through `dieWithParent`, which is on by default (see [process lifetime](#process-lifetime)).
 
-_Note on Alpine Linux (OpenRC):_ Alpine Linux uses OpenRC as the init system instead of systemd. OpenRC mounts cgroup v2 automatically at `/sys/fs/cgroup`. There is no systemd to ask for a delegated cgroup, so resource limits need `root`, or a cgroup that is owned by the user and hands out the controllers.
+The limits are only as strong as the command's lack of access to `/sys/fs/cgroup`. A write path that covers it or lies in it lets the command raise its limits, so the engine warns about such a grant when a limit is set, and refuses the run under `--strict`.
+
+_Note on Alpine Linux (OpenRC):_ Alpine Linux uses OpenRC as the init system instead of systemd. OpenRC mounts cgroup v2 automatically at `/sys/fs/cgroup`. There is no systemd to ask for a delegated cgroup, and the kernel does not let a cgroup that holds processes hand out controllers such as memory and IO, except the root cgroup. Resource limits therefore need the engine to run as `root` in the root cgroup of the host, with the controllers enabled there.
 
 _Note: Where a limit cannot be applied (for example in an ordinary Docker container, whose `/sys/fs/cgroup` is read-only), `safer-exec` prints a warning and runs the command without that limit; all other sandbox constraints (filesystem, network, syscalls) still hold. With `--strict` it refuses to run the command instead, whichever limit is affected._
 
 A command that is killed at its memory limit ends with exit code 137, and the engine adds a warning that names the limit (see [exit codes](#runcmd-args)).
+
+## Process lifetime
+
+At the timeout the Node wrapper kills the engine and its process group (a Linux engine with `dieWithParent` is first asked to stop, so that it cleans up), and the sandboxed command dies with them, even one that started a session of its own. In full isolation every process the command started dies too. In reduced isolation there is no PID namespace: with `dieWithParent` a supervisor outside the group finds and kills all of them (not when `newSession` is off and the engine has a controlling terminal, where it has to stay in the group), and without it processes the command started can stay behind. The run then still returns, without their remaining output.
+
+With `dieWithParent`, the default in the library and the CLI, a run also ends with the process that started it. When Node.js exits, the wrapper ends the runs that are still active, on every POSIX platform. The library installs no signal handlers, so an application that a signal can end should handle it and call `process.exit()`; the CLI does this for SIGINT, SIGTERM and SIGHUP and exits with 128 plus the signal number.
+
+On Linux the engine does not depend on the wrapper for this. It asks the kernel for SIGTERM when its parent dies, and on SIGTERM, SIGINT or SIGHUP it stops the sandbox, does its usual cleanup and exits with 128 plus the signal number (a signal that the caller ignores, as under `nohup`, stays ignored). When the engine is killed with SIGKILL, the supervisor of the command kills it. The kernel ties the parent death signal to the thread that started the engine, so a program that starts the engine from a thread must keep that thread alive while the run lasts. Learning mode and dry runs are stopped in the same way.
+
+With `dieWithParent: false` (`--no-die-with-parent`) the command outlives the engine and the Node.js process. The timeout still applies while they live.
 
 ## Linux Isolation Modes
 
@@ -1756,7 +1770,7 @@ safer-exec: warning: sensitive environment variables detected: GITHUB_TOKEN, MY_
 Three defense-in-depth features are now **enabled by default** (Linux-only, fall back gracefully):
 
 - **Minimal /dev** — Essential device nodes from a fresh tmpfs (safer than inheriting host /dev)
-- **Die-with-parent** — Sandbox killed when parent exits (PR_SET_PDEATHSIG, prevents orphaned processes)
+- **Die-with-parent** — Sandbox stopped when the engine or its parent ends (parent death signal and a pipe to a supervisor, prevents orphaned processes)
 - **New session** — Terminal disconnected via setsid() to block SIGHUP/SIGINT injection
 
 Additional opt-in hardening features:
