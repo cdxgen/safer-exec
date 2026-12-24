@@ -306,7 +306,7 @@ export class SaferExec extends EventEmitter {
     this._maxWriteBps = options.maxWriteBps || 0;
 
     /** @type {number} */
-    this._timeoutMs = options.timeoutMs || 60000;
+    this._timeoutMs = options.timeoutMs ?? 60000;
 
     /** @type {string} */
     this._workingDir = options.workingDir || process.cwd();
@@ -1219,10 +1219,12 @@ export class SaferExec extends EventEmitter {
   /**
    * Set a hard kill timeout for the sandboxed process.
    *
-   * After the specified number of milliseconds, the sandboxed process
-   * and all its descendants are forcefully terminated. This is enforced
-   * by the JS wrapper layer (AbortController) and also passed to the Go
-   * engine as RLIMIT_CPU on macOS.
+   * Shortly after the specified number of milliseconds the engine and its
+   * process group are killed, and with them the sandboxed command. Processes
+   * that left the group end too in full isolation on Linux, and in reduced
+   * isolation with dieWithParent. Elsewhere they can stay behind; the run
+   * then ends without their remaining output. The value is also passed to the
+   * Go engine as RLIMIT_CPU on macOS.
    *
    * @param {number} ms - Timeout in milliseconds (0 = no timeout)
    * @returns {SaferExec} This instance for chaining
@@ -1781,9 +1783,13 @@ export class SaferExec extends EventEmitter {
   }
 
   /**
-   * Kill the sandboxed process with SIGKILL when its parent process dies.
-   * Uses PR_SET_PDEATHSIG to prevent orphaned sandbox processes.
-   * Linux-only. Enabled by default.
+   * End the sandbox with the process that started it. Enabled by default.
+   *
+   * A run that is still active when Node.js exits is ended, on every POSIX
+   * platform. The library installs no signal handlers: a signal that ends
+   * Node.js without an 'exit' event does not reach that step. On Linux the
+   * engine also stops the sandbox when it or its parent dies, however that
+   * happens.
    *
    * @param {boolean} [enable=true] - Pass false to disable
    * @returns {SaferExec} This instance for chaining
@@ -2682,7 +2688,8 @@ export class SaferExec extends EventEmitter {
     // Run the Go binary with a slightly longer timeout to let it finish cleanly
     const options = {
       binaryPath,
-      timeout: effectiveTimeout + 2000,
+      // A timeout of 0 means none.
+      timeout: effectiveTimeout && effectiveTimeout + 2000,
       enableAudit: this._enableAudit || this._traceLibraries || this._traceHTTPURLs || this._traceCrypto,
       suppressLibLoadStderr: this._suppressLibLoadStderr,
       onAudit: (entry) => this.emit('audit', entry),
@@ -2723,7 +2730,8 @@ export class SaferExec extends EventEmitter {
 
     const options = {
       binaryPath,
-      timeout: effectiveTimeout + 2000,
+      // A timeout of 0 means none.
+      timeout: effectiveTimeout && effectiveTimeout + 2000,
       enableAudit: this._enableAudit || this._traceLibraries || this._traceHTTPURLs || this._traceCrypto,
       stdout: pipeOptions.stdout !== undefined ? pipeOptions.stdout : process.stdout,
       stderr: pipeOptions.stderr !== undefined ? pipeOptions.stderr : process.stderr,
