@@ -1,0 +1,21 @@
+go/cmd/safer-exec/engine_openbsd.go
+  s_9788a004718a02::t_600f82cc8814df 21,26,32,78-83,85-91,93,95-98,101,103-108,111-114,117-124,159-163,165-178,186-191,193-203,205,207-219,221-365,377-392,394,398-402,409-419,443,452-458,466-467,470
+go/cmd/safer-exec/engine_openbsd_test.go
+  s_9788a004718a02::t_4d448579ec31ee 6,8-9,14-15,17,19,138-139,141-149,151-153,155-157,160,194-198,200-202,204,207-247,249-278,280-617
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7640a388c2bde1922865fc2c5fe334fe9bae3e53",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
