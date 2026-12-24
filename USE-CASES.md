@@ -348,7 +348,7 @@ if (result.auditLog) {
 
 ### Overview
 
-`--trace-http-urls` attaches eBPF uprobes to TLS write functions (`SSL_write` in OpenSSL/BoringSSL, `gnutls_record_send` in GnuTLS, `crypto/tls.(*Conn).Write` in Go binaries) to capture plaintext HTTP/1.x request headers **before encryption happens**. Unlike a network proxy or MITM approach, this requires no CA certificate and no modification of the target process.
+`--trace-http-urls` attaches eBPF uprobes to TLS write functions (`SSL_write` in OpenSSL/BoringSSL, `gnutls_record_send` in GnuTLS, `crypto/tls.(*Conn).Write` in Go binaries) to capture plaintext HTTP/1.x and HTTP/2 request headers **before encryption happens**. Unlike a network proxy or MITM approach, this requires no CA certificate and no modification of the target process.
 
 ### Prerequisites
 
@@ -358,8 +358,8 @@ if (result.auditLog) {
 | **Kernel ≥ 5.8** | BPF ring buffer (`BPF_MAP_TYPE_RINGBUF`) was introduced in 5.8.                                                                               |
 | **Architecture** | `amd64` and `arm64` only. Other architectures fall back gracefully.                                                                           |
 | **Privileges**   | `CAP_BPF` + `CAP_PERFMON` in the init user namespace, or `root`. On most systems this means running with `sudo`.                              |
-| **TLS library**  | OpenSSL / BoringSSL (`libssl.so`), GnuTLS (`libgnutls.so`), or a Go binary. The feature is silently skipped if no supported library is found. |
-| **HTTP version** | HTTP/1.x only. HTTP/2 uses binary HPACK framing and cannot be decoded. A friendly warning is emitted when HTTP/2 is detected.                 |
+| **TLS library**  | OpenSSL / BoringSSL (`libssl.so`, or linked into the command), GnuTLS (`libgnutls.so`), or a Go binary with its symbol table.                   |
+| **HTTP version** | HTTP/1.x and HTTP/2.                                                                                                                          |
 
 Install `bpftrace` (optional, for independent verification):
 
@@ -514,10 +514,7 @@ const result = await new SaferExec()
 | Symptom                                       | Cause                                                                | Fix                                                                                                       |
 | --------------------------------------------- | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | `http-trace: eBPF HTTP tracing not supported` | Missing `CAP_BPF`/`CAP_PERFMON`, kernel < 5.8, or unsupported arch   | Run with `sudo`; upgrade kernel                                                                           |
-| `http-trace: no SSL/TLS libraries found`      | `libssl.so` not installed                                            | `apt-get install libssl3`                                                                                 |
-| Empty `auditLog` despite HTTP activity        | Program uses HTTP/2 (binary HPACK)                                   | Force HTTP/1.1 with `--http1.1` flag or equivalent                                                        |
-| `http-trace: process is using HTTP/2…`        | Program negotiated h2 via ALPN                                       | Add `--http1.1` / `--no-alpn` to the sandboxed command, or accept that HTTP/2 endpoints won't be captured |
+| Empty `auditLog` despite HTTP activity        | The program contains a TLS library without symbols                   | The TLS version and suite are still reported with `--trace-crypto`; use `--proxy-egress` to record hosts  |
 | `pivot_root failed, falling back to chroot`   | `readPaths` includes `/` (entire root bind-mounted over tmpfs)       | Use specific paths via a policy preset instead of `readPaths: ["/"]`                                      |
-| LSM BPF loading warning or error              | LSM BPF not enabled in kernel configurations                         | Ensure kernel is compiled with `CONFIG_BPF_LSM=y` and `lsm=...,bpf` in kernel command line.               |
-| Unified socket SNI tracing not working        | Kernel lacks tracepoints support or missing `sys_enter_connect`      | Verify kernel version and check if `/sys/kernel/debug/tracing/events/syscalls/sys_enter_connect` exists.  |
+| `crypto-trace: ... without TLS details`       | The handshake was read through io_uring or another untraced call     | Add `--proxy-egress`, which reads the handshake itself                                                    |
 | Non-TLS crypto operations trace missing       | Target binary is statically linked without resolving openssl symbols | For static OpenSSL binaries, ensure symbols like `SHA256_Init` are exported or use dynamic libraries.     |

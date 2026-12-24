@@ -404,7 +404,7 @@ If nothing is found, `run()` fails with an error naming the missing package.
 ### Crypto Tracing & CBOM Generation
 
 The `--trace-crypto` feature captures TLS cipher suites and cryptographic library
-identities using eBPF uretprobes on OpenSSL/GnuTLS cipher negotiation functions.
+identities on Linux by reading ServerHello records from system calls with eBPF.
 
 **How it works:**
 
@@ -412,11 +412,15 @@ identities using eBPF uretprobes on OpenSSL/GnuTLS cipher negotiation functions.
    library paths (`libssl.so.3` → OpenSSL 3.x) and extracts versions. Detected
    libraries are returned via `Tracer.DetectedLibraries()`.
 
-2. **Cipher detection**: eBPF uretprobes on `SSL_get_current_cipher`,
-   `SSL_CIPHER_get_name`, `SSL_CIPHER_get_bits`, `SSL_get_version` (OpenSSL),
-   and `gnutls_cipher_suite_get_name` (GnuTLS) capture negotiated cipher suites
-   per TLS connection. Cipher info is correlated with HTTP requests via the
-   SSL\* pointer (`ConnID`).
+2. **Cipher detection**: raw tracepoints on `sys_enter` and `sys_exit`
+   collect the first 128 bytes of each TLS record that may hold a ServerHello,
+   per process, descriptor and direction, because most TLS libraries read the
+   5-byte record header on its own. `tlsobserve.ParseServerHello` reads the
+   suite, version and group, and `Tracer.Handshakes()` returns every distinct
+   negotiation, with or without an HTTP request. Uretprobes on
+   `SSL_get_current_cipher`, `SSL_CIPHER_get_name`, `SSL_CIPHER_get_bits` and
+   `SSL_get_version` add what programs ask OpenSSL for and tie it to a
+   connection by its SSL\* pointer (`ConnID`).
 
 3. **CBOM output**: `buildCBOM()` in `cbom.go` (all platforms) produces a
    CycloneDX document valid against both 1.6 and 1.7: crypto libraries as
@@ -453,10 +457,10 @@ timeout, and root resolution of observed chains runs in that post-run step
 1. Modify/add probes in `go/internal/httptrace/bpf/ssl_trace.c`. When capturing parameters, avoid reading registers directly in exit `uretprobe` return handlers (which is blocked by the verifier on stripped/older runner kernels). Instead, implement a dual hook:
    - Save function parameters in a BPF hash map keyed by `tgid_tid` (`bpf_get_current_pid_tgid()`) during the entry `uprobe`.
    - Retrieve the arguments from the map and read the return value (`PT_REGS_RC(ctx)`) during the exit `uretprobe`.
-2. Add the corresponding `*ebpf.Program` field to `bpfObjects` in `httptrace_linux.go`.
-3. Register the program loading and attach it under `EnableCryptoTracing()` or `AttachStaticOpenSSL()`.
-4. Handle the events correctly in `readCipherLoop()`.
-5. Rebuild BPF objects: Run `cd go/internal/httptrace/bpf && bash compile.sh` to compile BPF bytecode targeting multiple architectures inside Docker containers. Because the Docker mount points to the host directory, make sure you compile BPF changes locally without container virtualization directory translation issues, and stage the updated `.o` binary objects (`ssl_trace_linux_amd64.o` and `ssl_trace_linux_arm64.o`) into git.
+2. Attach it under `EnableCryptoTracing()` or `AttachStaticOpenSSL()`.
+3. Give a new event its own `kind` in `struct cipher_event` and handle it in `handleCipherEvent()`. Both ring buffers are small and shared: do not send an event per call of a function that programs call in a loop; count in a map instead.
+4. Return early from entry programs for untraced processes: the probes fire for every process on the host.
+5. Rebuild BPF objects: run `cd go/internal/httptrace/bpf && bash compile.sh` to compile BPF bytecode targeting multiple architectures inside Docker containers. Because the Docker mount points to the host directory, make sure you compile BPF changes locally without container virtualization directory translation issues, and stage the updated `.o` binary objects (`ssl_trace_linux_amd64.o` and `ssl_trace_linux_arm64.o`) into git.
 
 ### Debugging Sandbox Issues
 
