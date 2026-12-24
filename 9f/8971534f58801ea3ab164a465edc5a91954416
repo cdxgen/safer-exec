@@ -1,0 +1,20 @@
+go/cmd/safer-exec/dryrun_linux_test.go
+  s_dbdd1200d21512::t_c56f66fe21f685 54-63
+  s_dbdd1200d21512::t_dfc6354b797a04 10
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9f8971534f58801ea3ab164a465edc5a91954416",
+  "prompts": {},
+  "sessions": {
+    "s_dbdd1200d21512": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7dba7905-4b0d-4da2-b39f-a26c8f08f414",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
