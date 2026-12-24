@@ -1,0 +1,28 @@
+npm/src/visibility.js
+  s_9788a004718a02::t_4b21dbb930a8cd 18,75,288
+  s_9788a004718a02::t_d5584836e439af 279-281,283,285-287,289-291,293-324,326-340,349,371-372,375,381,416
+go/cmd/safer-exec/engine_darwin_test.go
+  s_9788a004718a02::t_d5584836e439af 798-805,809-821,872-894
+  s_9788a004718a02::t_4b21dbb930a8cd 806-808
+go/cmd/safer-exec/engine_darwin.go
+  s_9788a004718a02::t_983b925414e22e 1070-1081,1086,1089-1091,1093,1098-1101,1107-1110,1129-1133,1135-1136,1138-1139,1141-1142,1144,1146-1148,1151-1165,1168-1181,1183-1186,1190-1193,1195-1204,1294,1297-1298,1302-1306
+  s_9788a004718a02::t_d5584836e439af 1082-1083,1092,1103-1106,1111-1128,1134,1137,1140,1149-1150,1166-1167,1194
+npm/src/visibility.test.js
+  s_9788a004718a02::t_1dc13e66f54983 61-67,260-263
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f0f340a98cdd68b66b3f1763577d73ca1fa848dd",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
