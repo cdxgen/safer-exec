@@ -5,12 +5,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -254,6 +256,42 @@ func TestRun_TimeoutKillsProcessesForkedMeanwhile(t *testing.T) {
 		t.Errorf("exit code %d, want 124: %s", code, p.errOut.String())
 	}
 	checkGone(t, recordedPIDs(t, pids, 1))
+}
+
+// A signal that arrives while the command starts programs leaves none of them,
+// also not one that was being forked at that moment.
+func TestRun_SignalWhileTheCommandForks(t *testing.T) {
+	marker := "31." + strconv.Itoa(os.Getpid())
+	t.Cleanup(func() { _ = exec.Command("/usr/bin/pkill", "-9", "-f", "sleep "+marker).Run() })
+	_, work := scratch(t)
+	for round := range 25 {
+		var running sync.WaitGroup
+		for i := range 8 {
+			started := filepath.Join(work, fmt.Sprintf("%d-%d", round, i))
+			p := startEngine(t, config.ExecConfig{
+				Cmd: "/bin/sh",
+				Args: []string{"-c", ": > " + started + "; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do /bin/sleep " +
+					marker + " & done; wait"},
+				WritePaths:    []string{work},
+				DieWithParent: true,
+			}, true)
+			running.Go(func() {
+				for range 5000 {
+					if _, err := os.Stat(started); err == nil {
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
+				time.Sleep(time.Duration((round+i)%12) * time.Millisecond)
+				_ = p.cmd.Process.Signal(syscall.SIGTERM)
+				<-p.done
+			})
+		}
+		running.Wait()
+	}
+	if out, err := exec.Command("/usr/bin/pgrep", "-f", "sleep "+marker).Output(); err == nil {
+		t.Errorf("still running: %s", strings.Fields(string(out)))
+	}
 }
 
 func TestRun_SignalToTheEngine(t *testing.T) {

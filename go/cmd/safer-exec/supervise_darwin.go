@@ -172,28 +172,59 @@ func (w signalWatch) supervise(cmd *exec.Cmd, cfg config.ExecConfig) (commandEnd
 // They are all stopped before any is killed, because a process is reparented
 // when its parent dies and can then no longer be traced back, and the table is
 // read again until it shows no process that may have been forked meanwhile.
+//
+// A process that is being forked is not in the table yet, although its parent is
+// already stopped. So an empty result counts only after a pause, and once more
+// after the kill, when each parent has gone and its last fork is over.
 func killProcessTree(root int) {
+	const pause = 5 * time.Millisecond
 	self := os.Getpid()
 	found := make(map[int]bool)
-	for range 100 {
+	// signalNew sends the signal to the processes that were not found before.
+	signalNew := func(sig syscall.Signal) (added int, alive bool) {
 		procs, err := processTable()
 		if err != nil {
 			warnf("cannot list processes, the command's children may still be running: %v", err)
-			break
+			return 0, false
 		}
-		added := commandProcesses(procs, self, root, found)
-		if len(added) == 0 {
-			break
+		for _, p := range procs {
+			alive = alive || found[int(p.Proc.P_pid)] && p.Proc.P_stat != processZombie
 		}
-		for _, pid := range added {
-			_ = syscall.Kill(pid, syscall.SIGSTOP)
+		pids := commandProcesses(procs, self, root, found)
+		for _, pid := range pids {
+			_ = syscall.Kill(pid, sig)
 			found[pid] = true
 		}
+		return len(pids), alive
+	}
+	quiet := 0
+	for range 100 {
+		if added, _ := signalNew(syscall.SIGSTOP); added > 0 {
+			quiet = 0
+			continue
+		}
+		if quiet++; len(found) == 0 || quiet == 3 {
+			break
+		}
+		time.Sleep(pause)
 	}
 	for pid := range found {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
+	if len(found) == 0 {
+		return
+	}
+	for range 100 {
+		if added, alive := signalNew(syscall.SIGKILL); added == 0 && !alive {
+			return
+		}
+		time.Sleep(pause)
+	}
 }
+
+// processZombie is SZOMB of sys/proc.h: the process has ended, and its parent
+// has not asked for its status yet.
+const processZombie = 5
 
 // processTable reads all processes. The table can grow between the two calls
 // the kernel needs for it, so a failed read is repeated.
