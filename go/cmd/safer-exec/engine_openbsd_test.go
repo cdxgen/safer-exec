@@ -104,10 +104,13 @@ func TestRun_OpenBSD_Files(t *testing.T) {
 // TestRun_OpenBSD_SystemPaths checks that every system path is there for the
 // command, and not only the first one.
 func TestRun_OpenBSD_SystemPaths(t *testing.T) {
-	for _, script := range []string{
-		"test -r /usr/lib", "test -r /usr/libexec/ld.so", "test -r /usr/share/zoneinfo/UTC",
-		"test -r /usr/local/lib", "test -r /var/run/ld.so.hints", "test -r /etc/hosts", "echo x > /tmp/safer-exec-$$ && rm /tmp/safer-exec-$$",
-	} {
+	scripts := []string{"echo x > /tmp/safer-exec-$$ && rm /tmp/safer-exec-$$", "test -r /usr/libexec/ld.so"}
+	for _, path := range systemReadPaths {
+		if _, err := os.Stat(path); err == nil {
+			scripts = append(scripts, "test -r "+path)
+		}
+	}
+	for _, script := range scripts {
 		cfg := shell(script)
 		cfg.ReadPaths = []string{"/bin"}
 		if _, err := runEngine(t, cfg); err != nil {
@@ -125,7 +128,6 @@ func TestRun_OpenBSD_NetworkDisabled(t *testing.T) {
 	defer listener.Close()
 	_, port, _ := net.SplitHostPort(listener.Addr().String())
 	cfg := shell("perl -MIO::Socket::INET -e 'exit !IO::Socket::INET->new(q(127.0.0.1:" + port + "))'")
-	cfg.ReadPaths = append(cfg.ReadPaths, "/dev/null")
 	if _, err := runEngine(t, cfg); err != nil {
 		t.Errorf("no connection with the network enabled: %v", err)
 	}
@@ -264,7 +266,6 @@ func TestRun_OpenBSD_Refused(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cfg := shell("")
 			cfg.Cmd, cfg.Args = "/usr/bin/perl", []string{"-e", tc.script}
-			cfg.ReadPaths = append(cfg.ReadPaths, "/dev/null")
 			tc.set(&cfg)
 			if out, err := runEngine(t, cfg); err != nil || out != "refused\n" {
 				t.Errorf("%q, %v", out, err)
@@ -310,7 +311,6 @@ func TestRun_OpenBSD_BlockExecNames(t *testing.T) {
 func TestRun_OpenBSD_MaxMemory(t *testing.T) {
 	bothWays(t, func(t *testing.T, timeoutMs int) {
 		cfg := shell(`perl -e '$x = "a" x (300 * 1024 * 1024); print "allocated\n"'`)
-		cfg.ReadPaths = append(cfg.ReadPaths, "/dev/null")
 		cfg.TimeoutMs = timeoutMs
 		if out, err := runEngine(t, cfg); err != nil || out != "allocated\n" {
 			t.Fatalf("without a limit: %q, %v", out, err)
@@ -339,7 +339,6 @@ func TestRun_OpenBSD_MaxProcesses(t *testing.T) {
 	bothWays(t, func(t *testing.T, timeoutMs int) {
 		cfg := shell("")
 		cfg.Cmd, cfg.Args = "/usr/bin/perl", []string{"-e", script}
-		cfg.ReadPaths = append(cfg.ReadPaths, "/dev/null")
 		cfg.TimeoutMs = timeoutMs
 		if out, err := runEngine(t, cfg); err != nil || out != "60\n" {
 			t.Fatalf("without a limit: %q, %v", out, err)
@@ -616,4 +615,73 @@ func TestRun_OpenBSD_StrictDefaults(t *testing.T) {
 	if out, err := runEngine(t, cfg); err != nil || out != "ran\n" {
 		t.Errorf("%q, %v", out, err)
 	}
+
+	// "*" names every host, which an open network gives.
+	cfg.DisableNetwork, cfg.AllowPorts = false, nil
+	cfg.AllowHosts = []string{"*"}
+	if out, err := runEngine(t, cfg); err != nil || out != "ran\n" {
+		t.Errorf("every host: %q, %v", out, err)
+	}
+}
+
+func TestRun_OpenBSD_EtcSecrets(t *testing.T) {
+	secrets := []string{"/etc/master.passwd", "/etc/spwd.db", "/etc/doas.conf", "/etc/soii.key"}
+	for _, pattern := range []string{"/etc/ssh/ssh_host_*_key", "/etc/isakmpd/private/*", "/etc/iked/private/*", "/etc/ssl/private/*"} {
+		found, err := filepath.Glob(pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		secrets = append(secrets, found...)
+	}
+	if os.Getuid() == 0 {
+		for _, path := range []string{"/etc/doas.conf", "/etc/ssl/private/safer-exec-test.key"} {
+			if _, err := os.Stat(path); os.IsNotExist(err) {
+				if err := os.WriteFile(path, []byte("secret\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.Remove(path) })
+				secrets = append(secrets, path)
+			}
+		}
+		if !slices.ContainsFunc(secrets, func(s string) bool { return strings.HasPrefix(s, "/etc/ssh/") }) {
+			t.Error("no host key to test with")
+		}
+	}
+	for _, path := range secrets {
+		cfg := shell("cat " + path)
+		cfg.ReadPaths = []string{"/bin"}
+		cfg.TimeoutMs = 10000
+		if out, err := runEngine(t, cfg); err == nil || strings.Contains(out, "secret") || strings.Contains(out, "PRIVATE KEY") || strings.Contains(out, "root:") {
+			t.Errorf("%s was read: %v", path, err)
+		}
+	}
+}
+
+func TestRun_OpenBSD_DevNull(t *testing.T) {
+	// The wrapper grants /dev/null as a read path.
+	for _, grant := range []bool{false, true} {
+		cfg := shell("echo a > /dev/null && echo b >> /dev/null && cat /dev/null && echo c 2>/dev/null")
+		cfg.ReadPaths = []string{"/bin"}
+		if grant {
+			cfg.ReadPaths = append(cfg.ReadPaths, "/dev/null")
+		}
+		if out, err := runEngine(t, cfg); err != nil || out != "c\n" {
+			t.Errorf("granted %v: %q, %v", grant, out, err)
+		}
+	}
+}
+
+// dd asks a character device whether it is a tape drive before it reads it.
+func TestRun_OpenBSD_Devices(t *testing.T) {
+	bothWays(t, func(t *testing.T, timeoutMs int) {
+		for _, device := range []string{"/dev/zero", "/dev/random", "/dev/urandom"} {
+			cfg := shell("dd if=" + device + " of=/dev/null bs=4 count=1 && dd if=" + device + " bs=4 count=1 2>/dev/null | wc -c")
+			// /dev/random is a link to /dev/urandom.
+			cfg.ReadPaths = []string{"/bin", "/usr", device, "/dev/urandom"}
+			cfg.TimeoutMs = timeoutMs
+			if out, err := runEngine(t, cfg); err != nil || !strings.HasSuffix(strings.TrimSpace(out), "4") {
+				t.Errorf("%s: %q, %v", device, out, err)
+			}
+		}
+	})
 }
