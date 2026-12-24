@@ -1,0 +1,59 @@
+AGENTS.md
+  s_99149a04ea4a5d::t_c8a2e2fae90dc4 54,487
+README.md
+  s_99149a04ea4a5d::t_0e87d83400ab9d 835,843-844,1912
+THREAT-MODEL.md
+  s_99149a04ea4a5d::t_894fc38642eae8 168,682,688-690
+docs/architecture.md
+  s_99149a04ea4a5d::t_0fd5d5021b7225 59,67
+docs/platform-matrix.md
+  s_99149a04ea4a5d::t_7d3590136079cb 107
+docs/platform-openbsd.md
+  s_99149a04ea4a5d::t_9084e19adb1162 7-13,21,25-27,33-39,51
+go/cmd/safer-exec/engine_openbsd.go
+  s_99149a04ea4a5d::t_13090376bc3540 42-56,95,152-154,161-164,220
+go/cmd/safer-exec/engine_openbsd_test.go
+  s_99149a04ea4a5d::t_0df78d629d68a3 105-111,583-651
+go/cmd/safer-exec/supervise_openbsd.go
+  s_99149a04ea4a5d::t_183e931a94802a 1-384
+go/cmd/safer-exec/supervise_openbsd_test.go
+  s_99149a04ea4a5d::t_4b90d1089e323b 1-308
+go/internal/config/config.go
+  s_99149a04ea4a5d::t_6e3487d914e23d 447-448
+npm/src/fsdiff.test.js
+  s_99149a04ea4a5d::t_892c61b76667ba 48-50
+npm/src/hooks.js
+  s_99149a04ea4a5d::t_d323a4c34859a9 346-348
+npm/src/hooks.test.js
+  s_99149a04ea4a5d::t_69b98e3fe7910f 244
+npm/src/index.js
+  s_99149a04ea4a5d::t_404fa71277626b 2400-2415
+npm/src/lifetime.test.js
+  s_99149a04ea4a5d::t_ba1aac5365b652 150
+npm/src/registry-settings.test.js
+  s_99149a04ea4a5d::t_b811ef72d924d0 578-580
+npm/src/runner.js
+  s_99149a04ea4a5d::t_f41a2608d80456 479,485,522-523
+tests/exhaustion.test.js
+  s_99149a04ea4a5d::t_7405ec69af6ba5 61,70
+tests/integration.test.js
+  s_99149a04ea4a5d::t_5909d82294d00f 130,311-312
+tests/security.test.js
+  s_99149a04ea4a5d::t_37941cfdf81ed5 315,319-321,341,566-569,597-599
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "db4266e0fbfd179fc51314ac2ee56bdc1ae93f48",
+  "prompts": {},
+  "sessions": {
+    "s_99149a04ea4a5d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bfd92bf7-6870-4f5d-9af3-4a95fa8b58c7",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
