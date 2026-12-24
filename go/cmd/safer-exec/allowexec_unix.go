@@ -56,25 +56,10 @@ type programResolver struct {
 // #! lines of these programs ask for. A name stands for the programs of that
 // name in PATH and in the system's program directories.
 func resolveAllowExec(cfg config.ExecConfig, links *linkFollower) allowedPrograms {
-	r := &programResolver{cfg: cfg, links: links}
-	path := os.Getenv("PATH")
-	if p, ok := cfg.Env["PATH"]; ok {
-		path = p
-	}
-	for _, dir := range slices.Concat(filepath.SplitList(path), systemProgramDirs, platformProgramDirs()) {
-		if filepath.IsAbs(dir) {
-			r.search = append(r.search, filepath.Clean(dir))
-		}
-	}
-
-	// The command is found as the engine finds it, and may always start.
-	command := cfg.Cmd
-	if found, err := exec.LookPath(command); err == nil {
-		command = found
-	}
-	if command != "" {
-		command = r.absolute(command)
-		r.addFile(resolvePath(command), 0)
+	r := newProgramResolver(cfg, links)
+	// The command may always start.
+	if command := r.command(); command != "" {
+		r.addFile(command, 0)
 	}
 	if hasWildcard(cfg.BlockExec) {
 		return r.allowed
@@ -85,6 +70,32 @@ func resolveAllowExec(cfg config.ExecConfig, links *linkFollower) allowedProgram
 		}
 	}
 	return r.allowed
+}
+
+func newProgramResolver(cfg config.ExecConfig, links *linkFollower) *programResolver {
+	r := &programResolver{cfg: cfg, links: links}
+	path := os.Getenv("PATH")
+	if p, ok := cfg.Env["PATH"]; ok {
+		path = p
+	}
+	for _, dir := range slices.Concat(filepath.SplitList(path), systemProgramDirs, platformProgramDirs()) {
+		if filepath.IsAbs(dir) {
+			r.search = append(r.search, filepath.Clean(dir))
+		}
+	}
+	return r
+}
+
+// command returns the real path of the command, found as the engine finds it.
+func (r *programResolver) command() string {
+	command := r.cfg.Cmd
+	if found, err := exec.LookPath(command); err == nil {
+		command = found
+	}
+	if command == "" {
+		return ""
+	}
+	return resolvePath(r.absolute(command))
 }
 
 // absolute returns path relative to the directory the command runs in.

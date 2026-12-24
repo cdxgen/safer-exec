@@ -50,6 +50,7 @@ go/                           — Go engine (platform-specific sandboxing)
     allowexec_unix.go         — allowExec: names, paths and #! interpreters to program files (Linux, macOS);
                                 allowexec_linux.go holds the Landlock ruleset, allowexec_darwin.go the
                                 macOS program directories
+    blockexec_linux.go        — blockExec names: noexec mounts over the blocked programs
     nnp_nonlinux.go           — no-op no_new_privs stub for non-Linux builds
     engine_linux_amd64.go     — x86_64 syscall numbers
     engine_linux_arm64.go     — arm64 syscall numbers

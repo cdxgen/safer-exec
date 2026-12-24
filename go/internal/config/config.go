@@ -190,7 +190,8 @@ type ExecConfig struct {
 
 	// BlockExec lists executable names to prevent execution. Takes
 	// precedence over AllowExec. On macOS this becomes (deny process-exec)
-	// rules. On Linux this is enforced via seccomp-bpf.
+	// rules. On Linux the programs are mounted noexec, which needs user
+	// namespaces; "*" is enforced via seccomp-bpf.
 	BlockExec []string `json:"blockExec"`
 
 	// BlockFork, when true, prevents the sandboxed process from forking

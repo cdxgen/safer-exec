@@ -1381,6 +1381,8 @@ func runInitReduced(cfg config.ExecConfig) error {
 
 	cfg = resolvedGrants(cfg)
 
+	warnUnenforcedBlockExec(cfg)
+
 	// Landlock restrict_self requires no_new_privs when the process is
 	// unprivileged (reduced-isolation mode has no user namespace / CAP_SYS_ADMIN),
 	// so it must be set before any Landlock call rather than later in applySeccomp.
@@ -1571,6 +1573,13 @@ func runInit(cfg config.ExecConfig) error {
 		if err := setupFilesystem(cfg); err != nil {
 			return fmt.Errorf("setting up filesystem: %w", err)
 		}
+	}
+
+	if err := applyBlockExec(cfg); err != nil {
+		if cfg.Strict {
+			return fmt.Errorf("blockExec cannot be enforced: %w", err)
+		}
+		warnf("blockExec is not enforced for child processes: %v", err)
 	}
 
 	// MapToTargetUid: map UID 0 inside namespace to caller's real UID.
@@ -3279,6 +3288,9 @@ func resolveHosts(hosts []string) []string {
 func buildSeccompProgram(cfg config.ExecConfig) []syscall.SockFilter {
 	blockCalls := []int{
 		syscall.SYS_PTRACE, sysKCMP, sysPIDFD_GETFD, syscall.SYS_UNSHARE, syscall.SYS_MOUNT, syscall.SYS_PIVOT_ROOT, sysSYSCALL,
+		// Block the other ways to change mounts, which would undo the read-only
+		// and noexec ones of the sandbox
+		syscall.SYS_UMOUNT2, sysOPEN_TREE, sysMOVE_MOUNT, sysFSOPEN, sysFSPICK, sysMOUNT_SETATTR,
 		// Block execution domain changes and kernel profiling
 		syscall.SYS_PERSONALITY, sysLOOKUP_DCOOKIE,
 		// Block privilege elevation (sudo/user/group changes)
