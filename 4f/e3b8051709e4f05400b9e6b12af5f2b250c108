@@ -1,0 +1,41 @@
+go/cmd/safer-exec/engine_darwin.go
+  s_9788a004718a02::t_f70898abead1a6 318-321,1158-1181,1487-1489
+go/cmd/safer-exec/main.go
+  s_9788a004718a02::t_f70898abead1a6 40,75-78
+  s_9788a004718a02::t_d34b816622d937 79-80
+go/cmd/safer-exec/settings_darwin_test.go
+  s_9788a004718a02::t_f70898abead1a6 45-46,48-49,51-56,58-60,62-69
+go/cmd/safer-exec/engine_linux.go
+  s_9788a004718a02::t_4ef940e40c9557 3027,3259-3264
+  s_9788a004718a02::t_f70898abead1a6 1373-1376,1380,1410-1412,3014-3015,3024-3026,3028-3029,3096-3099,3105,3113-3121,3125-3134,3165-3168,3175-3179,3200-3203,3222-3225,3230-3234,3241,3243,3271,3273,3281-3283,3521-3534,4359-4362,4364,4366-4370
+go/cmd/safer-exec/landlock_linux_test.go
+  s_9788a004718a02::t_4b14fee5ffa560 1-64
+go/cmd/safer-exec/engine_darwin_test.go
+  s_9788a004718a02::t_4ef940e40c9557 924-925
+README.md
+  s_9788a004718a02::t_d5acad35f72869 408,508-509,778-785,1792
+THREAT-MODEL.md
+  s_9788a004718a02::t_b72caa1d52d203 166,181
+docs/egress-control.md
+  s_9788a004718a02::t_b97b44de2be45f 16,26,28,44
+docs/platform-linux.md
+  s_9788a004718a02::t_3f93ecf69404e0 24,57
+docs/platform-macos.md
+  s_9788a004718a02::t_370f5ee0d95c23 48,70
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4fe3b8051709e4f05400b9e6b12af5f2b250c108",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
