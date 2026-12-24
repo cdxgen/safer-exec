@@ -1,0 +1,53 @@
+README.md
+  s_99149a04ea4a5d::t_6ce592d5a25e7f 407,467,623-634
+SKILL.md
+  s_99149a04ea4a5d::t_c79b1ed2eb6b22 32
+THREAT-MODEL.md
+  s_99149a04ea4a5d::t_57e1efdba25b37 167-168
+docs/platform-macos.md
+  s_99149a04ea4a5d::t_f3d3d127750a67 38-39
+docs/platform-matrix.md
+  s_99149a04ea4a5d::t_b46ed2c1468eb4 98
+docs/platform-openbsd.md
+  s_99149a04ea4a5d::t_f6af16c5ef6896 9-10
+docs/policies.md
+  s_99149a04ea4a5d::t_139914fac936d1 38
+go/cmd/safer-exec/engine_darwin.go
+  s_99149a04ea4a5d::t_80658cf267b930 143-157,187,455-482,1413-1415
+go/cmd/safer-exec/engine_openbsd.go
+  s_99149a04ea4a5d::t_0ce4c960b03786 130-131,141,297
+go/cmd/safer-exec/links.go
+  s_99149a04ea4a5d::t_45d7c38b32eb8f 49-50,71-72,76-87
+go/cmd/safer-exec/tmp_darwin_test.go
+  s_99149a04ea4a5d::t_20eff118d906a1 1-80
+go/internal/config/config.go
+  s_99149a04ea4a5d::t_d0039afd158b3a 372-377,932
+go/internal/config/merge.go
+  s_99149a04ea4a5d::t_8b76995b5e270c 133,216-218
+go/internal/config/roundtrip_test.go
+  s_99149a04ea4a5d::t_2feec6b6feac2c 99,115
+npm/src/cli.js
+  s_99149a04ea4a5d::t_debca601b5d661 119,349-351,663-665
+npm/src/index.js
+  s_99149a04ea4a5d::t_2b351d5b569350 255,373,592-594,794-796,1458-1473,2231,2666
+npm/src/no-default-tmp.test.js
+  s_99149a04ea4a5d::t_85773b232757df 1-65
+npm/src/visibility.js
+  s_99149a04ea4a5d::t_5f2bbade68c861 386-389,394,435
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b0b5cbdda47ee8e3d5eeac83e5078c60c9fadb43",
+  "prompts": {},
+  "sessions": {
+    "s_99149a04ea4a5d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bfd92bf7-6870-4f5d-9af3-4a95fa8b58c7",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
