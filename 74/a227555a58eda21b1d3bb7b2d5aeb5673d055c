@@ -1,0 +1,25 @@
+go/cmd/safer-exec/crypto_result_linux_test.go
+  s_9788a004718a02::t_f8dfa698a3e4a4 303-318
+go/cmd/safer-exec/engine_linux.go
+  s_9788a004718a02::t_13c52bed7f9d86 289,642-661
+go/internal/config/merge.go
+  s_9788a004718a02::t_aad12e24e4b4f4 397,399-403,407,467-468,471-473,478
+go/internal/config/merge_test.go
+  s_9788a004718a02::t_e1d50acda2a862 849-865
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "74a227555a58eda21b1d3bb7b2d5aeb5673d055c",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
