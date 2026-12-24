@@ -1,0 +1,45 @@
+README.md
+  s_99149a04ea4a5d::t_b533d8b89ca55e 516
+THREAT-MODEL.md
+  s_99149a04ea4a5d::t_4338b8a2c33c05 525
+docs/egress-control.md
+  s_99149a04ea4a5d::t_e362c407ea2858 44
+go/cmd/safer-exec/denials_seatbelt_darwin.go
+  s_99149a04ea4a5d::t_12640d6c7662d3 12,33-34,60-61,67,86,101-104,108
+go/cmd/safer-exec/denials_seatbelt_darwin_test.go
+  s_99149a04ea4a5d::t_0392c8627a84dc 7,29,38,40
+go/cmd/safer-exec/engine_darwin.go
+  s_99149a04ea4a5d::t_5e1525c8636010 722
+go/cmd/safer-exec/engine_linux.go
+  s_99149a04ea4a5d::t_4c786cc8c7b3d8 3159-3161
+go/cmd/safer-exec/links.go
+  s_99149a04ea4a5d::t_331ddab8c43dd6 50-55
+go/cmd/safer-exec/procinfo_darwin_test.go
+  s_99149a04ea4a5d::t_13e136071334aa 69-75
+go/cmd/safer-exec/tmp_darwin_test.go
+  s_99149a04ea4a5d::t_213521e0c44e22 81-105
+npm/src/cli.js
+  s_99149a04ea4a5d::t_15834fde9ba8bb 31,1316-1317,1319,1322,1351,1353,1366,1374,1403,1432-1465,1472,1481
+npm/src/denials.test.js
+  s_99149a04ea4a5d::t_2cedb344ed921c 8,89-102
+npm/src/index.js
+  s_99149a04ea4a5d::t_4975d8c5bdd7d9 117-121,2815,2863
+npm/src/visibility.js
+  s_99149a04ea4a5d::t_9b4a5631fdc1cd 393-395
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "aa1cd971fed47a51936962561b078eea224ec265",
+  "prompts": {},
+  "sessions": {
+    "s_99149a04ea4a5d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bfd92bf7-6870-4f5d-9af3-4a95fa8b58c7",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
