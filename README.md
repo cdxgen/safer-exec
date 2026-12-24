@@ -51,6 +51,9 @@ safer-exec --block-jit -- ./run-untrusted-binary
 # Loader-control vars (DYLD_*, LD_*, NODE_OPTIONS, DEVELOPER_DIR, ...) are stripped unless named here.
 safer-exec --allow-envs=VAR1,VAR2 -- npm install
 
+# Give the command the standard input of safer-exec (default: end of file)
+producer | safer-exec --stdin --timeout=0 -- ./engine | consumer
+
 # Process lifecycle control (Linux only)
 safer-exec --die-with-parent -- npm install
 safer-exec --new-session -- npm install
@@ -401,6 +404,7 @@ Every configuration method returns `this` for chaining. The `.run()` method retu
 | `blockFork`              | `boolean`  | `false`         | Prevent forking new processes                                                                                                                                                                                                                                                 |
 | `blockInterpreters`      | `boolean`  | `false`         | Deny Apple-signed scripting engines / sampling tools that can load in-memory shellcode or unsigned dylibs (macOS only)                                                                                                                                                        |
 | `denyPersistenceWrites`  | `boolean`  | `false`         | Deny writes to LaunchAgents, plugin loaders, `/usr/local/bin`, preference stores and other persistence locations (enforced on macOS)                                                                                                                                          |
+| `noDefaultTmp`           | `boolean`  | `false`         | No default access to the temporary directories (macOS and OpenBSD). See [temporary directories](#temporary-directories).                                                                                                      |
 | `allowWritableDylibLoad` | `boolean`  | `false`         | Permit loading `.dylib` from writable/temp dirs under `blockInterpreters` — for native-addon builds (macOS only)                                                                                                                                                              |
 | `allowSecurityServices`  | `boolean`  | `false`         | Permit `mach-lookup` to securityd and the user database (macOS only). Widens the sandbox to reach the keychain — TLS validation does **not** need it; .NET does                                                                                                               |
 | `blockJIT`               | `boolean`  | `false`         | Block W^X / JIT syscalls (mprotect PROT_EXEC, mmap W+X, memfd_create). Breaks V8/JVM/LuaJIT; opt-in (Linux only)                                                                                                                                                              |
@@ -460,6 +464,8 @@ All methods return `this` for chaining except `.run()`, `.runPipe()` and the rea
 | `.blockFork()`                      | Prevent the command from forking new processes                                                                                                                                                                            |
 | `.blockInterpreters()`              | Deny Apple-signed scripting engines / sampling tools that can load in-memory shellcode or unsigned dylibs (macOS)                                                                                                         |
 | `.denyPersistenceWrites()`          | Deny writes to LaunchAgents, plugin loaders, `/usr/local/bin` and other persistence locations (enforced on macOS)                                                                                                         |
+| `.reportDenials()`                  | Report what the sandbox refused in `result.denials`. See [refused operations](#refused-operations). |
+| `.noDefaultTmp()`                   | No default read or write access to the temporary directories (macOS, OpenBSD). See [temporary directories](#temporary-directories). |
 | `.allowWritableDylibLoad()`         | Permit loading `.dylib` from writable/temp dirs under `.blockInterpreters()` — for native-addon builds (macOS)                                                                                                            |
 | `.allowSecurityServices()`          | Permit `mach-lookup` to securityd + the user database (macOS). Only for runtimes that need it (.NET); cert validation goes through trustd, always allowed                                                                 |
 | `.blockJIT()`                       | Block W^X / JIT syscalls (mprotect PROT_EXEC, mmap W+X, memfd_create). Breaks V8/JVM/LuaJIT; opt-in (Linux)                                                                                                               |
@@ -486,6 +492,7 @@ All methods return `this` for chaining except `.run()`, `.runPipe()` and the rea
 | `.cryptoProbeMode(mode)`            | Set crypto probe depth: `"tls-only"` (default) or `"operations"` (also counts digest and AES operations)                                                                                                                          |
 | `.setUpDev(enable)`                 | Enabled by default. Pass `false` to disable minimal `/dev` setup inside sandbox. Linux-only.                                                                                                                              |
 | `.dieWithParent()`                  | Enabled by default. End the sandbox with the process that started it. See [process lifetime](#process-lifetime). Pass `false` to disable. |
+| `.stdin(mode)`                      | What the command reads: `'ignore'` (default, end of file), `'inherit'` or `'pipe'`. See [standard input](#standard-input). |
 | `.newSession()`                     | Enabled by default. Disconnect from controlling terminal via setsid(). Linux-only. Pass `false` to disable.                                                                                                               |
 | `.tmpOverlayPaths(...)`             | Create ephemeral writable overlays at paths (overlayfs, Linux only)                                                                                                                                                       |
 | `.bindUseFd(use)`                   | Opt-in. Use fd-based bind mounting for TOCTTOU safety. Linux-only.                                                                                                                                                        |
@@ -506,7 +513,7 @@ All methods return `this` for chaining except `.run()`, `.runPipe()` and the rea
 | API Method                             |  macOS  | Linux | Windows | BSD | Required Capabilities / Permissions                                         | Notes                                                                                                                                                                                                                                                                                                                                                    |
 | :------------------------------------- | :-----: | :---: | :-----: | :-: | :-------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `.allowHosts(...)`                     |   Yes   |  Yes  |   Yes   | No  | None                                                                        | Linux (kernel 6.7 or later) and macOS limit only the ports, so any host is reachable on them unless `.proxyEgress()` is used. Windows: resolved to addresses and pinned with per-container WFP rules (other sites on the same addresses stay reachable); hostname patterns need `.proxyEgress()`.                                                                                                                            |
-| `.allowListen(...)`                    |   Yes   |  Yes  | Partial | No  | None (macOS), Unprivileged User Namespaces (Linux)                          | Blocks loopback port binding by default unless explicitly permitted. Linux (kernel 6.7 or later) limits the TCP port but not the address. macOS limits the port and tells only loopback from other addresses (an error under `.strict()` for a specific address). Windows: inbound cannot be scoped by port, so allowing listeners admits private-network inbound (an error under `.strict()`).                                                                                                                                                       |
+| `.allowListen(...)`                    |   Yes   |  Yes  | Partial | No  | None (macOS), Unprivileged User Namespaces (Linux)                          | Blocks loopback port binding by default unless explicitly permitted. Linux (kernel 6.7 or later) limits the TCP port but not the address. An entry without a port therefore opens every port there, with a warning. macOS limits the port and tells only loopback from other addresses (an error under `.strict()` for a specific address). Windows: inbound cannot be scoped by port, so allowing listeners admits private-network inbound (an error under `.strict()`).                                                                                                                                                       |
 | `.allowPorts(...)`                     |   Yes   |  Yes  |   Yes   | No  | None                                                                        | Restricts outbound ports. macOS uses Seatbelt; Linux uses Landlock. Windows: WFP TCP port rules.                                                                                                                                                                                                                                                         |
 | `.proxyEgress()`                       |   Yes   |  Yes  |   Yes   | No  | None                                                                        | Local CONNECT proxy + `HTTP(S)_PROXY` injection; hostname allowlist enforced at CONNECT time. macOS additionally confines all egress to the proxy port. Windows: WFP confines all container egress to the proxy endpoint; clients that ignore the proxy variables cannot connect.                                                                        |
 | `.allowUrls(...)`                      |   No    |  Yes  |   No    | No  | `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_ADMIN`                                   | Requires eBPF tracing engine.                                                                                                                                                                                                                                                                                                                            |
@@ -559,6 +566,8 @@ interface ExecResult {
   /** The engine's own warnings and errors, from the report channel. */
   messages?: Array<{ level: "warning" | "error" | "info"; text: string }>;
   auditLog?: Array<{ type: string; target: string; detail?: string }>;
+  denials?: Denial[] | null; // with reportDenials; null when it cannot be told
+  denialReport?: { coverage: "logged" | "partial" | "none"; method?: string; note?: string; truncated?: boolean };
   fsDiff?: { added: Entry[]; modified: Entry[]; deleted: Entry[] };
   learnedPolicy?: {
     readPaths: string[];
@@ -594,6 +603,63 @@ interface PipeOptions {
 ```
 
 Returns `Promise<Omit<ExecResult, 'stdout' | 'stderr'>>`. stdout and stderr are forwarded raw; audit entries, engine messages and structured results (filesystem diffs, learned policies, profiles) arrive over the report channel described below, and message records are additionally written to the stderr stream in the shape the engine prints without a channel.
+
+### Standard input
+
+By default the command reads end of file. `stdin: 'inherit'` (`--stdin` in the CLI) gives it the standard input of the calling process, and `stdin: 'pipe'` gives it a stream of its own, which is the `stdin` property of the promise that `.run()` and `.runPipe()` return:
+
+```js
+const run = new SaferExec()
+  .stdin("pipe")
+  .timeout(0)
+  .runPipe("engine", ["--ndjson"], { stdout: replies });
+run.stdin.write(JSON.stringify(request) + "\n");
+run.stdin.end();
+const { exitCode } = await run;
+```
+
+Use `.runPipe()` for a program that answers while it runs: it passes the output on as it arrives, while `.run()` collects it until the command has ended. The default timeout of 60 seconds applies, so a long-lived program needs `timeout(0)`. `write()` returns `false` while the command is behind, and `drain` follows when it has caught up. End the stream to give the command end of file. Once the command has exited, what is still written is discarded without an error; the exit code tells what happened. A command that closes its standard input and keeps running holds the writer back until it ends.
+
+With `'inherit'` the command gets the descriptor itself. If that is a terminal, the command can read from it, write to it and change its settings, whatever its output streams are redirected to; if it is a file, the command can read it although no read path covers it. Do not read `process.stdin` in the calling process before the run, or the command misses what Node.js has already buffered.
+
+The config then reaches the engine on a descriptor of its own, so none of the command's input passes through the engine or its report channel. An engine older than this option would read the input as its config, so the wrapper asks the engine first (`safer-exec-rt --features`) and refuses the run when it cannot do it. Standard input is not a policy setting and cannot be turned on by a policy file. On Windows the engine hands the stream to the MXC executor; whether the container receives it has not been tested.
+
+### Refused operations
+
+A program can meet a refusal, carry on and exit with 0, and the output then lacks what it could not read. `.reportDenials()` (`--report-denials`, or `--denials-output-file=<file>` for a JSON file) asks what the sandbox refused:
+
+```js
+const result = await new SaferExec().readPaths(project).reportDenials().run("analyzer", [project]);
+if (result.denials === null) {
+  console.warn(`cannot tell what was refused: ${result.denialReport.note}`);
+} else {
+  for (const d of result.denials) {
+    console.log(d.operation, d.path ?? `${d.host}:${d.port}`, d.process, d.confidence);
+  }
+}
+```
+
+Each entry has `operation` (`file-read`, `file-write`, `process-exec`, `network-connect`, `network-bind`, or the platform's name of another), `detail` (the platform's own name), `path` or `host` and `port`, `pid` and `process` where known, `confidence` (`reported`: the component that refused it says so), `source` and `count`. Read `denialReport.coverage` before you trust an empty list.
+
+| Platform | Coverage | What is listed | Cost and limits |
+| -------- | -------- | -------------- | --------------- |
+| macOS | `logged` | Every refusal of the run's Seatbelt profile that the unified log holds, with the process. | About 0.6 s on a quiet machine, more with a busy log; a run stopped by the wrapper's timeout may lose the report. The kernel can drop reports under load, a process that is still running is not covered, and neither are rules of Apple's `system.sb` that do not log. If the log cannot be read, which a user without admin rights may find, the coverage is `none`. |
+| Windows | `partial` | What MXC's denial capture records: accesses that conflict with a grant and probes of protected directories. | Not reads or writes outside every grant. Needs a host where MXC captures denials. |
+| Linux, OpenBSD | `partial` with `proxyEgress`, else `none` | Connections the egress proxy refused. | Landlock, mounts, seccomp, unveil and pledge do not tell an unprivileged process what they refused. Use a dry run to see what a command tries. |
+
+Programs often try things that they can do without, such as opening `/dev/tty`, so an entry is not by itself a failure. Look for the paths and hosts your run needs. The list holds at most 1000 different entries (`truncated`). The option is not a policy setting, and learning mode and dry runs, which have reports of their own, give coverage `none`.
+
+### Temporary directories
+
+On macOS and OpenBSD every run can read and write the host's `/tmp` without asking. A project below `/tmp` that you pass as a read path only is therefore writable all the same. `.noDefaultTmp()` (`--no-default-tmp`, `"noDefaultTmp": true` in a policy file) drops that grant:
+
+```bash
+safer-exec --no-default-tmp --read-path=/tmp/checkout -- ./analyze /tmp/checkout
+```
+
+On macOS the command then gets `TMPDIR` pointing to a new directory of its own, which only this run is granted and which is removed when the run ends, after a timeout or a signal too. A `TMPDIR` that you set with `env` and that lies in a write path stays. A program that ignores `TMPDIR` has nowhere temporary to write: Java takes `java.io.tmpdir` from elsewhere, so pass `-Djava.io.tmpdir="$TMPDIR"`, and write paths you list yourself keep working. The folders where macOS keeps the temporary files of every program of the user, `/private/var/folders` and `/private/var/tmp`, cannot be read either, except for what you grant there. OpenBSD creates no directory, so set `TMPDIR` to a write path there.
+
+Linux has no default grant: the command sees the temporary directories only through your read and write paths, and `privateTmp` gives it fresh ones. Windows containers get a temporary directory of their own. The option changes nothing on either.
 
 ### Filesystem visibility
 
@@ -645,7 +711,7 @@ The check covers which file a path names, not what the file contains or how larg
 
 ## Architecture
 
-The Node.js layer handles policy resolution, DNS lookups, and config serialization. It pipes a JSON `ExecConfig` to the Go binary over stdin. The Go binary reads the config and delegates to a platform-specific engine.
+The Node.js layer handles policy resolution, DNS lookups, and config serialization. It pipes a JSON `ExecConfig` to the Go binary over stdin, or over an extra descriptor (`--config-fd=4`) when [stdin belongs to the command](#standard-input). The Go binary reads the config and delegates to a platform-specific engine.
 
 **macOS path:**
 
@@ -772,7 +838,7 @@ With `dieWithParent`, the default in the library and the CLI, a run also ends wi
 
 On Linux the engine does not depend on the wrapper for this. It asks the kernel for SIGTERM when its parent dies, and on SIGTERM, SIGINT or SIGHUP it stops the sandbox, does its usual cleanup and exits with 128 plus the signal number (a signal that the caller ignores, as under `nohup`, stays ignored). When the engine is killed with SIGKILL, the supervisor of the command kills it. Learning mode and dry runs are stopped in the same way.
 
-On macOS the engine enforces the timeout itself, and exits with 124 after it has killed the command and the processes it started. With `dieWithParent` it does the same on SIGTERM, SIGINT and SIGHUP and within half a second of the death of its parent, and exits with 128 plus the signal number. Nothing stops the command there when the engine itself is killed with SIGKILL.
+On macOS the engine enforces the timeout itself, and exits with 124 after it has killed the command and the processes it started. With `dieWithParent` it does the same on SIGTERM, SIGINT and SIGHUP and within half a second of the death of its parent, and exits with 128 plus the signal number. When the command ends by itself, `dieWithParent` also stops the processes that it left in the background, as the PID namespace does in full isolation on Linux. A process that started a session of its own and whose parent has exited is not found. Nothing stops the command there when the engine itself is killed with SIGKILL.
 
 The OpenBSD engine does as the macOS engine does, and also stops on SIGQUIT. It has no way to follow a process that started a process group of its own and lost its parent (see [docs/platform-openbsd.md](docs/platform-openbsd.md#timeout-and-lifetime)).
 
@@ -792,6 +858,8 @@ Full mode requires the ability to create unprivileged user namespaces (`unshare 
 ```
 safer-exec: warning: user namespaces unavailable — running with reduced isolation (seccomp + landlock only; no filesystem, PID, or network namespace isolation). Install the safer-exec AppArmor profile for full isolation.
 ```
+
+In full mode the command can read the sandbox's own `/proc`, which holds only the processes of the sandbox. In reduced mode `/proc` is the host's and only `/proc/self/maps` of the command is readable; a program that it starts and that needs `/proc`, such as a GraalVM native image, needs `--read-path=/proc`.
 
 In reduced mode, seccomp and Landlock are all that restricts the command. Fork blocking and the syscall restrictions stay the same. How much of the rest is enforced depends on the kernel, and the engine warns about what is not:
 
@@ -1091,7 +1159,7 @@ console.log(result.auditLog); // process-exec entries with command lines and PID
 
 `allowExec` limits which programs may start. The command itself is always allowed. A name stands for every program of that name in the command's `PATH`, in `/bin`, `/usr/bin` and `/usr/local/bin`, and on macOS in the active developer directory. A path allows that file, and a directory allows every program below it. For a script, the interpreter on its `#!` line is allowed as well, including the program that `env` starts. A script in a writable path or in the working directory is the exception, because an earlier run may have written it: list its interpreter too, as in `allowExec("eslint", "node")`. The engine warns when one is missing. Everything else has to be listed, such as the `sh` that npm runs scripts with. An entry that matches no program gives a warning, and `"*"` allows every program.
 
-`blockExec` stops the programs it names, for the command and for everything the command starts. A name is looked up as for `allowExec`, and in the directories that `allowExec` lists; a link stands for the file it leads to, and a directory for everything below it. A copy under another name still runs, so prefer `allowExec` when you know what a command needs. On OpenBSD only `"*"` works, and the engine warns about other entries. On Linux, `blockExec` needs user namespaces. In reduced isolation the engine warns that child processes are not stopped. A blocked program in a writable path cannot be removed or replaced during the run. One command of a multi-call program such as BusyBox cannot be blocked alone: the engine warns, and a strict run fails.
+`blockExec` stops the programs it names, for the command and for everything the command starts. A name is looked up as for `allowExec`, in the directories that `allowExec` lists, in `/sbin`, `/usr/sbin` and `/usr/local/sbin`, and among the programs that Homebrew and nvm installed, also when they are not in `PATH`. On macOS the engine warns when it finds no program of that name. A program in any other directory is not found by its name; a link stands for the file it leads to, and a directory for everything below it. A copy under another name still runs, so prefer `allowExec` when you know what a command needs. On OpenBSD only `"*"` works, and the engine warns about other entries. On Linux, `blockExec` needs user namespaces. In reduced isolation the engine warns that child processes are not stopped. A blocked program in a writable path cannot be removed or replaced during the run. One command of a multi-call program such as BusyBox cannot be blocked alone: the engine warns, and a strict run fails.
 
 `blockExec` takes precedence, so `allowExec` adds nothing to a policy with `blockExec: ["*"]`, which most built-in policies have.
 

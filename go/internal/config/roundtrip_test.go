@@ -96,6 +96,7 @@ func TestOverlayExecConfigToPolicy(t *testing.T) {
 		BlockJIT:              true,
 		ProxyEgress:           true,
 		DenyPersistenceWrites: true,
+		NoDefaultTmp:          true,
 		BlockInterpreters:     true,
 		UseReaper:             true,
 		ProcHardening:         true,
@@ -111,7 +112,7 @@ func TestOverlayExecConfigToPolicy(t *testing.T) {
 	policy := &PolicyFile{}
 	policy = OverlayExecConfigToPolicy(cfg, policy)
 
-	if !policy.BlockJIT || !policy.ProxyEgress || !policy.DenyPersistenceWrites ||
+	if !policy.BlockJIT || !policy.ProxyEgress || !policy.DenyPersistenceWrites || !policy.NoDefaultTmp ||
 		!policy.BlockInterpreters || !policy.UseReaper || !policy.ProcHardening || !policy.SubmountEnforce {
 		t.Errorf("overlay dropped hardening flags: %+v", policy)
 	}

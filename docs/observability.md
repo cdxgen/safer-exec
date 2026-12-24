@@ -28,6 +28,10 @@ Each entry records path, mode, size and, for regular files, a SHA-256 of the con
 
 The mechanism is platform native: a shadow-directory snapshot on macOS, an Overlayfs mount inside the Linux sandbox, a before-and-after snapshot of the write paths on Windows.
 
+## Refused operations
+
+`reportDenials` answers one question, whether the sandbox refused something, with a result that also says when it cannot. The audit trail on macOS takes the log entries of every process with a PID at or above the command's, which includes other programs on a busy machine. The denial report does not: each deny rule of the profile carries a message that is new for the run, the kernel adds it to its report, and only reports from the kernel that carry it are read. The message also ties duplicate reports, which the kernel sums up as "N duplicate reports", to their count. Before reading, the engine has a process of its own refused and waits for that report, so that an unreadable or late log gives coverage `none` and not an empty list. The README lists the [coverage and cost per platform](../README.md#refused-operations).
+
 ## Dry run
 
 `--dry-run` runs the command with everything denied and reports what it attempted, so you can measure the gap between "what the command wants" and "what your policy allows" before enforcing anything. The report is `{exitCode, events[], summary}` with the exit code forced to 0 and events deduplicated on type, path, target and port. On Windows, a program that starts looks like a refused write to a system DLL; the engine removes that entry when nothing else was refused, and otherwise keeps it with a `detail` that says it may come from the start of the program. The summary counts file reads, writes, metadata operations, outbound connections, binds, exec and fork attempts.

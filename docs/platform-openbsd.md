@@ -12,6 +12,8 @@ The engine alone grants no programs: a policy has to grant `/bin`, `/usr/bin` or
 
 Redirecting output to `/dev/null` needs the create permission of unveil besides write. A command run as root can therefore also remove the device or put a file in its place.
 
+`/tmp` gets `rwcx` in every run. `noDefaultTmp` leaves it out, both of these and of the system paths; the engine creates no other directory, so set `TMPDIR` to a write path.
+
 **Links are followed in grants, with one exception.** `unveil` follows every link in a path and unveils what it leads to. An earlier run may have planted a link to widen the grants of the next one, so the engine resolves the links itself first (`checkGrants` in `engine_openbsd.go`, with the link follower that macOS and Linux use in `links.go`). A grant that is a link itself, or that leads through a link inside a writable path or `/tmp`, is followed only into another granted path or, for a read path, one of the system paths. A writable grant is followed only into a writable one. The engine leaves out any other such grant and warns; pass the real path to allow it. The check happens before `unveil`, so a run that is still active can swap a directory for a link in between.
 
 ## Syscall surface with pledge

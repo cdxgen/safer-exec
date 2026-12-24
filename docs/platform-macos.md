@@ -35,6 +35,10 @@ Several properties of this text are worth reading closely.
 
 **Deny default is the base.** An operation with no matching allow rule fails. The profile never contains a blanket file or network allow; every readable path appears as its own subpath rule, which is what makes `readPaths` per-path rather than advisory.
 
+**Other processes are out of reach.** The command can signal and inspect the processes of its own sandbox only. The profile allows `signal` and `process-info*` for `(target same-sandbox)` and denies the sysctls `kern.procargs*`, which would show the environment of every process of the same user. A tool that looks at or stops a process started outside the run, such as a debugger that attaches to one, does not work in the sandbox.
+
+**Temporary directories.** By default the profile grants reading and writing `/private/tmp` and `/tmp`, and names the engine's `$TMPDIR` in the same way (below `/var`, which is a link, that rule does not match the real files, so writing to the usual `$TMPDIR` needs a write path). `noDefaultTmp` leaves these rules out, also when a link leads into `/tmp`, and denies reading `/private/var/folders` and `/private/var/tmp` outside your grants. The engine then creates a directory with `os.MkdirTemp`, grants it, sets `TMPDIR` to it and removes it after the run, unless the command's `TMPDIR` already lies in a write path. The directory is no part of the filesystem diff or of a learned policy.
+
 **Links are followed in grants.** Seatbelt compares a rule with the real path of a file and does not resolve links in the rule. The engine therefore adds the real path of every path you grant and of every executable in `blockExec` and `allowExec`, so a grant through a link works and a blocked program cannot be started through one. There are two exceptions, because an earlier run may have planted a link to widen the grants of the next one. A grant that is a link itself, or that leads through a link inside a writable path, is followed only into another granted path, and a writable grant only into a writable one. An executable in `allowExec` is followed through a link inside a writable path only to a program that is writable too, and the same holds for the interpreter that a script in a writable path names. The engine warns about each link that it does not follow; pass the real path to allow it. The default temporary directory is not resolved: `$TMPDIR` lies below `/var`, a link to `/private/var`, and is writable only when it is granted.
 
 **The engine denies itself.** The resolved binary path, plus any `safer-exec-rt` found on PATH, is denied for exec, so a sandboxed process cannot start a second engine with a different configuration. Linux does the same in full isolation, except for a copy in a writable path, which has to stay replaceable for package managers. A nested engine there stays inside the sandbox of the first one.
@@ -42,6 +46,8 @@ Several properties of this text are worth reading closely.
 **Metadata travels with subpaths.** For each granted directory the profile adds `file-read-metadata` rules for the parent chain (`/`, `/private`, `/private/tmp`), because path resolution fails without the ability to stat the ancestors. Hidden files are denied by regex (`/\.[^/]+`) unless `allowHidden` is set, so a broad `/tmp` grant still hides dotfiles.
 
 **Sensitive locations are denied explicitly.** Even inside an allowed subpath, Keychains, the TCC database, browser profiles, cookies, `master.passwd`, sudo state and the directory service database get explicit read and write denies. The persistence-write option denies LaunchAgents, plugin loaders and `/usr/local/bin` the same way.
+
+**One named semaphore is allowed.** Programs built with GraalVM native-image open the semaphore `/cSunMiscSignal-<pid>` at startup and end with `CSunMiscSignal.open() failed` without it. The profile allows `ipc-posix-sem` for names of that form only; [the threat model](../THREAT-MODEL.md) says what that gives a sandboxed program. Any other named semaphore is refused.
 
 **Trustd is allowed, securityd is not.** The baseline permits `mach-lookup` to `com.apple.trustd`, the certificate trust endpoint that TLS validation needs, but not `com.apple.SecurityServer`, the keychain endpoint. The opt-in `allowSecurityServices` adds securityd and the directory service lookups; the nuget policy is the only built-in that sets it, because .NET's TLS stack talks to securityd.
 
@@ -72,6 +78,8 @@ The I/O limits, `blockJIT`, `seccompFilters`, `protectSystem`, `protectHome`, `p
 ## Violation auditing and dry-run
 
 With `--audit` the engine collects Seatbelt denial reports from the unified log: it queries `log show` from the run's start time with a predicate on sandbox messages and parses lines of the form `Sandbox: <name>(<pid>) deny(<n>) <op> <detail>`. Only deny verbs count, and noisy operation classes (mach-lookup, sysctl-read, user-preference-read, ipc, iokit, system-socket) are dropped. Because `sandbox-exec` execs in place, the launcher PID is the target's PID and attribution uses `pid >= rootPID`, so child attempts are captured too.
+
+With `reportDenials` every deny rule carries `(with message "safer-exec-denial-<random>")`, and the engine reads the reports by that message with `log show --style ndjson` and `processID == 0`, as described in [observability](observability.md#refused-operations).
 
 `--dry-run` builds a deny-all variant of the profile and collects the same reports, producing the attempted-operations list documented in [observability](observability.md). `--validate-profile` writes the profile to disk and has `sandbox-exec` compile it for `/usr/bin/true`, returning `{valid, profile, errors}`: the profile text in the result is the exact text that would run.
 

@@ -198,8 +198,8 @@ func ReadWriteChecks(path string) (map[uint32]int, error) {
 // startupDetail explains an entry with Startup set.
 const startupDetail = "Windows also reports this file while a program starts, so the command may not have tried to write to it"
 
-// auditType maps a denial onto safer-exec's audit/dry-run vocabulary.
-func auditType(d Denial) string {
+// AuditType maps a denial onto safer-exec's audit/dry-run vocabulary.
+func AuditType(d Denial) string {
 	switch d.ResourceType {
 	case "file":
 		switch d.AccessType {
@@ -240,7 +240,7 @@ func (r *DenialReport) AuditEntries() []config.AuditEntry {
 		if d.Startup {
 			detail += "; " + startupDetail
 		}
-		out = append(out, config.AuditEntry{Type: auditType(d), Target: d.Resource, Detail: detail})
+		out = append(out, config.AuditEntry{Type: AuditType(d), Target: d.Resource, Detail: detail})
 	}
 	return out
 }
@@ -255,7 +255,7 @@ func (r *DenialReport) DryRunEvents() []config.DryRunEvent {
 		if d.Resource == "" {
 			continue
 		}
-		ev := config.DryRunEvent{Type: auditType(d)}
+		ev := config.DryRunEvent{Type: AuditType(d)}
 		if d.Startup {
 			ev.Detail = startupDetail
 		}

@@ -140,6 +140,21 @@ func run(cfg config.ExecConfig) error {
 		}
 	}
 
+	// The profile may grant one directory more than the config: the private
+	// TMPDIR, which is no part of the diff or of a learned policy.
+	granted := cfg
+	if cfg.NoDefaultTmp {
+		dir, err := privateTmpDir(&cfg)
+		if err != nil {
+			return fmt.Errorf("noDefaultTmp: %w", err)
+		}
+		if dir != "" {
+			defer os.RemoveAll(dir)
+			granted = cfg
+			granted.WritePaths = append(slices.Clone(cfg.WritePaths), dir)
+		}
+	}
+
 	// Set environment securely using filtered environment (includes any proxy
 	// variables injected above)
 	env := config.BuildEnv(cfg.Env)
@@ -169,7 +184,13 @@ func run(cfg config.ExecConfig) error {
 	}
 
 	// Build the Seatbelt profile (after potentially adding the dylib path to ReadPaths)
-	profile := buildSeatbeltProfile(cfg, proxyPort)
+	profile := buildSeatbeltProfile(granted, proxyPort)
+
+	denialTag := ""
+	if cfg.ReportDenials {
+		denialTag = newDenialTag()
+		profile = tagDenials(profile, denialTag)
+	}
 
 	// Write profile to a temporary file
 	tmpFile, err := os.CreateTemp("", "safer-exec-profile-*.sb")
@@ -218,7 +239,8 @@ func run(cfg config.ExecConfig) error {
 		cmd.Dir = cfg.WorkingDir
 	}
 
-	// Connect stdout/stderr to parent
+	// Connect the standard streams to the parent's
+	giveStdin(cmd, cfg)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -242,6 +264,9 @@ func run(cfg config.ExecConfig) error {
 		proxy.Close()
 	}
 	reportDarwinAudit(cfg, auditStartedAt, end.pid)
+	if cfg.ReportDenials {
+		collectSeatbeltDenials(auditStartedAt, denialTag)
+	}
 	if cfg.EnableAudit {
 		emitDetections(reg.check())
 	}
@@ -436,6 +461,34 @@ func runValidateProfile(cfg config.ExecConfig) error {
 	return nil
 }
 
+// privateTmpDir points the command's TMPDIR into a granted directory. A
+// TMPDIR that the caller set inside a write path stays, and the result is
+// empty. Otherwise it is a new directory of the run's own, which the caller of
+// this function grants and removes.
+func privateTmpDir(cfg *config.ExecConfig) (string, error) {
+	if own := cfg.Env["TMPDIR"]; own != "" {
+		writable := make([]string, 0, len(cfg.WritePaths))
+		for _, p := range cfg.WritePaths {
+			writable = append(writable, resolvePath(p))
+		}
+		if withinAny(resolvePath(own), writable) {
+			return "", nil
+		}
+	}
+	dir, err := os.MkdirTemp("", "safer-exec-tmp-*")
+	if err != nil {
+		return "", err
+	}
+	dir = resolvePath(dir)
+	env := maps.Clone(cfg.Env)
+	if env == nil {
+		env = map[string]string{}
+	}
+	env["TMPDIR"] = dir
+	cfg.Env = env
+	return dir, nil
+}
+
 // runLearn runs the command in learning mode with Seatbelt trace rules.
 func runLearn(cfg config.ExecConfig, signals signalWatch) error {
 	proxy, err := startLearningProxy(cfg)
@@ -497,6 +550,7 @@ func runLearn(cfg config.ExecConfig, signals signalWatch) error {
 		cmd.Dir = cfg.WorkingDir
 	}
 
+	giveStdin(cmd, cfg)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -593,6 +647,7 @@ func runDryRun(cfg config.ExecConfig, signals signalWatch) error {
 	if cfg.WorkingDir != "" {
 		cmd.Dir = cfg.WorkingDir
 	}
+	giveStdin(cmd, cfg)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -661,17 +716,14 @@ func buildDryRunProfile(cfg config.ExecConfig, cmdPath string) string {
 	// Process operations needed for execution
 	sb.WriteString("(allow process-exec)\n")
 	sb.WriteString("(allow process-fork)\n")
-	sb.WriteString("(allow signal)\n")
 
 	// System-level operations needed for process lifecycle
 	sb.WriteString("(allow sysctl-read)\n")
+	sb.WriteString(processRules)
 	sb.WriteString("(allow mach-lookup)\n")
 	sb.WriteString("(allow mach-register)\n")
 	sb.WriteString("(allow ipc-posix-sem)\n")
 	sb.WriteString("(allow ipc-posix-shm)\n")
-	sb.WriteString("(allow process-info-dirtycontrol)\n")
-	sb.WriteString("(allow process-info-pidinfo)\n")
-	sb.WriteString("(allow process-info-listpids)\n")
 
 	// Trace all operations for audit
 	sb.WriteString("(trace file-read*)\n")
@@ -840,9 +892,10 @@ func buildLearnProfile(cfg config.ExecConfig, tracePath string) string {
 	sb.WriteString("(allow network-outbound)\n")
 	sb.WriteString("(allow process-exec)\n")
 	sb.WriteString("(allow process-fork)\n")
-	sb.WriteString("(allow signal)\n")
+	sb.WriteString(processRules)
 	sb.WriteString("(allow file-read-metadata)\n")
 	sb.WriteString("(allow user-preference-read)\n")
+	sb.WriteString(graalVMSignalRule)
 
 	return sb.String()
 }
@@ -1079,7 +1132,7 @@ func writeExecDeny(sb *strings.Builder, path, resolvedCmd string) {
 // for, and apart from them those that cannot be blocked: links to a multi-call
 // program, which Seatbelt sees only as the program itself.
 func blockExecPrograms(cfg config.ExecConfig) (programs, shared []string) {
-	resolver := newProgramResolver(cfg, nil)
+	resolver := newBlockedResolver(cfg)
 	for _, entry := range cfg.BlockExec {
 		if entry == "" {
 			continue
@@ -1099,11 +1152,33 @@ func blockExecPrograms(cfg config.ExecConfig) (programs, shared []string) {
 // writeBlockExec blocks the programs that the blockExec entries of cfg stand for.
 func writeBlockExec(sb *strings.Builder, cfg config.ExecConfig, resolvedCmd string) {
 	programs, shared := blockExecPrograms(cfg)
+	warnUnknownBlocked(cfg)
 	for _, path := range shared {
 		warnf("blockExec: %s shares its file with other commands and can still be started", path)
 	}
 	for _, path := range programs {
 		writeExecDeny(sb, path, resolvedCmd)
+	}
+}
+
+// warnUnknownBlocked warns about each blocked name that no program has where it
+// is looked up, since a program in another place would run.
+func warnUnknownBlocked(cfg config.ExecConfig) {
+	if hasWildcard(cfg.BlockExec) {
+		return
+	}
+	exists := func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}
+	resolver := newBlockedResolver(cfg)
+	for _, entry := range cfg.BlockExec {
+		if entry == "" || strings.Contains(entry, "/") || namesEngine(entry) {
+			continue
+		}
+		if !slices.ContainsFunc(resolver.lookupBlocked(entry), exists) {
+			warnf("blockExec: no program %q was found; one in another place can still be started. Pass its path to block it.", entry)
+		}
 	}
 }
 
@@ -1179,6 +1254,25 @@ func seatbeltListenAddress(entry string) (address string, exact bool) {
 	return "*:" + port, false
 }
 
+// graalVMSignalRule allows the one named POSIX semaphore that every program
+// built with GraalVM native-image opens at startup, to hand signals to a Java
+// thread: "/cSunMiscSignal-<pid>", which it unlinks right away. Without it the
+// program ends with "CSunMiscSignal.open() failed". Named semaphores are
+// shared by all processes of the host, so no other name is allowed.
+const graalVMSignalRule = `(allow ipc-posix-sem (ipc-posix-name-regex #"^/cSunMiscSignal-[0-9]+$"))` + "\n"
+
+// processRules keep a command to the processes of its own sandbox: it can signal
+// them and see their details, and no other process. A process can otherwise read
+// the arguments and the environment of every process of the same user, with the
+// API keys in it, through the sysctl kern.procargs2. The kernel lets that read
+// pass while either process-info or the sysctl is allowed, so both are denied.
+// "target others" would not do: it leaves out the process group of the command, in
+// which the engine itself can be.
+const processRules = "(allow signal (target same-sandbox))\n" +
+	"(deny process-info*)\n" +
+	"(allow process-info* (target same-sandbox))\n" +
+	"(deny sysctl-read (sysctl-name-prefix \"kern.procargs\"))\n"
+
 // buildSeatbeltProfile generates a macOS Seatbelt profile from the config.
 // proxyPort is the loopback port of the egress proxy when ProxyEgress is
 // active, 0 otherwise.
@@ -1188,7 +1282,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 	sb.WriteString("(version 1)\n")
 	sb.WriteString("(deny default)\n")
 	sb.WriteString("(import \"system.sb\")\n")
-	sb.WriteString("(allow signal)\n")
+	sb.WriteString(processRules)
 
 	// Trust and network-configuration services. TLS stacks that use the
 	// Security framework instead of reading certificate files directly
@@ -1214,6 +1308,8 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 		sb.WriteString(`(allow mach-lookup (global-name "com.apple.system.opendirectoryd"))` + "\n")
 		sb.WriteString(`(allow mach-lookup (global-name "com.apple.memberd"))` + "\n")
 	}
+
+	sb.WriteString(graalVMSignalRule)
 
 	// Fork control — always allow fork (deny default blocks it);
 	// only when BlockFork is true do we deny fork.
@@ -1311,6 +1407,13 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 		sb.WriteString(fmt.Sprintf("(allow file-read* (subpath %q))\n", p))
 	}
 
+	// The temporary folders of all programs of the user lie below /private/var.
+	// The grants that follow open what the run may use there.
+	if cfg.NoDefaultTmp {
+		sb.WriteString("(deny file-read* (subpath \"/private/var/folders\"))\n")
+		sb.WriteString("(deny file-read* (subpath \"/private/var/tmp\"))\n")
+	}
+
 	// Explicitly block crypto libraries if BlockCrypto is true
 	if cfg.BlockCrypto {
 		sb.WriteString("(deny file-read* (subpath \"/usr/lib/system/libcommonCrypto.dylib\"))\n")
@@ -1354,6 +1457,9 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 
 	// Always allow read/write to temp directories
 	tempDirs := []string{"/private/tmp", "/tmp", os.TempDir()}
+	if cfg.NoDefaultTmp {
+		tempDirs = nil
+	}
 	for _, p := range tempDirs {
 		if p != "" {
 			sb.WriteString(fmt.Sprintf("(allow file-read* (subpath %q))\n", p))

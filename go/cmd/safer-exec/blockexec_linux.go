@@ -26,8 +26,8 @@ const (
 
 // blockedPrograms returns the files and directories that the blockExec entries
 // of cfg stand for, and the entries that cannot be blocked without blocking
-// other commands as well. A name stands for the programs of that name in PATH
-// and in the system's program directories. Links are resolved, since the file
+// other commands as well. A name stands for the programs that lookupBlocked
+// finds. Links are resolved, since the file
 // they lead to is what has to be blocked.
 //
 // The result is empty for "*", which the seccomp filter enforces.
@@ -35,7 +35,7 @@ func blockedPrograms(cfg config.ExecConfig) (programs, shared []string) {
 	if hasWildcard(cfg.BlockExec) {
 		return nil, nil
 	}
-	resolver := newProgramResolver(cfg, nil)
+	resolver := newBlockedResolver(cfg)
 	command := resolver.command()
 	writable := grantFollower(cfg).writeRoots
 	for _, entry := range cfg.BlockExec {

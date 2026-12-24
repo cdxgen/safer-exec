@@ -268,9 +268,11 @@ func TestRun_ReadFile(t *testing.T) {
 }
 
 func TestRun_ReadMultipleFiles(t *testing.T) {
-	stdout, stderr, err := runSandbox(t, config.ExecConfig{Cmd: "sh", Args: []string{"-c", "cat /etc/hosts /etc/protocols | wc -l"}, ReadPaths: baseReadPaths()})
-	if strings.TrimSpace(stdout) == "0" || strings.TrimSpace(stdout) == "" {
-		t.Fatalf("empty output. err: %v, stderr: %q", err, stderr)
+	files := []string{"/etc/hosts", "/etc/protocols"}
+	want := contentOf(t, files...)
+	stdout, stderr, err := runSandbox(t, config.ExecConfig{Cmd: "cat", Args: files, ReadPaths: baseReadPaths()})
+	if stdout != want {
+		t.Fatalf("got %d bytes, want the %d of both files. err: %v, stderr: %q", len(stdout), len(want), err, stderr)
 	}
 }
 
@@ -402,7 +404,7 @@ func TestReadConfig_Valid(t *testing.T) {
 	os.Stdin = r
 	w.WriteString(`{"cmd":"echo"}`)
 	w.Close()
-	cfg, err := readConfig()
+	cfg, err := readConfig(os.Stdin)
 	os.Stdin = old
 	if err != nil || cfg.Cmd != "echo" {
 		t.Fatal("failed")
@@ -414,7 +416,7 @@ func TestReadConfig_MissingCmd(t *testing.T) {
 	os.Stdin = r
 	w.WriteString(`{}`)
 	w.Close()
-	_, err := readConfig()
+	_, err := readConfig(os.Stdin)
 	os.Stdin = old
 	if err == nil {
 		t.Fatal("should error")

@@ -95,7 +95,7 @@ The OpenBSD engine confines a command and observes nothing. An option it cannot 
 
 | Capability | OpenBSD |
 | --- | --- |
-| Read and write restriction | `unveil(2)`; `/tmp` is always writable |
+| Read and write restriction | `unveil(2)`; `/tmp` is writable unless `noDefaultTmp` is set |
 | Disable all network | no `inet` or `dns` pledge promise |
 | Host and port allowlists, listen control, proxy egress | no |
 | Memory limit | `RLIMIT_DATA` for each process |

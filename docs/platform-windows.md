@@ -53,3 +53,7 @@ The denial report lists resources with type (file, ui, network, capability), acc
 ## Honest limits
 
 The `Plan` structure names what Windows cannot do so strict mode can refuse the run: I/O rate limits, `blockJIT`, seccomp filters, crypto blocking, TPM blocking, and exec allow or block lists beyond what fork blocking plus the process limit achieves are `Unenforced`. Things Windows must widen are listed as `Broadened`: private-network destinations require the bidirectional private-network capability, `allowListen` cannot be scoped by port, host loopback cannot be scoped by port. Audit reports grant conflicts, not accesses to ungranted paths; a denial tells you a rule conflicted, not that something tried to leave the container.
+
+## Refused operations
+
+`reportDenials` turns MXC's denial capture on and lists what it holds, with coverage `partial`: it records conflicts with a grant and probes of protected directories, not accesses outside every grant.

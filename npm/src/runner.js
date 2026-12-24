@@ -222,9 +222,13 @@ function requireBinaryPath(override) {
  *
  * @returns {import('node:child_process').SpawnOptions}
  */
-export function engineSpawnOptions() {
-  // stdio[3] is the report channel (see the module comment).
-  const stdio = ['pipe', 'pipe', 'pipe', 'pipe'];
+export function engineSpawnOptions(stdin) {
+  // stdio[3] is the report channel (see the module comment). With stdin for the
+  // command, stdio[0] is that stream and the config goes through stdio[4].
+  const stdio = [stdin === 'inherit' ? 'inherit' : 'pipe', 'pipe', 'pipe', 'pipe'];
+  if (stdin) {
+    stdio.push('pipe');
+  }
   if (platform() === 'win32') {
     return { stdio, windowsHide: true };
   }
@@ -233,6 +237,69 @@ export function engineSpawnOptions() {
 
 /** File descriptor of the report channel in the engine (stdio[3]). */
 export const REPORT_FD = 3;
+
+/** File descriptor of the config when stdin is the command's (stdio[4]). */
+export const CONFIG_FD = 4;
+
+/** What each engine binary answered to --features. */
+const engineFeatures = new Map();
+
+/**
+ * Fails unless the engine can read its config from a descriptor of its own. An
+ * older engine would take the command's input for the config, so nothing is
+ * sent to it before it said that it can.
+ *
+ * @param {string} binaryPath - The engine
+ */
+async function requireStdinSupport(binaryPath) {
+  let features = engineFeatures.get(binaryPath);
+  if (features === undefined) {
+    features = await new Promise((resolve, reject) => {
+      const probe = spawn(binaryPath, ['--features'], {
+        stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000, windowsHide: true,
+      });
+      let out = '';
+      probe.stdout.on('data', (chunk) => { out += chunk; });
+      probe.on('error', reject);
+      probe.on('close', (code) => resolve(code === 0 ? out.split(/\s+/) : []));
+    });
+    engineFeatures.set(binaryPath, features);
+  }
+  if (!features.includes('config-fd')) {
+    throw new Error(`safer-exec: ${binaryPath} cannot pass stdin to the command; it is older than this package`);
+  }
+}
+
+/**
+ * Starts the engine and hands it the config.
+ *
+ * @param {string} binaryPath - The engine
+ * @param {object} config - The exec config
+ * @param {object} options - Runner options: stdin and stdinStream
+ * @returns {import('node:child_process').ChildProcess}
+ */
+function spawnEngine(binaryPath, config, options) {
+  const { stdin } = options;
+  const child = spawn(binaryPath, stdin ? [`--config-fd=${CONFIG_FD}`] : [], engineSpawnOptions(stdin));
+  const target = stdin ? child.stdio[CONFIG_FD] : child.stdin;
+  // An engine that ends early closes the pipes; its exit code tells why.
+  target.on('error', () => {});
+  target.end(JSON.stringify({ ...config, reportFd: REPORT_FD }));
+  if (stdin === 'pipe') {
+    const source = options.stdinStream;
+    child.stdin.on('error', () => {});
+    source.pipe(child.stdin);
+    // What the command no longer reads is discarded, so that the writer is
+    // not left waiting.
+    const discard = () => {
+      source.unpipe(child.stdin);
+      source.resume();
+    };
+    child.on('exit', discard);
+    child.on('error', discard);
+  }
+  return child;
+}
 
 /**
  * Reads the engine's report channel: newline-delimited JSON objects that are
@@ -243,12 +310,12 @@ export const REPORT_FD = 3;
  *
  * @param {(entry: object) => void} [onAudit] - Called for each audit entry
  * @param {{ onMessage?: (message: { level: string, text: string }) => void }} [handlers] - Optional message callback
- * @returns {{ push: (chunk: Buffer|string) => void, end: () => void, results: { fsDiff: object|null, learnedPolicy: object|null, crypto: object|null, dryRun: object|null, profile: string|null, messages: {level: string, text: string}[] } }}
+ * @returns {{ push: (chunk: Buffer|string) => void, end: () => void, results: { fsDiff: object|null, learnedPolicy: object|null, crypto: object|null, dryRun: object|null, profile: string|null, denialReport: object|null, messages: {level: string, text: string}[] } }}
  */
 export function createReportParser(onAudit, handlers = {}) {
-  const results = { fsDiff: null, learnedPolicy: null, crypto: null, dryRun: null, profile: null, messages: [] };
+  const results = { fsDiff: null, learnedPolicy: null, crypto: null, dryRun: null, profile: null, denialReport: null, messages: [] };
   const state = { opened: false };
-  const keys = { FSDIFF: 'fsDiff', LEARNED: 'learnedPolicy', CRYPTO: 'crypto', DRYRUN: 'dryRun' };
+  const keys = { FSDIFF: 'fsDiff', LEARNED: 'learnedPolicy', CRYPTO: 'crypto', DRYRUN: 'dryRun', DENIALS: 'denialReport' };
   let buffer = '';
   const handle = (line) => {
     if (!line.trim()) {
@@ -326,6 +393,27 @@ export function messageText(message) {
     return `safer-exec: warning: ${message.text}\n`;
   }
   return `safer-exec: ${message.text}\n`;
+}
+
+/**
+ * The `denials` and `denialReport` fields of a result. `denials` is null when
+ * the run's refusals are not known: an empty list then would look like "nothing
+ * was refused".
+ *
+ * @param {object} config - The exec config of the run
+ * @param {object|null} report - What the engine sent
+ * @returns {object} The fields to add, none when the run did not ask
+ */
+function denialFields(config, report) {
+  if (!config.reportDenials) {
+    return {};
+  }
+  const { denials = [], ...about } = report ?? {
+    coverage: 'none',
+    note: 'The engine sent no report: it ended early, or it is older than this package.',
+  };
+  const known = about.coverage !== 'none' || denials.length > 0;
+  return { denials: known ? denials : null, denialReport: about };
 }
 
 /**
@@ -503,18 +591,19 @@ export function engineExitCode(code, signal, timedOut) {
  * @param {number} [options.timeout=60000] - Timeout in milliseconds, 0 for none
  * @param {boolean} [options.enableAudit=false] - Collect audit entries from the report channel
  * @param {boolean} [options.pipeStdout=false] - Pipe stdout/stderr directly (for CLI)
+ * @param {'inherit'|'pipe'} [options.stdin] - Give the command this process's stdin, or what is written to options.stdinStream
+ * @param {import('node:stream').Readable} [options.stdinStream] - The command's input with stdin 'pipe'
  * @returns {Promise<ExecResult>} The execution result
  */
 export async function run(config, options = {}) {
   const binaryPath = requireBinaryPath(options.binaryPath);
   const timeout = options.timeout ?? 60000;
 
-  const child = spawn(binaryPath, [], engineSpawnOptions());
+  if (options.stdin) {
+    await requireStdinSupport(binaryPath);
+  }
+  const child = spawnEngine(binaryPath, config, options);
   trackEngine(child, config);
-
-  const configJson = JSON.stringify({ ...config, reportFd: REPORT_FD });
-  child.stdin.write(configJson);
-  child.stdin.end();
 
   let timedOut = false;
   const deadline = startTimeout(child, config, timeout);
@@ -557,6 +646,7 @@ export async function run(config, options = {}) {
 
   const { fsDiff, learnedPolicy, crypto, dryRun, profile, messages } = report.results;
   return {
+    ...denialFields(config, report.results.denialReport),
     stdout: Buffer.concat(chunks.stdout).toString('utf-8'),
     stderr: Buffer.concat(chunks.stderr).toString('utf-8'),
     exitCode: status,
@@ -770,12 +860,11 @@ export async function runPipe(config, options = {}) {
   const outStream = options.stdout === null ? null : (options.stdout ?? process.stdout);
   const errStream = options.stderr === null ? null : (options.stderr ?? process.stderr);
 
-  const child = spawn(binaryPath, [], engineSpawnOptions());
+  if (options.stdin) {
+    await requireStdinSupport(binaryPath);
+  }
+  const child = spawnEngine(binaryPath, config, options);
   trackEngine(child, config);
-
-  const configJson = JSON.stringify({ ...config, reportFd: REPORT_FD });
-  child.stdin.write(configJson);
-  child.stdin.end();
 
   // Forward stdout and stderr streams directly in real-time
   if (outStream) {
@@ -844,6 +933,7 @@ export async function runPipe(config, options = {}) {
 
   const { fsDiff, learnedPolicy, crypto, dryRun, profile, messages } = report.results;
   return {
+    ...denialFields(config, report.results.denialReport),
     exitCode: code,
     timedOut,
     fsDiff,

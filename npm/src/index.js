@@ -56,6 +56,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { resolveHosts } from './net.js';
 import { stripDangerousEnv } from './env.js';
 import {
@@ -112,6 +113,11 @@ function findInPath(cmd) {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const __packageRoot = dirname(__dirname); // npm/src/index.js -> npm/ -> package root
+
+/** How much longer than the command the engine may take to end. */
+const GRACE_MS = 2000;
+/** The same when it reads the refusals of the run from the log of macOS. */
+const REPORT_GRACE_MS = 20_000;
 
 // Registry of built-in policies
 const POLICIES = {
@@ -251,6 +257,9 @@ export class SaferExec extends EventEmitter {
    * @param {number[]} [options.allowPorts] - TCP ports to allow (default: [80, 443])
    * @param {boolean} [options.enableDiff] - Enable filesystem mutation diffing
    * @param {boolean} [options.enableLearn] - Enable behavioral auto-profiling (learning mode)
+   * @param {boolean} [options.reportDenials] - Report what the sandbox refused (see {@link reportDenials})
+   * @param {boolean} [options.noDefaultTmp] - No default access to the temporary directories (see {@link noDefaultTmp})
+   * @param {'ignore'|'inherit'|'pipe'} [options.stdin='ignore'] - What the command reads (see {@link stdin})
    * @param {boolean} [options.resolveSymlinks] - Resolve target command symlink in PATH
    * @param {string[]} [options.allowEnvs] - Host environment variables allowed to pass through
    * @param {boolean|string[]} [options.registrySettings] - The registry-settings preset; see registrySettings()
@@ -367,6 +376,8 @@ export class SaferExec extends EventEmitter {
 
     /** @type {boolean} Deny writes to auto-execution / persistence locations */
     this._denyPersistenceWrites = options.denyPersistenceWrites || false;
+    this._noDefaultTmp = options.noDefaultTmp || false;
+    this._reportDenials = options.reportDenials || false;
 
     /** @type {boolean} Permit loading .dylib from writable/temp dirs under blockInterpreters (macOS) */
     this._allowWritableDylibLoad = options.allowWritableDylibLoad || false;
@@ -447,6 +458,7 @@ export class SaferExec extends EventEmitter {
 
     /** @type {boolean} Disconnect from controlling terminal (setsid) */
     this._newSession = options.newSession !== undefined ? options.newSession : true;
+    this.stdin(options.stdin ?? 'ignore');
 
     /** @type {string[]} Create ephemeral writable overlay at paths (Linux only) */
     this._tmpOverlayPaths = Array.isArray(options.tmpOverlayPaths) ? options.tmpOverlayPaths : [];
@@ -583,6 +595,9 @@ export class SaferExec extends EventEmitter {
     // overrides still win.
     if (policy.denyPersistenceWrites) {
       this._denyPersistenceWrites = true;
+    }
+    if (policy.noDefaultTmp) {
+      this._noDefaultTmp = true;
     }
     if (policy.blockInterpreters) {
       this._blockInterpreters = true;
@@ -782,6 +797,9 @@ export class SaferExec extends EventEmitter {
     }
     if (raw.denyPersistenceWrites) {
       this.denyPersistenceWrites();
+    }
+    if (raw.noDefaultTmp) {
+      this.noDefaultTmp();
     }
     if (raw.allowWritableDylibLoad) {
       this.allowWritableDylibLoad();
@@ -1445,6 +1463,42 @@ export class SaferExec extends EventEmitter {
   }
 
   /**
+   * Adds to the result what the sandbox refused, as far as the platform tells:
+   * `denials`, a list, or null when it cannot tell, and `denialReport` with
+   * `coverage` ('logged', 'partial' or 'none'), `method`, `note` and
+   * `truncated`. A program can hide a refusal behind exit code 0.
+   *
+   * Each entry has `operation`, `path` or `host` and `port`, `process` and
+   * `pid` where known, `confidence`, `source` and `count`. macOS reads the
+   * unified log, which adds about half a second or more to a run; Windows lists
+   * what MXC captured; Linux and OpenBSD list only what the egress proxy
+   * refused.
+   *
+   * @param {boolean} [enable=true] - Pass false to disable
+   * @returns {SaferExec} This instance for chaining
+   */
+  reportDenials(enable = true) {
+    this._reportDenials = enable;
+    return this;
+  }
+
+  /**
+   * Drops the read and write access that every run has to the temporary
+   * directories on macOS (`/tmp`, and what the profile names for `$TMPDIR`) and OpenBSD
+   * (`/tmp`), so that a project below `/tmp` which is only a read path stays
+   * read-only. On macOS the command gets a private `TMPDIR` that is removed
+   * after the run, unless `env('TMPDIR', ...)` names a directory in a write
+   * path. Linux and Windows have no default grant, and nothing changes there.
+   *
+   * @param {boolean} [enable=true] - Pass false to keep the default grant
+   * @returns {SaferExec} This instance for chaining
+   */
+  noDefaultTmp(enable = true) {
+    this._noDefaultTmp = enable;
+    return this;
+  }
+
+  /**
    * Deny writes to well-known auto-execution and persistence locations
    * (LaunchAgents/LaunchDaemons, plugin loader directories, login shell rc
    * files, autostart/cron directories, /usr/local/bin) that a build or
@@ -1796,6 +1850,37 @@ export class SaferExec extends EventEmitter {
    */
   dieWithParent(enable = true) {
     this._dieWithParent = enable;
+    return this;
+  }
+
+  /**
+   * What the command reads from its standard input.
+   *
+   * - `'ignore'` (default): end of file.
+   * - `'inherit'`: this process's standard input. The command gets the
+   *   descriptor itself, so a terminal stays a terminal and can be written to.
+   * - `'pipe'`: what is written to `stdin`, a stream on the promise that
+   *   {@link run} and {@link runPipe} return. End it to give the command end of
+   *   file. What the command no longer reads is discarded once it has exited.
+   *
+   * For a program that runs as long as its input does, use {@link runPipe},
+   * which passes the output on as it arrives, and `timeout(0)`.
+   *
+   * @example
+   * const run = new SaferExec().stdin('pipe').timeout(0)
+   *   .runPipe('engine', [], { stdout: replies });
+   * run.stdin.write('{"id":1}\n');
+   * run.stdin.end();
+   * const { exitCode } = await run;
+   *
+   * @param {'ignore'|'inherit'|'pipe'} mode
+   * @returns {SaferExec} This instance for chaining
+   */
+  stdin(mode) {
+    if (!['ignore', 'inherit', 'pipe'].includes(mode)) {
+      throw new TypeError(`stdin must be 'ignore', 'inherit' or 'pipe', not ${mode}`);
+    }
+    this._stdin = mode === 'ignore' ? undefined : mode;
     return this;
   }
 
@@ -2170,6 +2255,7 @@ export class SaferExec extends EventEmitter {
       cwd: process.cwd(),
       home: process.env.HOME || '',
       tmpDir: process.env.TMPDIR || '/tmp',
+      noDefaultTmp: this._noDefaultTmp,
       uid: typeof process.getuid === 'function' ? process.getuid() : -1,
       systemRoot: process.env.SystemRoot || process.env.SYSTEMROOT || '',
       allowHidden: this._allowHidden,
@@ -2620,6 +2706,8 @@ export class SaferExec extends EventEmitter {
       allowEnvs: this._allowEnvs,
       blockInterpreters: this._blockInterpreters,
       denyPersistenceWrites: this._denyPersistenceWrites,
+      noDefaultTmp: this._noDefaultTmp,
+      reportDenials: this._reportDenials,
       allowWritableDylibLoad: this._allowWritableDylibLoad,
       allowSecurityServices: this._allowSecurityServices,
       blockJIT: this._blockJIT,
@@ -2698,17 +2786,38 @@ export class SaferExec extends EventEmitter {
    *   console.log('Install succeeded');
    * }
    */
-  async run(cmd, args = []) {
+  run(cmd, args = []) {
+    return this._withStdin((stdinStream) => this._run(cmd, args, stdinStream));
+  }
+
+  /**
+   * Calls start, with a stream for the command's input when stdin is 'pipe',
+   * and hangs that stream on the returned promise as `stdin`.
+   */
+  _withStdin(start) {
+    const stream = this._stdin === 'pipe' ? new PassThrough() : undefined;
+    const result = start(stream);
+    if (stream) {
+      // Nothing reads it when the run cannot be started.
+      result.catch(() => stream.resume());
+      result.stdin = stream;
+    }
+    return result;
+  }
+
+  async _run(cmd, args, stdinStream) {
     const { config, binaryPath, effectiveTimeout } = await this._buildConfig(cmd, args);
 
     // Run the Go binary with a slightly longer timeout to let it finish cleanly
     const options = {
       binaryPath,
       // A timeout of 0 means none.
-      timeout: effectiveTimeout && effectiveTimeout + 2000,
+      timeout: effectiveTimeout && effectiveTimeout + (config.reportDenials ? REPORT_GRACE_MS : GRACE_MS),
       enableAudit: this._enableAudit || this._traceLibraries || this._traceHTTPURLs || this._traceCrypto,
       suppressLibLoadStderr: this._suppressLibLoadStderr,
       onAudit: (entry) => this.emit('audit', entry),
+      stdin: this._stdin,
+      stdinStream,
     };
     return runBinary(config, options);
   }
@@ -2741,18 +2850,24 @@ export class SaferExec extends EventEmitter {
    *
    * process.exit(result.exitCode);
    */
-  async runPipe(cmd, args = [], pipeOptions = {}) {
+  runPipe(cmd, args = [], pipeOptions = {}) {
+    return this._withStdin((stdinStream) => this._runPipe(cmd, args, pipeOptions, stdinStream));
+  }
+
+  async _runPipe(cmd, args, pipeOptions, stdinStream) {
     const { config, binaryPath, effectiveTimeout } = await this._buildConfig(cmd, args);
 
     const options = {
       binaryPath,
       // A timeout of 0 means none.
-      timeout: effectiveTimeout && effectiveTimeout + 2000,
+      timeout: effectiveTimeout && effectiveTimeout + (config.reportDenials ? REPORT_GRACE_MS : GRACE_MS),
       enableAudit: this._enableAudit || this._traceLibraries || this._traceHTTPURLs || this._traceCrypto,
       stdout: pipeOptions.stdout !== undefined ? pipeOptions.stdout : process.stdout,
       stderr: pipeOptions.stderr !== undefined ? pipeOptions.stderr : process.stderr,
       suppressLibLoadStderr: this._suppressLibLoadStderr,
       onAudit: (entry) => this.emit('audit', entry),
+      stdin: this._stdin,
+      stdinStream,
     };
     return runBinaryPipe(config, options);
   }

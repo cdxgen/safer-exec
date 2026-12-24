@@ -750,7 +750,11 @@ func (p *egressProxy) flushViolations() {
 	case <-drained:
 	case <-time.After(2 * time.Second):
 	}
+	noteProxy()
 	for _, v := range p.violationsSnapshot() {
+		if v.Type == "proxy-violation" {
+			addProxyDenial(v.Target)
+		}
 		entry := map[string]string{
 			"type":    v.Type,
 			"target":  v.Target,

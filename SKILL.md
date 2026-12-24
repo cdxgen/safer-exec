@@ -28,6 +28,9 @@ safer-exec [OPTIONS] -- COMMAND [ARGS...]
 | `--write-path=<path>` | `-w`  | Allow writing to path (repeatable)        |
 | `--env=<KEY=VALUE>`   | `-e`  | Set environment variable (repeatable)     |
 | `--cwd=<dir>`         | `-C`  | Set working directory                     |
+| `--stdin`             |       | Give the command safer-exec's stdin       |
+| `--report-denials`    |       | List what the sandbox refused (macOS in full) |
+| `--no-default-tmp`    |       | No default access to `/tmp` (macOS)       |
 
 ### Feature Flags
 
@@ -200,6 +203,17 @@ const result = await new SaferExec()
 console.log(result.exitCode, result.stdout);
 console.log(result.fsDiff?.added); // new files
 console.log(result.auditLog); // violations
+```
+
+### Feeding the command
+
+The command reads end of file unless `stdin` is set. For a program that answers while it runs:
+
+```js
+const run = new SaferExec().stdin("pipe").timeout(0).runPipe("engine", [], { stdout: replies });
+run.stdin.write('{"id":1}\n');
+run.stdin.end();
+await run;
 ```
 
 ### Learning Mode via API

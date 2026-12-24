@@ -50,11 +50,13 @@ func allowExecActive(cfg config.ExecConfig) bool {
 
 // programResolver turns the allowExec list of a run into file paths.
 type programResolver struct {
-	cfg     config.ExecConfig
-	links   *linkFollower
-	search  []string // directories a program name is looked up in
-	allowed allowedPrograms
-	refused []refusedInterpreter
+	cfg    config.ExecConfig
+	links  *linkFollower
+	search []string // directories a program name is looked up in
+	// installed are directories that only a blocked name is looked up in too.
+	installed []string
+	allowed   allowedPrograms
+	refused   []refusedInterpreter
 }
 
 // refusedInterpreter is an interpreter that a script in a writable path names.
@@ -104,8 +106,44 @@ func newProgramResolver(cfg config.ExecConfig, links *linkFollower) *programReso
 	return r
 }
 
+// installedProgramDirs returns directories that Homebrew and nvm install
+// programs in. An app that was not started from a shell often has none of them
+// in PATH, but its command can still start the programs there by their path.
+func installedProgramDirs() []string {
+	dirs := []string{"/sbin", "/usr/sbin", "/usr/local/sbin"}
+	for _, prefix := range []string{"/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew"} {
+		// A formula that is not linked, such as node@22, is only below opt.
+		kegs, _ := filepath.Glob(prefix + "/opt/*/bin")
+		dirs = append(dirs, prefix+"/bin", prefix+"/sbin")
+		dirs = append(dirs, kegs...)
+	}
+	nvm := []string{os.Getenv("NVM_DIR")}
+	if home, err := os.UserHomeDir(); err == nil {
+		nvm = append(nvm, filepath.Join(home, ".nvm"))
+	}
+	for _, dir := range nvm {
+		if !filepath.IsAbs(dir) {
+			continue
+		}
+		versions := filepath.Join(dir, "versions/node")
+		entries, _ := os.ReadDir(versions)
+		for _, version := range entries {
+			dirs = append(dirs, filepath.Join(versions, version.Name(), "bin"))
+		}
+	}
+	return dirs
+}
+
+// newBlockedResolver returns a resolver for blockExec entries.
+func newBlockedResolver(cfg config.ExecConfig) *programResolver {
+	r := newProgramResolver(cfg, nil)
+	r.installed = installedProgramDirs()
+	return r
+}
+
 // lookupBlocked returns the paths that a blockExec entry stands for. A name is
-// looked up as for allowExec, and in the directories that allowExec lists.
+// looked up as for allowExec, in the directories that allowExec lists, and among
+// the programs that Homebrew and nvm installed.
 func (r *programResolver) lookupBlocked(entry string) []string {
 	if strings.Contains(entry, "/") {
 		return []string{r.absolute(entry)}
@@ -119,6 +157,12 @@ func (r *programResolver) lookupBlocked(entry string) []string {
 	var paths []string
 	for _, dir := range dirs {
 		paths = append(paths, filepath.Join(dir, entry))
+	}
+	for _, dir := range r.installed {
+		path := filepath.Join(dir, entry)
+		if _, err := os.Lstat(path); err == nil {
+			paths = append(paths, path)
+		}
 	}
 	return dedupeStrings(paths)
 }

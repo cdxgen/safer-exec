@@ -9,7 +9,7 @@ This document covers the sandboxing guarantees, attack surfaces, and failure mod
 ### Components
 
 - **Node.js wrapper** (`npm/src/`) resolves policies, performs DNS lookups, serializes the execution config, and spawns the Go binary.
-- **Go engine** (`go/cmd/safer-exec/`) reads JSON config from stdin and applies platform-specific isolation.
+- **Go engine** (`go/cmd/safer-exec/`) reads its JSON config from stdin, or from a descriptor of its own (see 3.24), and applies platform-specific isolation.
 - **macOS engine** generates Seatbelt profiles, applies RLIMIT quotas, and runs commands through `sandbox-exec`.
 - **Linux engine** uses namespace isolation, bind mounts, `pivot_root`, seccomp-bpf filters, Landlock network confinement, and cgroup v2 resource quotas.
 - **Windows engine** translates the config into an MXC request (`go/internal/mxc/`) and runs the command through the MXC executor `wxc-exec.exe` inside a job object (`go/internal/winjob/`).
@@ -164,8 +164,8 @@ Seatbelt profiles start with `(deny default)` then add allow rules. The profile 
 **How isolation works:**
 
 - **Linux:** A tmpfs root is mounted. Read paths are bind-mounted read-only. Write paths are bind-mounted read-write. The process only sees mounted paths plus `/proc` and `/sys`. In reduced isolation nothing is mounted, and Landlock rules on the same paths restrict access (Linux 5.13 or later; the engine warns when the kernel has no Landlock, or cannot restrict truncation before Linux 6.2). In both modes, a configured path that is a link, or that leads through a link inside a writable path or the working directory, is followed only into another configured path, and a writable path only into a writable one, so that a link planted by one run cannot widen the grants of the next. The engine warns about each path it leaves out. The few links that distributions ship, such as `/lib` and `/etc/resolv.conf`, are always followed.
-- **macOS:** The Seatbelt profile starts from `(deny default)` plus the imported `system.sb`, then adds per-path subpath rules for standard system directories, the working directory, temporary directories and any explicitly configured paths, with links in the configured paths and in blocked executables followed to the real path. A configured path that is a link, or that leads through a link inside a writable path, is followed only into another configured path, so that a link planted by one run cannot widen the grants of the next. It contains no blanket `file-read*` or `file-write*` allows.
-- **OpenBSD:** unveil hides every path except the configured ones, a few system directories, a list of files in `/etc` that hold no secrets, `/dev/null` and `/tmp`, which is writable. A command run as root can remove or replace `/dev/null`, because redirecting to it needs the create permission. The restriction holds for the command because pledge is given execpromises. unveil follows links, so the engine resolves them first: a configured path that is a link, or that leads through a link inside a writable path or `/tmp`, is followed only into another granted path, and a writable path only into a writable one. As on Linux, the check does not cover the time between checking the links and unveiling the path: a run that is still active and can write to a directory in that path can replace the directory with a link in between.
+- **macOS:** The Seatbelt profile starts from `(deny default)` plus the imported `system.sb`, then adds per-path subpath rules for standard system directories, the working directory, temporary directories (left out by `noDefaultTmp`, so that a project below `/tmp` can be read-only; the run then gets a private `TMPDIR`) and any explicitly configured paths, with links in the configured paths and in blocked executables followed to the real path. A configured path that is a link, or that leads through a link inside a writable path, is followed only into another configured path, so that a link planted by one run cannot widen the grants of the next. It contains no blanket `file-read*` or `file-write*` allows.
+- **OpenBSD:** unveil hides every path except the configured ones, a few system directories, a list of files in `/etc` that hold no secrets, `/dev/null` and `/tmp`, which is writable unless `noDefaultTmp` is set. A command run as root can remove or replace `/dev/null`, because redirecting to it needs the create permission. The restriction holds for the command because pledge is given execpromises. unveil follows links, so the engine resolves them first: a configured path that is a link, or that leads through a link inside a writable path or `/tmp`, is followed only into another granted path, and a writable path only into a writable one. As on Linux, the check does not cover the time between checking the links and unveiling the path: a run that is still active and can write to a directory in that path can replace the directory with a link in between.
 - **Windows:** The BaseContainer sees only granted paths plus the read-only `%SystemRoot%`; everything else, including Program Files and the user profile, is invisible. See §3.18.
 
 **Mitigation:** By default, `safer-exec` avoids blanket allows and instead restricts macOS file operations to a standard minimal set. When no custom paths are specified, the sandbox profile generates rules allowing reading of standard system directories and the working directory, and restricts write access exclusively to temporary directories (e.g. `/tmp`, `/private/tmp`). If explicit read/write paths are supplied, only those paths (plus system directories) are permitted.
@@ -301,6 +301,10 @@ The `cdxgen` policy runs all of these tools and exposes all of the rows.
 
 There are no blanket `file-read*` or `file-write*` allows in the enforce profile; the learning profile still uses them by design.
 
+**Other processes (macOS).** macOS gives a sandboxed program no process namespace, so the profile limits what it can do to processes outside its own sandbox. It cannot signal them, see their details or read their arguments and environment. The last matters most: through the sysctl `kern.procargs2` a program can otherwise read the environment of every process of the same user, with the API keys and tokens in it, among them the program that started safer-exec. The command can do all of this with the processes it starts. It can still list process IDs and names.
+
+**The one named semaphore.** Every program built with GraalVM native-image opens the POSIX semaphore `/cSunMiscSignal-<pid>` at startup, with `O_CREAT`, and unlinks it at once. The profile allows `ipc-posix-sem` for names of exactly that form, without an option, and for no other name. Named semaphores are one namespace for the whole host, so what a sandboxed program gains is this: it can create, open, post, wait for and unlink semaphores called `/cSunMiscSignal-<number>`. It can use them to exchange a few bits with another process of the same user that agrees on a number. It can create one under the PID that a native image started later is going to have, which the image then opens instead of a new one: that can stop it from starting or wake its signal handling thread, and nothing more, because a semaphore carries no data. It can open the semaphore of a running native image only in the instant before that program unlinks it. A semaphore that the sandboxed program leaves behind stays until it is unlinked or the host restarts. It cannot reach the semaphores of other software, such as those Python's `multiprocessing` or a database uses.
+
 **Residual risk:** The default read set is broad (system directories, `/Library`, Homebrew prefixes), so a workload can read any installed software even though it cannot write outside its write paths. The Linux path provides stronger isolation through the tmpfs + bind mount approach.
 
 ### 3.7 Seccomp Filter (Linux)
@@ -318,7 +322,8 @@ numbers differ) or the x32 ABI. The architecture guard runs before the syscall
 number is inspected.
 
 **Blocked syscalls:** ptrace, kcmp, pidfd_getfd, unshare, mount, pivot_root, syscall
-(meta-syscall), personality, the setuid/setgid family, capset, the
+(meta-syscall), personality, the setuid/setgid family (setting the user and
+group that the process already has is allowed), capset, the
 setxattr/removexattr family, bpf, perf_event_open, userfaultfd, keyctl,
 request_key, fanotify/inotify, io_uring (setup/enter/register), process_vm_readv/writev,
 module loading (init/finit/delete_module), quotactl, swapon/swapoff, time
@@ -388,7 +393,8 @@ on this asymmetry, combine `blockExec: ['*']` with `blockFork`.
   command can read (`/lib64/ld-linux-x86-64.so.2 /usr/bin/id`), because Landlock
   does not check files that are mapped rather than executed.
 - `blockExec` with names is a deny list of paths. A copy of the program, or a
-  hard link to it under another name, still runs on Linux and macOS.
+  hard link to it under another name, still runs on Linux and macOS. So does
+  a program of that name outside the directories that the engine searches.
 - Wildcard blocking (`blockExec: ['*']`) without `blockFork` leaves the `execveat`
   syscall reachable by descendants, as described above.
 - The `traceExec` flag on Linux uses seccomp `SIGSYS` trapping on `execve`. This adds overhead to every child process spawn.
@@ -514,15 +520,14 @@ privileged caches.
 
 **Network namespace:**
 
-A new network namespace is created when `disableNetwork` is true. This prevents the sandboxed process from observing host network interfaces, listening sockets, or network connection state, and it severs outbound connectivity entirely: `allowHosts` / `allowPorts` apply only while the host network namespace is shared, and only `allowLoopback` can bring up loopback inside the new namespace.
+A new network namespace is created when `disableNetwork` is true. This prevents the sandboxed process from observing host network interfaces, listening sockets, or network connection state, and it severs outbound connectivity entirely: `allowHosts` / `allowPorts` apply only while the host network namespace is shared, and only `allowLoopback` can bring up loopback inside the new namespace. The command may then listen and connect on every port of that interface, which nothing outside the sandbox can reach.
 
 **Network Port Listening Restriction:**
-By default, the sandboxed process is prevented from listening on any network port (including local loopback `lo`) on macOS, Linux and Windows. Listening or binding to specific IP addresses or ports must be explicitly permitted using `allowListen` / `--allow-listen`.
+By default, the sandboxed process is prevented from listening on any network port (including local loopback `lo`) on macOS, Linux and Windows. Listening or binding to specific IP addresses or ports must be explicitly permitted using `allowListen` / `--allow-listen`. The exception is `disableNetwork` with `allowLoopback` in full isolation on Linux, where the loopback interface is the sandbox's own. Linux cannot limit the address: an entry with a port opens that port on every address, and an entry that is only an address opens every port, with a warning.
 
 **macOS escape paths:**
 
 1. Fork child processes that read files (allowed, children inherit the Seatbelt profile).
-2. Read environment variables from parent processes (allowed through system.sb).
 
 ### 3.12 Submount Read-Only Bypass
 
@@ -683,9 +688,44 @@ From the first ClientHello the proxy also records what the client offered: the `
 
 - In reduced isolation there is no PID namespace. The supervisor finds descendants through `/proc`; before Linux 6.12, which lets Landlock restrict signals, a workload can kill the supervisor, which runs as the same user, and leave the command's own processes behind. Without `dieWithParent`, processes the command started survive a timeout.
 - A SIGKILL of the engine skips its cleanup: a cgroup or temporary directory can be left behind.
+- On macOS a process that started a session of its own and whose parent has exited is not found when the command ends or is stopped, and keeps running within the restrictions of the profile.
 - On macOS and OpenBSD nothing stops the command when the engine itself is killed with SIGKILL.
 - The OpenBSD engine finds a command's processes through the process table. A process that started a process group of its own and whose parent has exited is not found and keeps running, within the restrictions of unveil and pledge. A workload can also kill the engine, which runs as the same user.
 - On macOS and OpenBSD the engine polls for the death of its parent, so the command can still act for a fraction of a second after its caller is gone.
+
+### 3.23 The sandbox's /proc (Linux)
+
+**Threat:** `/proc` shows the memory, environment, open files and directories of processes.
+
+**Impact:** A command that can read the entries of another process learns its secrets and can reach files through its `root`, `cwd` and `fd` links.
+
+**How isolation works:** In full isolation `/proc` is a new mount of the sandbox's PID namespace with `hidepid=2,subset=pid`, and Landlock lets the command read it. It holds the command, the processes it starts and, with `useReaper`, the engine's reaper as PID 1. The engine's other processes are outside the namespace. The reaper was started for this run: its environment holds the few host variables that every sandboxed command gets and the engine's internal variables, and its memory holds the config of the run. The command nevertheless cannot read any of it, because it runs in a Landlock domain below the reaper's, and the kernel refuses to open the memory, environment, maps, descriptors, root or working directory of a process outside the caller's domain. Without `useReaper` the command is PID 1 and there is no process of the engine in there.
+
+In reduced isolation `/proc` is the host's. The only grant is the command's own `/proc/self/maps`, which tells it the addresses in its own process. It is not a grant of `/proc/self`, which would add the connection tables of the whole network namespace (`/proc/<pid>/net`) and the host's mount table. Landlock cannot express "each process its own entry", so programs that the command starts get nothing.
+
+**Residual risk:** `/proc/<pid>/net` belongs to the network namespace, not to the process. Without `disableNetwork` that namespace is the host's, and a kernel that shows these files in a `subset=pid` mount (Linux 7.2 does not) lets the command list the host's sockets, connections and neighbours. `disableNetwork` leaves it a namespace of its own. `--read-path=/proc` in reduced isolation shows the host's `/proc` as far as the user may read it; the domain rule still protects the memory and environment of processes outside the sandbox. A process of the sandbox can read the others of the same sandbox. Where the kernel has no Landlock, or cannot enforce the file rules, `/proc` is as readable as everything else.
+
+---
+
+### 3.24 Standard Input
+
+**Threat:** The config of a run arrives on the engine's stdin. Giving that stream to the command as well would let input that the caller passes on be read as config, and a descriptor the caller passes down is access that no grant describes.
+
+**How isolation works:** The command reads end of file unless the caller asks for `stdin: 'inherit'` or `'pipe'`. Then the config comes on a descriptor of its own, which the engine closes before it starts anything, and the wrapper refuses an engine that would not know the option. The engine never reads the command's input. Audit entries, results and engine messages stay on the report channel. A policy file cannot turn stdin on.
+
+**Residual risk:** `'inherit'` hands the command the caller's descriptor. A terminal can be read, written and reconfigured by the command, and input typed for the caller reaches it. A redirected file or socket is usable as opened, whatever the read and write paths and `disableNetwork` say. Use `'pipe'` for a command that should get nothing but the bytes the caller writes.
+
+---
+
+### 3.25 Refusals a Program Hides
+
+**Threat:** A command meets a refusal, leaves out what it could not read or do, and exits with 0. The caller takes the result for complete.
+
+**How isolation works:** `reportDenials` lists what was refused and states how much of that it can see (`coverage`); where it cannot tell, the list is `null`, not empty. On macOS the reports are tied to the run by a random message in its deny rules, and only the kernel's reports are read, so text that a process logs is not taken for one.
+
+**Residual risk:** The report is for the caller's information and is no security boundary. A command can cause entries at will, can learn the run's message from the profile file and still cannot forge a kernel report, and can flood the kernel so that it drops reports, or fill the 1000 entries (`truncated`). A command that keeps a child running past the end of the run is not covered for what the child does later. Linux, OpenBSD and Windows see little or part of the refusals.
+
+---
 
 ## 4. Platform-Aware Policies
 

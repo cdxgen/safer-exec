@@ -28,7 +28,7 @@
 import { parseArgs } from 'node:util';
 import { SaferExec } from './index.js';
 import { runPipe, resolveBinaryPath } from './runner.js';
-import { writeFileSync, readFileSync, appendFileSync } from 'node:fs';
+import { fstatSync, ftruncateSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -116,6 +116,7 @@ Options:
   --block-fork               Prevent the command from forking new processes
   --block-interpreters       Deny Apple-signed scripting engines / sampling tools that can load in-memory shellcode (macOS)
   --deny-persistence-writes  Deny writes to LaunchAgents, plugin loaders, /usr/local/bin and other persistence locations
+  --no-default-tmp           No default access to /tmp and $TMPDIR; the command gets a private TMPDIR (macOS), OpenBSD: /tmp is not unveiled
   --allow-writable-dylib-load Permit loading .dylib from writable/temp dirs under --block-interpreters (macOS)
   --allow-security-services Permit mach-lookup to securityd + the user database (macOS; widens the sandbox to reach the keychain — .NET needs it, TLS validation does not)
   --block-jit                Block W^X / JIT syscalls (mprotect PROT_EXEC, memfd_create, MAP_JIT); breaks V8/JVM (Linux)
@@ -140,6 +141,8 @@ Options:
       --validate-profile     Validate the generated profile (macOS Seatbelt syntax, Windows MXC request)
   -a, --audit                Enable sandbox violation auditing
       --audit-output-file=<f> Write audit log to file (implies audit)
+      --report-denials        List what the sandbox refused (in full on macOS, in part on Windows; elsewhere only what the egress proxy refused)
+      --denials-output-file=<f> Write that report as JSON to a file (implies --report-denials)
   -s, --strict               Treat sandbox setup warnings as errors
       --allow-envs=<vars>     Comma-separated host env vars to pass through (sanitized by default; also the opt-in for loader-control vars like DYLD_*, LD_*, NODE_OPTIONS)
       --registry-settings=<list> Keep the registry variables and config files of these tool families (npm, pnpm, yarn, bun, python, maven, gradle, go, cargo, nuget, rubygems, composer); package-tool policies keep their own by default
@@ -147,6 +150,7 @@ Options:
       --allow-hidden          Allow access to hidden files and directories (blocked by default)
       --allow-listen=<list>   Comma-separated list of IP addresses or ip:port strings to allow listening on (blocked by default)
       --no-set-up-dev         Disable minimal /dev setup (default: enabled, Linux only)
+      --stdin                 Give the command safer-exec's standard input (default: it reads end of file); add --timeout=0 for a program that runs as long as its input
       --no-die-with-parent    Let the command outlive safer-exec (default: the sandbox is stopped with it)
       --no-new-session        Disable setsid() terminal disconnect (default: enabled, Linux only)
       --bind-use-fd           Enable fd-based bind mounting for TOCTTOU safety (Linux only)
@@ -344,6 +348,9 @@ function parseCliArgs() {
       'block-interpreters': {
         type: 'boolean',
       },
+      'no-default-tmp': {
+        type: 'boolean',
+      },
       'deny-persistence-writes': {
         type: 'boolean',
       },
@@ -371,6 +378,12 @@ function parseCliArgs() {
       audit: {
         type: 'boolean',
         short: 'a',
+      },
+      'report-denials': {
+        type: 'boolean',
+      },
+      'denials-output-file': {
+        type: 'string',
       },
       'audit-output-file': {
         type: 'string',
@@ -414,6 +427,9 @@ function parseCliArgs() {
         multiple: true,
       },
       'no-set-up-dev': {
+        type: 'boolean',
+      },
+      stdin: {
         type: 'boolean',
       },
       'no-die-with-parent': {
@@ -652,6 +668,9 @@ function buildExec(values, cmd, args) {
   if (values['block-interpreters']) {
     exec.blockInterpreters();
   }
+  if (values['no-default-tmp']) {
+    exec.noDefaultTmp();
+  }
   if (values['deny-persistence-writes']) {
     exec.denyPersistenceWrites();
   }
@@ -696,6 +715,9 @@ function buildExec(values, cmd, args) {
   }
   if (values['no-set-up-dev']) {
     exec.setUpDev(false);
+  }
+  if (values.stdin) {
+    exec.stdin('inherit');
   }
   if (values['no-die-with-parent']) {
     exec.dieWithParent(false);
@@ -761,6 +783,9 @@ function buildExec(values, cmd, args) {
   }
 
   // Features
+  if (values['report-denials'] || values['denials-output-file']) {
+    exec.reportDenials();
+  }
   if (values.audit || values['audit-output-file']) {
     exec.enableAudit();
     if (values['audit-output-file']) {
@@ -1288,11 +1313,13 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
   // Build the SaferExec instance
   const { exec } = buildExec(values, cmd, args);
 
+  const outputs = openOutputs(values);
+
   // If audit-output-file is requested, set up a real-time event listener to append audit entries to the file
-  if (values['audit-output-file']) {
+  if (outputs['audit-output-file']) {
     exec.on('audit', (entry) => {
       try {
-        appendFileSync(values['audit-output-file'], JSON.stringify(entry) + '\n');
+        writeFileSync(outputs['audit-output-file'].fd, JSON.stringify(entry) + '\n');
       } catch (err) {
         process.stderr.write(`[safer-exec] Warning: failed to write audit entry to file: ${err.message}\n`);
       }
@@ -1321,8 +1348,9 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
         const libLoads = result.auditLog
           .filter((e) => e.type === 'lib-load')
           .map((e) => e.target);
-        writeFileSync(values['trace-output-file'], JSON.stringify(libLoads, null, 2));
+        writeOutput(outputs['trace-output-file'], JSON.stringify(libLoads, null, 2));
       }
+      writeDenials(result, outputs['denials-output-file'], false);
       process.stdout.write(JSON.stringify(result, null, 2) + '\n');
       process.exit(result.exitCode);
     }
@@ -1335,7 +1363,7 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
       const libLoads = result.auditLog
         .filter((e) => e.type === 'lib-load')
         .map((e) => e.target);
-      writeFileSync(values['trace-output-file'], JSON.stringify(libLoads, null, 2));
+      writeOutput(outputs['trace-output-file'], JSON.stringify(libLoads, null, 2));
       process.stderr.write(
         `[safer-exec] Trace libraries output written to ${values['trace-output-file']}\n`
       );
@@ -1343,7 +1371,7 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
 
     // Output learned policy to file if requested
     if (values.learn && values['learn-output'] && result.learnedPolicy) {
-      writeFileSync(values['learn-output'], JSON.stringify(result.learnedPolicy, null, 2));
+      writeOutput(outputs['learn-output'], JSON.stringify(result.learnedPolicy, null, 2));
       process.stderr.write(
         `[safer-exec] Learned policy written to ${values['learn-output']}\n`
       );
@@ -1372,6 +1400,8 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
       }
     }
 
+    writeDenials(result, outputs['denials-output-file'], true);
+
     // Output dry-run report
     if (result.dryRun) {
       process.stderr.write('\n');
@@ -1396,6 +1426,71 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
       process.stderr.write(`[safer-exec] Error: ${err.message}\n`);
     }
     process.exit(1);
+  }
+}
+
+/** The options that name a file to write once the command runs or has ended. */
+const OUTPUT_OPTIONS = ['audit-output-file', 'denials-output-file', 'learn-output', 'trace-output-file'];
+
+/**
+ * Opens the files that the run writes, before the command starts. A command that
+ * can write to their directory could put a link in their place, and this process
+ * would follow it out of the sandbox.
+ *
+ * @param {object} values - The parsed options
+ * @returns {Record<string, { path: string, fd: number }>} The open files by option
+ */
+function openOutputs(values) {
+  const wanted = OUTPUT_OPTIONS.filter((name) => values[name] && (name !== 'learn-output' || values.learn));
+  return Object.fromEntries(wanted.map((name) => [name, { path: values[name], fd: openSync(values[name], 'a') }]));
+}
+
+/**
+ * Replaces the content of an open output file.
+ *
+ * @param {{ path: string, fd: number }} file - The file from {@link openOutputs}
+ * @param {string} text - The new content
+ */
+function writeOutput(file, text) {
+  const opened = fstatSync(file.fd);
+  if (opened.isFile()) {
+    ftruncateSync(file.fd);
+  }
+  writeFileSync(file.fd, text);
+  const named = statSync(file.path, { throwIfNoEntry: false });
+  if (opened.isFile() && (named?.ino !== opened.ino || named?.dev !== opened.dev)) {
+    process.stderr.write(`[safer-exec] Warning: ${file.path} was replaced during the run and is not the report\n`);
+  }
+}
+
+/**
+ * Writes the denial report to the file that was asked for, or else lists it on
+ * stderr. The file is written for a report that cannot tell, too, so that a
+ * reader never takes an old or a missing file for "nothing was refused".
+ *
+ * @param {object} result - The run's result
+ * @param {{ path: string, fd: number }} [file] - The file of --denials-output-file
+ * @param {boolean} [print] - Whether to list the entries when there is no file
+ */
+function writeDenials(result, file, print) {
+  if (!result.denialReport) {
+    return;
+  }
+  const { denials, denialReport } = result;
+  if (file) {
+    writeOutput(file, JSON.stringify({ ...denialReport, denials }, null, 2) + '\n');
+    return;
+  }
+  if (!print) {
+    return;
+  }
+  if (denialReport.coverage !== 'logged') {
+    process.stderr.write(`[safer-exec] Refusals: ${denialReport.coverage} coverage. ${denialReport.note ?? ''}\n`);
+  }
+  for (const d of denials ?? []) {
+    const target = d.path ?? (d.port ? `${d.host}:${d.port}` : d.host) ?? '';
+    const by = d.process ? ` (${d.process}, pid ${d.pid})` : '';
+    process.stderr.write(`[safer-exec] Refused: ${d.operation} ${target}${by}${d.count > 1 ? ` x${d.count}` : ''}\n`);
   }
 }
 

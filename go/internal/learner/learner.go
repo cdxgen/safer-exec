@@ -118,6 +118,9 @@ func (l *Learner) learnWithStrace(cfg config.ExecConfig, stracePath, cmd string,
 	straceArgs = append(straceArgs, args...)
 
 	c := exec.Command(stracePath, straceArgs...)
+	if cfg.InheritStdin {
+		c.Stdin = os.Stdin
+	}
 	c.Env = env
 	if workDir != "" {
 		c.Dir = workDir
@@ -216,6 +219,9 @@ func (l *Learner) learnBasic(cfg config.ExecConfig, cmd string, args, env []stri
 
 	// Run the command
 	c := exec.Command(cmd, args...)
+	if cfg.InheritStdin {
+		c.Stdin = os.Stdin
+	}
 	c.Env = env
 	if workDir != "" {
 		c.Dir = workDir

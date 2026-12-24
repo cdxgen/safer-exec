@@ -257,13 +257,10 @@ func TestRun_ReadFile(t *testing.T) {
 }
 
 func TestRun_ReadMultipleFiles(t *testing.T) {
-	cfg := config.ExecConfig{
-		Cmd:  "sh",
-		Args: []string{"-c", "cat /etc/hosts /etc/protocols | wc -l"},
-	}
-	out := captureRun(t, cfg)
-	if strings.TrimSpace(out) == "0" || strings.TrimSpace(out) == "" {
-		t.Error("should read multiple files")
+	files := []string{"/etc/hosts", "/etc/protocols"}
+	want := contentOf(t, files...)
+	if out := captureRun(t, config.ExecConfig{Cmd: "cat", Args: files}); out != want {
+		t.Errorf("got %d bytes, want the %d of both files", len(out), len(want))
 	}
 }
 
@@ -434,7 +431,7 @@ func TestReadConfig_Valid(t *testing.T) {
 	w.WriteString(input)
 	w.Close()
 
-	cfg, err := readConfig()
+	cfg, err := readConfig(os.Stdin)
 	os.Stdin = oldStdin
 
 	if err != nil {
@@ -457,7 +454,7 @@ func TestReadConfig_MissingCmd(t *testing.T) {
 	w.WriteString(input)
 	w.Close()
 
-	_, err := readConfig()
+	_, err := readConfig(os.Stdin)
 	os.Stdin = oldStdin
 
 	if err == nil {
@@ -474,7 +471,7 @@ func TestReadConfig_InvalidJSON(t *testing.T) {
 	w.WriteString(input)
 	w.Close()
 
-	_, err := readConfig()
+	_, err := readConfig(os.Stdin)
 	os.Stdin = oldStdin
 
 	if err == nil {
@@ -913,6 +910,31 @@ func TestSeatbeltFollowsLinks(t *testing.T) {
 	}
 	if err := run(t, config.ExecConfig{BlockExec: []string{"named"}, Env: map[string]string{"PATH": in("progs") + ":/bin"}}, script); err == nil {
 		t.Error("a blocked name ran from a directory in PATH")
+	}
+}
+
+func TestRun_BlockedNameOutsideOfPath(t *testing.T) {
+	home := resolvePath(t.TempDir())
+	tool := filepath.Join(home, ".nvm/versions/node/v24.0.0/bin/hypothetical-tool")
+	if err := os.MkdirAll(filepath.Dir(tool), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho ran\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("NVM_DIR", "")
+	t.Setenv("PATH", "/usr/bin:/bin")
+	for name, blocked := range map[string]bool{"hypothetical-tool": true, "no-such-tool": false} {
+		_, stdout, stderr := runEngine(t, config.ExecConfig{
+			Cmd: "/bin/sh", Args: []string{"-c", tool}, ReadPaths: []string{home}, BlockExec: []string{name}, AllowHidden: true,
+		})
+		if ran := strings.Contains(stdout, "ran"); ran == blocked {
+			t.Errorf("%s: ran is %v (stderr %q)", name, ran, stderr)
+		}
+		if warned := strings.Contains(stderr, "no program"); warned == blocked {
+			t.Errorf("%s: warned is %v (stderr %q)", name, warned, stderr)
+		}
 	}
 }
 

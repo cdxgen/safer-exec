@@ -46,7 +46,14 @@ type linkFollower struct {
 // newLinkFollower returns the follower for the grants of cfg. Links may have been
 // planted in its writable grants and in the plantable directories.
 func newLinkFollower(cfg config.ExecConfig, plantable ...string) *linkFollower {
-	f := &linkFollower{granted: slices.Clone(systemWritePaths), plantable: plantable}
+	read, write := systemGrants(cfg)
+	if cfg.NoDefaultTmp {
+		// Any other run can have written there.
+		plantable = slices.Concat(plantable, systemWritePaths)
+		// The temporary folders of others on macOS lie here, and are no grant now.
+		read = slices.DeleteFunc(slices.Clone(read), func(path string) bool { return path == "/private/var" })
+	}
+	f := &linkFollower{granted: slices.Clone(write), plantable: plantable}
 	for _, p := range cfg.WritePaths {
 		if p != "" {
 			p = absolutePath(p)
@@ -67,9 +74,21 @@ func newLinkFollower(cfg config.ExecConfig, plantable ...string) *linkFollower {
 		}
 		return out
 	}
-	f.writable = append(roots(cfg.WritePaths), systemWritePaths...)
-	f.readable = slices.Concat(roots(append([]string{cfg.WorkingDir}, cfg.ReadPaths...)), f.writable, systemReadPaths)
+	f.writable = append(roots(cfg.WritePaths), write...)
+	f.readable = slices.Concat(roots(append([]string{cfg.WorkingDir}, cfg.ReadPaths...)), f.writable, read)
 	return f
+}
+
+// systemGrants returns the paths that the run gets without asking: those
+// that can be read and those that can be written. noDefaultTmp leaves out the
+// temporary directory.
+func systemGrants(cfg config.ExecConfig) (read, write []string) {
+	if !cfg.NoDefaultTmp {
+		return systemReadPaths, systemWritePaths
+	}
+	temporary := func(path string) bool { return path == "/tmp" || path == "/private/tmp" }
+	return slices.DeleteFunc(slices.Clone(systemReadPaths), temporary),
+		slices.DeleteFunc(slices.Clone(systemWritePaths), temporary)
 }
 
 // followGrant resolves a path grant, and reports whether that led through a link

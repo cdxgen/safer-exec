@@ -66,6 +66,14 @@ type LockFileSpec struct {
 // ExecConfig is the canonical JSON structure the Go binary reads from stdin.
 // The Node.js wrapper populates this after DNS resolution and path expansion.
 type ExecConfig struct {
+	// ReportDenials asks for a DenialReport of the run.
+	ReportDenials bool `json:"reportDenials,omitempty"`
+
+	// InheritStdin gives the command the engine's stdin. The engine sets it
+	// when the config came through --config-fd; a value in the config is
+	// ignored.
+	InheritStdin bool `json:"inheritStdin,omitempty"`
+
 	// Cmd is the command to execute (e.g., "npm", "pip", "java").
 	Cmd string `json:"cmd"`
 
@@ -363,6 +371,12 @@ type ExecConfig struct {
 	// already deny-by-default for any path not granted via WritePaths, so the
 	// flag is informational there.
 	DenyPersistenceWrites bool `json:"denyPersistenceWrites,omitempty"`
+
+	// NoDefaultTmp drops the read and write grant that every run has for the
+	// temporary directories on macOS and OpenBSD. On macOS the command gets a
+	// private TMPDIR instead, unless its TMPDIR lies in a write path. Linux
+	// and Windows have no such grant.
+	NoDefaultTmp bool `json:"noDefaultTmp,omitempty"`
 
 	// AllowWritableDylibLoad, when true, disables the (otherwise default
 	// under BlockInterpreters) deny on reading .dylib files from writable or
@@ -790,6 +804,43 @@ type CryptoResult struct {
 	Platform string `json:"platform,omitempty"`
 }
 
+// DenialReport answers whether the sandbox refused something.
+type DenialReport struct {
+	// Coverage says what Denials can hold. "logged": the refusals of the
+	// sandbox's rules that the system recorded. "partial": only some kinds of
+	// refusal. "none": refusals are not seen, and an empty list means nothing.
+	Coverage string `json:"coverage"`
+	// Method names where the refusals were read from.
+	Method string `json:"method,omitempty"`
+	// Note says in words what the report leaves out.
+	Note string `json:"note,omitempty"`
+	// Truncated is set when entries were left out for their number.
+	Truncated bool     `json:"truncated,omitempty"`
+	Denials   []Denial `json:"denials"`
+}
+
+// Denial is one refused operation.
+type Denial struct {
+	// Operation is "file-read", "file-write", "process-exec", "process-fork",
+	// "network-connect", "network-bind" or the platform's name for another.
+	Operation string `json:"operation"`
+	// Detail is the platform's own name of the operation, where it has one.
+	Detail string `json:"detail,omitempty"`
+	Path   string `json:"path,omitempty"`
+	Host   string `json:"host,omitempty"`
+	Port   int    `json:"port,omitempty"`
+	// PID and Process name the process that was refused, where known.
+	PID     int    `json:"pid,omitempty"`
+	Process string `json:"process,omitempty"`
+	// Confidence is "reported" for a refusal that the component which made it
+	// reported.
+	Confidence string `json:"confidence"`
+	// Source is "seatbelt", "egress-proxy" or "mxc".
+	Source string `json:"source"`
+	// Count is how often it happened.
+	Count int `json:"count"`
+}
+
 // AuditEntry represents a single sandbox violation or event.
 type AuditEntry struct {
 	// Type is the event type: "file-read", "file-write", "network-connect",
@@ -918,6 +969,7 @@ type PolicyFile struct {
 	// Hardening controls (mirror of the ExecConfig fields)
 	BlockInterpreters      bool `json:"blockInterpreters,omitempty"`
 	DenyPersistenceWrites  bool `json:"denyPersistenceWrites,omitempty"`
+	NoDefaultTmp           bool `json:"noDefaultTmp,omitempty"`
 	AllowWritableDylibLoad bool `json:"allowWritableDylibLoad,omitempty"`
 	AllowSecurityServices  bool `json:"allowSecurityServices,omitempty"`
 	BlockJIT               bool `json:"blockJIT,omitempty"`
