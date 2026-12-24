@@ -9,6 +9,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -29,6 +30,8 @@ const (
 	// see that the log works.
 	denialProbeSuffix = "-probe"
 	denialLogAttempts = 4
+	// denialLogLimit is shorter than what the wrapper waits for the report.
+	denialLogLimit = 15 * time.Second
 )
 
 func newDenialTag() string {
@@ -54,12 +57,14 @@ func tagDenials(profile, tag string) string {
 func collectSeatbeltDenials(since time.Time, tag string) {
 	probe := fmt.Sprintf("(version 1)(allow default)(deny file-read-data (literal \"/private/etc/hosts\") (with message %q))", tag+denialProbeSuffix)
 	_ = exec.Command("/usr/bin/sandbox-exec", "-p", probe, "/bin/cat", "/etc/hosts").Run()
+	ctx, cancel := context.WithTimeout(context.Background(), denialLogLimit)
+	defer cancel()
 	for attempt := 0; attempt < denialLogAttempts; attempt++ {
 		if attempt > 0 {
 			time.Sleep(500 * time.Millisecond)
 		}
 		// Only the kernel's reports count: the command can log any text.
-		out, err := exec.Command("/usr/bin/log", "show", "--style", "ndjson",
+		out, err := exec.CommandContext(ctx, "/usr/bin/log", "show", "--style", "ndjson",
 			"--start", since.Add(-time.Second).Format("2006-01-02 15:04:05"),
 			"--predicate", fmt.Sprintf("processID == 0 AND eventMessage CONTAINS %q", tag)).Output()
 		if err != nil {
@@ -78,7 +83,7 @@ func collectSeatbeltDenials(since time.Time, tag string) {
 	setDenialCoverage("none", "seatbelt-log", "The unified log did not show a refusal that the engine caused to test it.")
 }
 
-var seatbeltDenial = regexp.MustCompile(`^(?:(\d+) duplicate reports? for )?Sandbox: (.+?)\((\d+)\) deny\(\d+\) (\S+)(?: (.*))?$`)
+var seatbeltDenial = regexp.MustCompile(`(?s)^(?:(\d+) duplicate reports? for )?Sandbox: (.+?)\((\d+)\) deny\(\d+\) (\S+)(?: (.*))?$`)
 
 // parseSeatbeltDenials reads `log show --style ndjson` output. caughtUp says
 // that the probe's report is in it.
@@ -93,12 +98,14 @@ func parseSeatbeltDenials(out []byte, tag string) (found []config.Denial, caught
 		if json.Unmarshal(scanner.Bytes(), &event) != nil || event.ProcessID == nil || *event.ProcessID != 0 {
 			continue
 		}
-		first, rest, _ := strings.Cut(event.EventMessage, "\n")
-		switch strings.TrimSpace(rest) {
+		// The tag is the last line. A path can hold line breaks of its own.
+		message := strings.TrimSpace(event.EventMessage)
+		last := strings.LastIndexByte(message, '\n')
+		switch message[last+1:] {
 		case tag + denialProbeSuffix:
 			caughtUp = true
 		case tag:
-			if d, ok := seatbeltDenialFromLine(first); ok {
+			if d, ok := seatbeltDenialFromLine(message[:max(last, 0)]); ok {
 				found = append(found, d)
 			}
 		}

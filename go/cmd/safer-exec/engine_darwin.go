@@ -716,17 +716,14 @@ func buildDryRunProfile(cfg config.ExecConfig, cmdPath string) string {
 	// Process operations needed for execution
 	sb.WriteString("(allow process-exec)\n")
 	sb.WriteString("(allow process-fork)\n")
-	sb.WriteString("(allow signal)\n")
 
 	// System-level operations needed for process lifecycle
 	sb.WriteString("(allow sysctl-read)\n")
+	sb.WriteString(processRules)
 	sb.WriteString("(allow mach-lookup)\n")
 	sb.WriteString("(allow mach-register)\n")
 	sb.WriteString("(allow ipc-posix-sem)\n")
 	sb.WriteString("(allow ipc-posix-shm)\n")
-	sb.WriteString("(allow process-info-dirtycontrol)\n")
-	sb.WriteString("(allow process-info-pidinfo)\n")
-	sb.WriteString("(allow process-info-listpids)\n")
 
 	// Trace all operations for audit
 	sb.WriteString("(trace file-read*)\n")

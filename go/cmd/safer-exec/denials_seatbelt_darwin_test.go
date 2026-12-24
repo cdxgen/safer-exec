@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -25,6 +26,7 @@ func TestParseSeatbeltDenials(t *testing.T) {
 	}
 	out := line(0, "Sandbox: node(12) deny(1) file-write-create /private/tmp/a b\ntag") +
 		line(0, "3 duplicate reports for Sandbox: Code Helper(13) deny(1) network-outbound remote:*:443\ntag") +
+		line(0, "Sandbox: node(12) deny(1) file-write-create /private/tmp/new\nline\ntag") +
 		line(0, "Sandbox: cat(14) deny(1) file-read-data /private/etc/hosts\nother-run") +
 		// Text that a process logged itself is not a report.
 		line(99, "Sandbox: x(1) deny(1) file-read-data /forged\ntag") +
@@ -33,8 +35,9 @@ func TestParseSeatbeltDenials(t *testing.T) {
 	want := []config.Denial{
 		{Operation: "file-write", Detail: "file-write-create", Path: "/private/tmp/a b", PID: 12, Process: "node", Confidence: "reported", Source: "seatbelt", Count: 1},
 		{Operation: "network-connect", Detail: "network-outbound", Host: "*", Port: 443, PID: 13, Process: "Code Helper", Confidence: "reported", Source: "seatbelt", Count: 3},
+		{Operation: "file-write", Detail: "file-write-create", Path: "/private/tmp/new\nline", PID: 12, Process: "node", Confidence: "reported", Source: "seatbelt", Count: 1},
 	}
-	if !caughtUp || len(found) != 2 || found[0] != want[0] || found[1] != want[1] {
+	if !caughtUp || !slices.Equal(found, want) {
 		t.Errorf("caughtUp %v, found %+v", caughtUp, found)
 	}
 }

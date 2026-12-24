@@ -47,6 +47,12 @@ type linkFollower struct {
 // planted in its writable grants and in the plantable directories.
 func newLinkFollower(cfg config.ExecConfig, plantable ...string) *linkFollower {
 	read, write := systemGrants(cfg)
+	if cfg.NoDefaultTmp {
+		// Any other run can have written there.
+		plantable = slices.Concat(plantable, systemWritePaths)
+		// The temporary folders of others on macOS lie here, and are no grant now.
+		read = slices.DeleteFunc(slices.Clone(read), func(path string) bool { return path == "/private/var" })
+	}
 	f := &linkFollower{granted: slices.Clone(write), plantable: plantable}
 	for _, p := range cfg.WritePaths {
 		if p != "" {

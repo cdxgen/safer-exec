@@ -114,6 +114,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const __packageRoot = dirname(__dirname); // npm/src/index.js -> npm/ -> package root
 
+/** How much longer than the command the engine may take to end. */
+const GRACE_MS = 2000;
+/** The same when it reads the refusals of the run from the log of macOS. */
+const REPORT_GRACE_MS = 20_000;
+
 // Registry of built-in policies
 const POLICIES = {
   npm: npmPolicy,
@@ -2807,7 +2812,7 @@ export class SaferExec extends EventEmitter {
     const options = {
       binaryPath,
       // A timeout of 0 means none.
-      timeout: effectiveTimeout && effectiveTimeout + 2000,
+      timeout: effectiveTimeout && effectiveTimeout + (config.reportDenials ? REPORT_GRACE_MS : GRACE_MS),
       enableAudit: this._enableAudit || this._traceLibraries || this._traceHTTPURLs || this._traceCrypto,
       suppressLibLoadStderr: this._suppressLibLoadStderr,
       onAudit: (entry) => this.emit('audit', entry),
@@ -2855,7 +2860,7 @@ export class SaferExec extends EventEmitter {
     const options = {
       binaryPath,
       // A timeout of 0 means none.
-      timeout: effectiveTimeout && effectiveTimeout + 2000,
+      timeout: effectiveTimeout && effectiveTimeout + (config.reportDenials ? REPORT_GRACE_MS : GRACE_MS),
       enableAudit: this._enableAudit || this._traceLibraries || this._traceHTTPURLs || this._traceCrypto,
       stdout: pipeOptions.stdout !== undefined ? pipeOptions.stdout : process.stdout,
       stderr: pipeOptions.stderr !== undefined ? pipeOptions.stderr : process.stderr,

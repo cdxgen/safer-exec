@@ -66,9 +66,13 @@ func TestRun_OtherProcessesAreOutOfReach(t *testing.T) {
 	if want := "other-args=1 other-signal=1 child-args=1 child-signal=1"; err != nil || !strings.Contains(string(out), want) {
 		t.Fatalf("without the sandbox: %q, %v", out, err)
 	}
-	_, stdout, stderr := runEngine(t, config.ExecConfig{Cmd: probe, Args: []string{pid}, ReadPaths: []string{dir}})
-	if want := "other-args=0 other-signal=0 child-args=1 child-signal=1"; !strings.Contains(stdout, want) {
-		t.Errorf("got %q (stderr %q), want %q", stdout, stderr, want)
+	for _, dryRun := range []bool{false, true} {
+		_, stdout, stderr := runEngine(t, config.ExecConfig{
+			Cmd: probe, Args: []string{pid}, ReadPaths: []string{dir}, EnableDryRun: dryRun,
+		})
+		if want := "other-args=0 other-signal=0 child-args=1 child-signal=1"; !strings.Contains(stdout, want) {
+			t.Errorf("dry run %v: got %q (stderr %q), want %q", dryRun, stdout, stderr, want)
+		}
 	}
 }
 

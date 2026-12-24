@@ -390,8 +390,9 @@ function darwinView(input, fs) {
   const follow = linkFollower(fs, input, {
     platform,
     links: DARWIN_SYSTEM_LINKS,
-    readable: DARWIN_SYSTEM_READ_PATHS,
-    writable: input.noDefaultTmp ? [] : ['/private/tmp'],
+    readable: DARWIN_SYSTEM_READ_PATHS.filter((path) => !(input.noDefaultTmp && path === '/private/var')),
+    // Without the grant, earlier runs can still have planted links there.
+    ...(input.noDefaultTmp ? { plantable: ['/private/tmp'] } : { writable: ['/private/tmp'] }),
   });
   // The profile holds each grant as given and, where it is followed, resolved.
   const grantRoots = (grants, options) => uniq(grants.map(norm).flatMap((p) => (p ? [p, follow(p, options)] : [])));

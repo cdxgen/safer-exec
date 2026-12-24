@@ -5,7 +5,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { platform, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -85,5 +85,19 @@ describe('reportDenials', () => {
     const report = JSON.parse(readFileSync(out, 'utf-8'));
     assert.equal(report.coverage, platform() === 'darwin' ? 'logged' : 'none', report.note);
     assert.equal(report.denials === null, report.coverage === 'none');
+  });
+
+  it('does not follow a link that the command puts in place of the report', { skip }, (t) => {
+    const dir = folder(t);
+    const work = join(dir, 'work');
+    const outside = join(dir, 'outside');
+    mkdirSync(work);
+    writeFileSync(outside, 'kept');
+    const out = join(work, 'denials.json');
+    const run = spawnSync(process.execPath,
+      [cli, '-w', work, `--denials-output-file=${out}`, '--', '/bin/sh', '-c', '/bin/rm -f "$1"; /bin/ln -s "$2" "$1"', 'sh', out, outside],
+      { encoding: 'utf-8' });
+    assert.equal(readFileSync(outside, 'utf-8'), 'kept');
+    assert.match(run.stderr, /was replaced during the run/);
   });
 });

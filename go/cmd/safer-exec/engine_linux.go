@@ -3156,6 +3156,9 @@ func applyLandlockNetwork(cfg config.ExecConfig) error {
 	var handledAccess uint64 = 0
 
 	bindPorts, bindWildcard := getBindPortsAndWildcard(cfg.AllowListen)
+	if bindWildcard && !slices.Contains(cfg.AllowListen, "*") {
+		warnf("allowListen without a port lets the command listen on every port, and Linux cannot limit the address; name the ports to limit it")
+	}
 	// The loopback interface of a network namespace of its own reaches nobody else.
 	ownLoopback := cfg.DisableNetwork && cfg.AllowLoopback && !reducedIsolation
 	restrictBind := !bindWildcard && !ownLoopback

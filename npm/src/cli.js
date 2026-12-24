@@ -28,7 +28,7 @@
 import { parseArgs } from 'node:util';
 import { SaferExec } from './index.js';
 import { runPipe, resolveBinaryPath } from './runner.js';
-import { writeFileSync, readFileSync, appendFileSync } from 'node:fs';
+import { fstatSync, ftruncateSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -1313,11 +1313,13 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
   // Build the SaferExec instance
   const { exec } = buildExec(values, cmd, args);
 
+  const outputs = openOutputs(values);
+
   // If audit-output-file is requested, set up a real-time event listener to append audit entries to the file
-  if (values['audit-output-file']) {
+  if (outputs['audit-output-file']) {
     exec.on('audit', (entry) => {
       try {
-        appendFileSync(values['audit-output-file'], JSON.stringify(entry) + '\n');
+        writeFileSync(outputs['audit-output-file'].fd, JSON.stringify(entry) + '\n');
       } catch (err) {
         process.stderr.write(`[safer-exec] Warning: failed to write audit entry to file: ${err.message}\n`);
       }
@@ -1346,9 +1348,9 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
         const libLoads = result.auditLog
           .filter((e) => e.type === 'lib-load')
           .map((e) => e.target);
-        writeFileSync(values['trace-output-file'], JSON.stringify(libLoads, null, 2));
+        writeOutput(outputs['trace-output-file'], JSON.stringify(libLoads, null, 2));
       }
-      writeDenials(result, values['denials-output-file'], false);
+      writeDenials(result, outputs['denials-output-file'], false);
       process.stdout.write(JSON.stringify(result, null, 2) + '\n');
       process.exit(result.exitCode);
     }
@@ -1361,7 +1363,7 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
       const libLoads = result.auditLog
         .filter((e) => e.type === 'lib-load')
         .map((e) => e.target);
-      writeFileSync(values['trace-output-file'], JSON.stringify(libLoads, null, 2));
+      writeOutput(outputs['trace-output-file'], JSON.stringify(libLoads, null, 2));
       process.stderr.write(
         `[safer-exec] Trace libraries output written to ${values['trace-output-file']}\n`
       );
@@ -1369,7 +1371,7 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
 
     // Output learned policy to file if requested
     if (values.learn && values['learn-output'] && result.learnedPolicy) {
-      writeFileSync(values['learn-output'], JSON.stringify(result.learnedPolicy, null, 2));
+      writeOutput(outputs['learn-output'], JSON.stringify(result.learnedPolicy, null, 2));
       process.stderr.write(
         `[safer-exec] Learned policy written to ${values['learn-output']}\n`
       );
@@ -1398,7 +1400,7 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
       }
     }
 
-    writeDenials(result, values['denials-output-file'], true);
+    writeDenials(result, outputs['denials-output-file'], true);
 
     // Output dry-run report
     if (result.dryRun) {
@@ -1427,13 +1429,47 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
   }
 }
 
+/** The options that name a file to write once the command runs or has ended. */
+const OUTPUT_OPTIONS = ['audit-output-file', 'denials-output-file', 'learn-output', 'trace-output-file'];
+
+/**
+ * Opens the files that the run writes, before the command starts. A command that
+ * can write to their directory could put a link in their place, and this process
+ * would follow it out of the sandbox.
+ *
+ * @param {object} values - The parsed options
+ * @returns {Record<string, { path: string, fd: number }>} The open files by option
+ */
+function openOutputs(values) {
+  const wanted = OUTPUT_OPTIONS.filter((name) => values[name] && (name !== 'learn-output' || values.learn));
+  return Object.fromEntries(wanted.map((name) => [name, { path: values[name], fd: openSync(values[name], 'a') }]));
+}
+
+/**
+ * Replaces the content of an open output file.
+ *
+ * @param {{ path: string, fd: number }} file - The file from {@link openOutputs}
+ * @param {string} text - The new content
+ */
+function writeOutput(file, text) {
+  const opened = fstatSync(file.fd);
+  if (opened.isFile()) {
+    ftruncateSync(file.fd);
+  }
+  writeFileSync(file.fd, text);
+  const named = statSync(file.path, { throwIfNoEntry: false });
+  if (opened.isFile() && (named?.ino !== opened.ino || named?.dev !== opened.dev)) {
+    process.stderr.write(`[safer-exec] Warning: ${file.path} was replaced during the run and is not the report\n`);
+  }
+}
+
 /**
  * Writes the denial report to the file that was asked for, or else lists it on
  * stderr. The file is written for a report that cannot tell, too, so that a
  * reader never takes an old or a missing file for "nothing was refused".
  *
  * @param {object} result - The run's result
- * @param {string} [file] - The --denials-output-file value
+ * @param {{ path: string, fd: number }} [file] - The file of --denials-output-file
  * @param {boolean} [print] - Whether to list the entries when there is no file
  */
 function writeDenials(result, file, print) {
@@ -1442,7 +1478,7 @@ function writeDenials(result, file, print) {
   }
   const { denials, denialReport } = result;
   if (file) {
-    writeFileSync(file, JSON.stringify({ ...denialReport, denials }, null, 2) + '\n');
+    writeOutput(file, JSON.stringify({ ...denialReport, denials }, null, 2) + '\n');
     return;
   }
   if (!print) {

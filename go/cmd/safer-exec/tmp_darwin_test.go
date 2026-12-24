@@ -78,3 +78,28 @@ func TestNoDefaultTmpProfile(t *testing.T) {
 		}
 	}
 }
+
+// An earlier run may have planted a link in the temporary folder, also when this
+// run has no grant for it.
+func TestNoDefaultTmpDoesNotFollowPlantedLinks(t *testing.T) {
+	planted, err := os.MkdirTemp("/private/tmp", "safer-exec-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(planted)
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.Mkdir(secret, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secret, "key"), []byte("content-of-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(planted, "data")); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(planted, "data", "key")
+	_, stdout, _ := runEngine(t, config.ExecConfig{Cmd: "/bin/cat", Args: []string{key}, ReadPaths: []string{key}, NoDefaultTmp: true})
+	if strings.Contains(stdout, "content-of-key") {
+		t.Error("the link was followed")
+	}
+}

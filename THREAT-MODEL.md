@@ -522,12 +522,11 @@ privileged caches.
 A new network namespace is created when `disableNetwork` is true. This prevents the sandboxed process from observing host network interfaces, listening sockets, or network connection state, and it severs outbound connectivity entirely: `allowHosts` / `allowPorts` apply only while the host network namespace is shared, and only `allowLoopback` can bring up loopback inside the new namespace. The command may then listen and connect on every port of that interface, which nothing outside the sandbox can reach.
 
 **Network Port Listening Restriction:**
-By default, the sandboxed process is prevented from listening on any network port (including local loopback `lo`) on macOS, Linux and Windows. Listening or binding to specific IP addresses or ports must be explicitly permitted using `allowListen` / `--allow-listen`.
+By default, the sandboxed process is prevented from listening on any network port (including local loopback `lo`) on macOS, Linux and Windows. Listening or binding to specific IP addresses or ports must be explicitly permitted using `allowListen` / `--allow-listen`. The exception is `disableNetwork` with `allowLoopback` in full isolation on Linux, where the loopback interface is the sandbox's own. Linux cannot limit the address: an entry with a port opens that port on every address, and an entry that is only an address opens every port, with a warning.
 
 **macOS escape paths:**
 
 1. Fork child processes that read files (allowed, children inherit the Seatbelt profile).
-2. Read environment variables from parent processes (allowed through system.sb).
 
 ### 3.12 Submount Read-Only Bypass
 
