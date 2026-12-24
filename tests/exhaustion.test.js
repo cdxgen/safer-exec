@@ -58,6 +58,7 @@ function assertExhaustionResult(result, context = '') {
   // 0: completed without hitting limit (valid if fallback is used)
   // 1: Python MemoryError / general error
   // 2: Perl out of memory / generic sh failure
+  // 12: Perl out of memory on OpenBSD (ENOMEM)
   // 124: timeout command killed it
   // 127: command not found (e.g. perl/python missing)
   // 134: SIGABRT (process aborted due to alloc failure)
@@ -66,7 +67,7 @@ function assertExhaustionResult(result, context = '') {
   // 143: SIGTERM
   // 152: SIGXCPU (the CPU time limit on macOS)
   // 255: Wrapper error / fallback failure
-  const validCodes = [0, 1, 2, 124, 127, 134, 137, 139, 143, 152, 255];
+  const validCodes = [0, 1, 2, 12, 124, 127, 134, 137, 139, 143, 152, 255];
   const isValid = validCodes.includes(result.exitCode) || result.timedOut;
 
   strict.ok(

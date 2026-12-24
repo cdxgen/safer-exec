@@ -575,7 +575,9 @@ describe('configuration', { skip: skipSandbox }, () => {
     strict.ok(!JSON.stringify([result.auditLog, result.messages]).includes('audit-canary-token'));
   });
 
-  it('shows granted settings files in the filesystem view', () => {
+  const unmodeled = !['linux', 'darwin', 'win32'].includes(process.platform)
+    && 'the filesystem view is not modeled on this platform';
+  it('shows granted settings files in the filesystem view', { skip: unmodeled }, () => {
     const file = write(join(home, '.npmrc'));
     if (existsSync(file)) {
       strict.ok(sandbox('npm').isPathVisible(file));
