@@ -1,0 +1,23 @@
+go/cmd/safer-exec/cgroup_linux.go
+  s_9788a004718a02::t_ce767448cc1d32 221-247,274-280,285,287-292,298-300,302-303
+go/cmd/safer-exec/engine_linux.go
+  s_9788a004718a02::t_8085e6c274699b 173-176,202-204,355,1016-1019,1045,1060,1450,1695,3898-3905
+go/cmd/safer-exec/limits_linux_test.go
+  s_9788a004718a02::t_7bb140cc100f6d 12,67,147-323
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1f6a3ed2574455c951b49ead65a873d2d7c6a1f4",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
