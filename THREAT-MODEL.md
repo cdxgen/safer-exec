@@ -697,7 +697,7 @@ From the first ClientHello the proxy also records what the client offered: the `
 
 In reduced isolation `/proc` is the host's. The only grant is the command's own `/proc/self/maps`, which tells it the addresses in its own process. It is not a grant of `/proc/self`, which would add the connection tables of the whole network namespace (`/proc/<pid>/net`) and the host's mount table. Landlock cannot express "each process its own entry", so programs that the command starts get nothing.
 
-**Residual risk:** `--read-path=/proc` in reduced isolation shows the host's `/proc` as far as the user may read it; the domain rule still protects the memory and environment of processes outside the sandbox. A process of the sandbox can read the others of the same sandbox. Where the kernel has no Landlock, or cannot enforce the file rules, `/proc` is as readable as everything else.
+**Residual risk:** `/proc/<pid>/net` belongs to the network namespace, not to the process. Without `disableNetwork` that namespace is the host's, and a kernel that shows these files in a `subset=pid` mount (Linux 7.2 does not) lets the command list the host's sockets, connections and neighbours. `disableNetwork` leaves it a namespace of its own. `--read-path=/proc` in reduced isolation shows the host's `/proc` as far as the user may read it; the domain rule still protects the memory and environment of processes outside the sandbox. A process of the sandbox can read the others of the same sandbox. Where the kernel has no Landlock, or cannot enforce the file rules, `/proc` is as readable as everything else.
 
 ---
 
