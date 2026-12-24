@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -63,18 +66,87 @@ func captureRun(t *testing.T, cfg config.ExecConfig) string {
 	return stdout
 }
 
-func cgroupAvailable() bool {
-	path, _ := setupCgroupV2(config.ExecConfig{MaxMemoryMB: 1})
-	if path != "" {
-		cleanupCgroup(path)
-		return true
+// joinCgroup is setupCgroupV2 for the test's own process, which goes back to
+// where it was when the test ends.
+func joinCgroup(t *testing.T, cfg config.ExecConfig) (string, error) {
+	t.Helper()
+	before, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		t.Skip("no cgroups")
 	}
-	return false
+	path, err := setupCgroupV2(cfg)
+	if path != "" {
+		t.Cleanup(func() {
+			_, own, _ := strings.Cut(string(before), "0::")
+			own, _, _ = strings.Cut(own, "\n")
+			procs := filepath.Join(cgroupV2Root, own, "cgroup.procs")
+			if err := os.WriteFile(procs, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+				t.Logf("cannot leave the cgroup: %v", err)
+			}
+			cleanupCgroup(path)
+		})
+	}
+	return path, err
+}
+
+// TestSetupCgroupV1 checks that the limits hold for the whole process on a host
+// with cgroup v1.
+func TestSetupCgroupV1(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(cgroupV2Root, "memory", "cgroup.procs")); err != nil {
+		t.Skip("cgroup v1 not available")
+	}
+	if os.Getuid() != 0 {
+		t.Skip("requires root")
+	}
+	v2, dirs, err := setupCgroup(config.ExecConfig{MaxMemoryMB: 64, MaxCPUCores: 0.5, MaxProcesses: 200, Strict: true})
+	if err != nil || v2 != "" || len(dirs) != 3 {
+		t.Fatalf("cgroups = %q, %q, %v", v2, dirs, err)
+	}
+	defer func() {
+		for _, dir := range dirs {
+			if err := os.WriteFile(filepath.Join(filepath.Dir(dir), "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+				t.Errorf("cannot leave the cgroup: %v", err)
+			}
+		}
+		for _, dir := range dirs {
+			if err := os.Remove(dir); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	for i, want := range []map[string]string{
+		{"memory.limit_in_bytes": "67108864"},
+		{"cpu.cfs_quota_us": "50000", "cpu.cfs_period_us": "100000"},
+		{"pids.max": "200"},
+	} {
+		for file, value := range want {
+			if data, err := os.ReadFile(filepath.Join(dirs[i], file)); strings.TrimSpace(string(data)) != value {
+				t.Errorf("%s = %q, %v, want %s", file, data, err, value)
+			}
+		}
+		threads, _ := os.ReadDir("/proc/self/task")
+		tasks, _ := os.ReadFile(filepath.Join(dirs[i], "tasks"))
+		for _, thread := range threads {
+			if !slices.Contains(strings.Fields(string(tasks)), thread.Name()) {
+				t.Errorf("thread %s is not in %s", thread.Name(), dirs[i])
+			}
+		}
+	}
+	out, err := exec.Command("/bin/sh", "-c", "x=$(head -c 200000000 /dev/zero | tr '\\0' x); echo survived").CombinedOutput()
+	if err == nil && strings.Contains(string(out), "survived") {
+		t.Error("a child used more memory than the limit")
+	}
+}
+
+func cgroupAvailable(t *testing.T) bool {
+	t.Helper()
+	path, _ := joinCgroup(t, config.ExecConfig{MaxProcesses: 10000})
+	return path != ""
 }
 
 // --- Resource limits ---
 func TestSetupCgroupV2_Memory(t *testing.T) {
-	path, err := setupCgroupV2(config.ExecConfig{MaxMemoryMB: 256})
+	path, err := joinCgroup(t, config.ExecConfig{MaxMemoryMB: 256})
 	if err != nil || path == "" {
 		t.Skip("cgroup v2 not available")
 	}
@@ -89,7 +161,7 @@ func TestSetupCgroupV2_Memory(t *testing.T) {
 	}
 }
 func TestSetupCgroupV2_CPU(t *testing.T) {
-	path, err := setupCgroupV2(config.ExecConfig{MaxCPUCores: 0.5})
+	path, err := joinCgroup(t, config.ExecConfig{MaxCPUCores: 0.5})
 	if err != nil || path == "" {
 		t.Skip("cgroup v2 not available")
 	}
@@ -104,7 +176,7 @@ func TestSetupCgroupV2_CPU(t *testing.T) {
 	}
 }
 func TestSetupCgroupV2_PIDs(t *testing.T) {
-	path, err := setupCgroupV2(config.ExecConfig{MaxProcesses: 10})
+	path, err := joinCgroup(t, config.ExecConfig{MaxProcesses: 10})
 	if err != nil || path == "" {
 		t.Skip("cgroup v2 not available")
 	}
@@ -119,7 +191,7 @@ func TestSetupCgroupV2_PIDs(t *testing.T) {
 	}
 }
 func TestSetupCgroupV2_NoLimits(t *testing.T) {
-	path, _ := setupCgroupV2(config.ExecConfig{})
+	path, _ := joinCgroup(t, config.ExecConfig{})
 	if path != "" {
 		t.Errorf("should be empty")
 	}
@@ -227,27 +299,40 @@ func TestRun_NetworkCallDisabled(t *testing.T) {
 }
 
 func TestRun_ProcessLimit(t *testing.T) {
-	if !cgroupAvailable() {
+	if !cgroupAvailable(t) {
 		t.Skip("cgroup v2 not available, skipping test")
 	}
 	captureRun(t, config.ExecConfig{Cmd: "sh", Args: []string{"-c", "for i in $(seq 1 30); do echo $i & done; wait; echo done"}, MaxProcesses: 20, ReadPaths: baseReadPaths()})
 }
 
 func TestRun_MemoryLimit(t *testing.T) {
-	if !cgroupAvailable() {
+	if _, err := os.Stat(filepath.Join(cgroupV2Root, "cgroup.controllers")); err != nil {
 		t.Skip("cgroup v2 not available, skipping test")
 	}
-	stdout, _, _ := runSandbox(t, config.ExecConfig{
-		Cmd: "python3", Args: []string{"-c", "a=[]\nwhile True: a.append([0]*100000)"},
-		MaxMemoryMB: 32, ReadPaths: baseReadPaths(),
-	})
-	if strings.TrimSpace(stdout) == "" {
-		t.Log("OOM killed (expected)")
+	// The size is bounded, for the hosts where the limit cannot be applied.
+	use := func(megabytes int) (stdout, stderr string) {
+		stdout, stderr, _ = runSandbox(t, config.ExecConfig{
+			Cmd: "python3", Args: []string{"-c", fmt.Sprintf("a=[bytearray(b'x')*1000000 for _ in range(%d)]\nprint('used', len(a), 'MB')", megabytes)},
+			MaxMemoryMB: 32, ReadPaths: baseReadPaths(),
+		})
+		return stdout, stderr
+	}
+	stdout, stderr := use(200)
+	for _, warning := range []string{"memory.max", "memory.swap.max", "cgroup"} {
+		if strings.Contains(stderr, warning) {
+			t.Skip("the memory limit cannot be applied here")
+		}
+	}
+	if strings.Contains(stdout, "used") {
+		t.Errorf("the command was not stopped at its limit: %q", stdout)
+	}
+	if stdout, stderr := use(2); !strings.Contains(stdout, "used") {
+		t.Errorf("a command within the limit did not run: %q, %q", stdout, stderr)
 	}
 }
 
 func TestRun_ForkBomb(t *testing.T) {
-	if !cgroupAvailable() {
+	if !cgroupAvailable(t) {
 		t.Skip("cgroup v2 not available, skipping test")
 	}
 	runSandbox(t, config.ExecConfig{Cmd: "sh", Args: []string{"-c", ":(){ :|:& };:"}, MaxProcesses: 50, ReadPaths: baseReadPaths()})
@@ -553,7 +638,7 @@ func TestApplyLandlockFilesystem_WithReadPaths(t *testing.T) {
 
 // TestSetupCgroupV2_IO verifies the IO limit fields are written to io.max.
 func TestSetupCgroupV2_IO(t *testing.T) {
-	path, err := setupCgroupV2(config.ExecConfig{MaxReadIOPS: 100, MaxWriteBps: 1048576})
+	path, err := joinCgroup(t, config.ExecConfig{MaxReadIOPS: 100, MaxWriteBps: 1048576})
 	if err != nil || path == "" {
 		t.Skip("cgroup v2 not available")
 	}
@@ -571,7 +656,7 @@ func TestSetupCgroupV2_IO(t *testing.T) {
 
 // TestSetupCgroupV2_NoIO verifies io.max is not written when no IO limits set.
 func TestSetupCgroupV2_NoIO(t *testing.T) {
-	path, err := setupCgroupV2(config.ExecConfig{MaxMemoryMB: 1, MaxReadIOPS: 0, MaxWriteBps: 0})
+	path, err := joinCgroup(t, config.ExecConfig{MaxMemoryMB: 1, MaxReadIOPS: 0, MaxWriteBps: 0})
 	if err != nil || path == "" {
 		t.Skip("cgroup v2 not available")
 	}

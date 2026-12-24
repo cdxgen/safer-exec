@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -1977,7 +1978,9 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 	if noLimits && !cgroupMonitor {
 		return "", nil
 	}
-	if _, err := os.Stat(cgroupV2Root); err != nil {
+	// On a host with cgroup v1 this directory is an ordinary tmpfs, in which the
+	// files below could be created without limiting anything.
+	if _, err := os.Stat(filepath.Join(cgroupV2Root, "cgroup.controllers")); err != nil {
 		return "", nil
 	}
 
@@ -2020,7 +2023,17 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 	}
 
 	procsPath := filepath.Join(cgroupPath, "cgroup.procs")
-	_ = os.WriteFile(procsPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644)
+	if err := os.WriteFile(procsPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644); err != nil {
+		cleanupCgroup(cgroupPath)
+		if noLimits {
+			return "", nil
+		}
+		if cfg.Strict {
+			return "", fmt.Errorf("cannot join the cgroup: %w", err)
+		}
+		warnf("cannot join the cgroup (%v), skipping resource limits", err)
+		return "", nil
+	}
 
 	if cfg.MaxCPUCores > 0 {
 		period := 100000
@@ -2051,6 +2064,14 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 		}
 		if wio == 0 {
 			wio = -1
+		// Swap is not part of memory.max. The file is missing where the kernel
+		// has no swap accounting.
+		swapMax := filepath.Join(cgroupPath, "memory.swap.max")
+		if _, err := os.Stat(swapMax); err == nil {
+			if err := os.WriteFile(swapMax, []byte("0\n"), 0o644); err != nil {
+				warnf("failed to set memory.swap.max, so the command can use swap beyond its memory limit: %v", err)
+			}
+		}
 		}
 		if rbps == 0 {
 			rbps = -1
@@ -2136,71 +2157,94 @@ func setupCgroupV1(cfg config.ExecConfig) ([]string, error) {
 		name = fmt.Sprintf("safer-exec-%d", pid)
 	}
 	var cleanupPaths []string
+	var failures []error
+	write := func(dir, file, value string) {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(value+"\n"), 0o644); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	create := func(controller string) (string, bool) {
+		dir := filepath.Join(cgroupV2Root, controller, name)
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			failures = append(failures, err)
+			return "", false
+		}
+		cleanupPaths = append(cleanupPaths, dir)
+		return dir, true
+	}
 
 	if cfg.MaxMemoryMB > 0 {
-		memPath := filepath.Join("/sys/fs/cgroup/memory", name)
-		if err := os.Mkdir(memPath, 0755); err == nil {
-			cleanupPaths = append(cleanupPaths, memPath)
-			memBytes := cfg.MaxMemoryMB * 1024 * 1024
-			os.WriteFile(filepath.Join(memPath, "memory.limit_in_bytes"), []byte(fmt.Sprintf("%d\n", memBytes)), 0644)
-			os.WriteFile(filepath.Join(memPath, "tasks"), []byte(pidStr+"\n"), 0644)
+		if dir, ok := create("memory"); ok {
+			limit := strconv.Itoa(cfg.MaxMemoryMB * 1024 * 1024)
+			write(dir, "memory.limit_in_bytes", limit)
+			// Memory and swap together. It cannot be below the limit above, and
+			// the file is missing without swap accounting.
+			if _, err := os.Stat(filepath.Join(dir, "memory.memsw.limit_in_bytes")); err == nil {
+				write(dir, "memory.memsw.limit_in_bytes", limit)
+			}
+			write(dir, "cgroup.procs", pidStr)
 		}
 	}
 
 	if cfg.MaxCPUCores > 0 {
-		cpuPath := filepath.Join("/sys/fs/cgroup/cpu", name)
-		if err := os.Mkdir(cpuPath, 0755); err == nil {
-			cleanupPaths = append(cleanupPaths, cpuPath)
+		if dir, ok := create("cpu"); ok {
 			period := 100000
-			quota := int(cfg.MaxCPUCores * float64(period))
-			os.WriteFile(filepath.Join(cpuPath, "cpu.cfs_quota_us"), []byte(fmt.Sprintf("%d\n", quota)), 0644)
-			os.WriteFile(filepath.Join(cpuPath, "cpu.cfs_period_us"), []byte(fmt.Sprintf("%d\n", period)), 0644)
-			os.WriteFile(filepath.Join(cpuPath, "tasks"), []byte(pidStr+"\n"), 0644)
+			write(dir, "cpu.cfs_period_us", strconv.Itoa(period))
+			write(dir, "cpu.cfs_quota_us", strconv.Itoa(int(cfg.MaxCPUCores*float64(period))))
+			write(dir, "cgroup.procs", pidStr)
 		}
 	}
 
 	if cfg.MaxProcesses > 0 {
-		pidsPath := filepath.Join("/sys/fs/cgroup/pids", name)
-		if err := os.Mkdir(pidsPath, 0755); err == nil {
-			cleanupPaths = append(cleanupPaths, pidsPath)
-			os.WriteFile(filepath.Join(pidsPath, "pids.max"), []byte(fmt.Sprintf("%d\n", cfg.MaxProcesses)), 0644)
-			os.WriteFile(filepath.Join(pidsPath, "tasks"), []byte(pidStr+"\n"), 0644)
+		if dir, ok := create("pids"); ok {
+			write(dir, "pids.max", strconv.Itoa(cfg.MaxProcesses))
+			write(dir, "cgroup.procs", pidStr)
 		}
 	}
 
 	if cfg.MaxReadBps > 0 || cfg.MaxWriteBps > 0 || cfg.MaxReadIOPS > 0 || cfg.MaxWriteIOPS > 0 {
-		blkioPath := filepath.Join("/sys/fs/cgroup/blkio", name)
-		if err := os.Mkdir(blkioPath, 0755); err == nil {
-			cleanupPaths = append(cleanupPaths, blkioPath)
+		if blkioPath, ok := create("blkio"); ok {
 			// Throttle the devices actually backing the write paths rather
 			// than a hardcoded 8:0 (see ioLimitDevices).
 			devices := ioLimitDevices(cfg)
+			throttle := func(file string, value int64) {
+				if err := writeBlkioThrottle(blkioPath, file, devices, value); err != nil {
+					failures = append(failures, err)
+				}
+			}
 			if cfg.MaxReadBps > 0 {
-				writeBlkioThrottle(blkioPath, "blkio.throttle.read_bps_device", devices, cfg.MaxReadBps)
+				throttle("blkio.throttle.read_bps_device", cfg.MaxReadBps)
 			}
 			if cfg.MaxWriteBps > 0 {
-				writeBlkioThrottle(blkioPath, "blkio.throttle.write_bps_device", devices, cfg.MaxWriteBps)
+				throttle("blkio.throttle.write_bps_device", cfg.MaxWriteBps)
 			}
 			if cfg.MaxReadIOPS > 0 {
-				writeBlkioThrottle(blkioPath, "blkio.throttle.read_iops_device", devices, int64(cfg.MaxReadIOPS))
+				throttle("blkio.throttle.read_iops_device", int64(cfg.MaxReadIOPS))
 			}
 			if cfg.MaxWriteIOPS > 0 {
-				writeBlkioThrottle(blkioPath, "blkio.throttle.write_iops_device", devices, int64(cfg.MaxWriteIOPS))
+				throttle("blkio.throttle.write_iops_device", int64(cfg.MaxWriteIOPS))
 			}
-			os.WriteFile(filepath.Join(blkioPath, "tasks"), []byte(pidStr+"\n"), 0644)
+			write(blkioPath, "cgroup.procs", pidStr)
 		}
 	}
 
+	if err := errors.Join(failures...); err != nil {
+		if cfg.Strict {
+			cleanupCgroupV1(cleanupPaths)
+			return nil, fmt.Errorf("cgroup v1: %w", err)
+		}
+		warnf("some resource limits are not applied: %s", strings.ReplaceAll(err.Error(), "\n", "; "))
+	}
 	return cleanupPaths, nil
 }
 
 // writeBlkioThrottle writes one cgroup v1 blkio throttle line per device.
-func writeBlkioThrottle(blkioPath, file string, devices []string, value int64) {
+func writeBlkioThrottle(blkioPath, file string, devices []string, value int64) error {
 	var lines string
 	for _, dev := range devices {
 		lines += fmt.Sprintf("%s %d\n", dev, value)
 	}
-	os.WriteFile(filepath.Join(blkioPath, file), []byte(lines), 0644)
+	return os.WriteFile(filepath.Join(blkioPath, file), []byte(lines), 0o644)
 }
 
 func setupCgroup(cfg config.ExecConfig) (string, []string, error) {
