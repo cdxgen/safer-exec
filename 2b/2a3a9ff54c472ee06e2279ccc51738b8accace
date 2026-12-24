@@ -1,0 +1,52 @@
+go/internal/httptrace/follow_linux_test.go
+  s_9788a004718a02::t_2a84fad09bfe25 6,8-10,15,186-249
+docs/crypto-tracing.md
+  s_9788a004718a02::t_6dd05414ec54c9 30,32,38-42
+  s_9788a004718a02::t_b3a4829c9dbc7d 43
+go/internal/httptrace/httptrace.go
+  s_9788a004718a02::t_28f6a43d6d3c60 87-88,104-107
+USE-CASES.md
+  s_9788a004718a02::t_6dd05414ec54c9 351
+go/internal/httptrace/symbols_test.go
+  s_9788a004718a02::t_fc55cfd61b279c 1-99
+go/cmd/safer-exec/engine_linux.go
+  s_9788a004718a02::t_28f6a43d6d3c60 591
+tests/httptrace.test.js
+  s_9788a004718a02::t_923240b26d9e51 1628-1670
+  s_9788a004718a02::t_7849d42df4dd96 1625-1627
+go/internal/httptrace/follow_linux.go
+  s_9788a004718a02::t_38b224fdaf0aad 7-8,11-14,18,33-40,47-48,50-52,59,64,78-81,85,96,115-123,127-199
+  s_9788a004718a02::t_bb11f04a691484 200
+go/internal/httptrace/write_linux_test.go
+  s_9788a004718a02::t_67edf8094939e0 6,14,111-115,117-123,125-152
+  s_9788a004718a02::t_6dbaa450473cf9 1-5,7-13,15-110,116,124,153-155
+go/internal/httptrace/bpf/ssl_trace.c
+  s_9788a004718a02::t_dfc3bd97ba68e8 332-397,400-401,404-409,412-416,420,423-428,431-439,444-447,449-464,466-471,474-496,501-502
+  s_9788a004718a02::t_713de60791b2e9 190-238,244-249,252-253,257-261
+  s_9788a004718a02::t_38b224fdaf0aad 239-243
+go/internal/httptrace/symbols.go
+  s_9788a004718a02::t_0af9ca7c2ed19f 1-152
+go/internal/httptrace/handshake_linux_test.go
+  s_9788a004718a02::t_d09248757dabd8 308-334
+go/internal/httptrace/httptrace_linux.go
+  s_9788a004718a02::t_dfc3bd97ba68e8 61-64,245,247,249-250,252-260,263,372-381
+  s_9788a004718a02::t_28f6a43d6d3c60 123-128,157,171,194,197-198,351-355,357,359-360,364-365,396-399,404,462-466
+  s_9788a004718a02::t_0af9ca7c2ed19f 199,273-274,276-281,290,370-371,382,400,402,406,408-412,414-426
+  s_9788a004718a02::t_3ac06686f64713 383,405
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2b2a3a9ff54c472ee06e2279ccc51738b8accace",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
