@@ -17,6 +17,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"os/exec"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -31,9 +33,10 @@ import (
 	"github.com/cdxgen/safer-exec/go/internal/config"
 )
 
+// OpenBSD has no RLIMIT_AS. Its memory allocations count towards RLIMIT_DATA.
 const (
-	rlimitAS    = 2 // RLIMIT_AS
-	rlimitNPROC = 6 // RLIMIT_NPROC
+	rlimitDATA  = 2 // RLIMIT_DATA
+	rlimitNPROC = 7 // RLIMIT_NPROC
 )
 
 // unveil is a wrapper around the unveil(2) system call.
@@ -163,13 +166,22 @@ func setResourceLimitsOpenBSD(cfg config.ExecConfig) error {
 	if cfg.MaxMemoryMB > 0 {
 		bytes := uint64(cfg.MaxMemoryMB * 1024 * 1024)
 		limit := syscall.Rlimit{Cur: bytes, Max: bytes}
-		if err := syscall.Setrlimit(rlimitAS, &limit); err != nil {
-			return fmt.Errorf("RLIMIT_AS: %w", err)
+		if err := syscall.Setrlimit(rlimitDATA, &limit); err != nil {
+			return fmt.Errorf("RLIMIT_DATA: %w", err)
 		}
 	}
 	if cfg.MaxProcesses > 0 {
-		limit := syscall.Rlimit{Cur: uint64(cfg.MaxProcesses + 10), Max: uint64(cfg.MaxProcesses + 10)}
-		_ = syscall.Setrlimit(rlimitNPROC, &limit)
+		// The kernel compares the limit with all processes of the user.
+		own, err := exec.Command("/bin/ps", "-U", strconv.Itoa(os.Getuid()), "-o", "pid=").Output()
+		if err == nil {
+			count := uint64(bytes.Count(own, []byte("\n")) + cfg.MaxProcesses + 10)
+			err = syscall.Setrlimit(rlimitNPROC, &syscall.Rlimit{Cur: count, Max: count})
+		}
+		if err != nil && cfg.Strict {
+			return fmt.Errorf("RLIMIT_NPROC: %w", err)
+		} else if err != nil {
+			warnf("could not apply process limit (RLIMIT_NPROC): %v", err)
+		}
 	}
 	return nil
 }

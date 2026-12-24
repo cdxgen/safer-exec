@@ -12,7 +12,7 @@ The promise set is built from `stdio rpath wpath cpath fattr flock dpath tty get
 
 ## Quotas
 
-`RLIMIT_AS` caps memory when `maxMemory` is set. The process limit uses `RLIMIT_NPROC` at `maxProcesses + 10`, the slack acknowledging that pledge's `proc` promise lets children exist. CPU time is deliberately not applied (the diagnostics matrix reports `cpu_limit: false`), and there are no I/O controls, since OpenBSD offers no cgroup equivalent here.
+`RLIMIT_DATA` caps the memory of each process when `maxMemory` is set. `RLIMIT_NPROC` counts all processes of the user, so the process limit is set to the number that exist when the run starts, plus `maxProcesses`, plus 10. CPU time is deliberately not applied (the diagnostics matrix reports `cpu_limit: false`), and there are no I/O controls, since OpenBSD offers no cgroup equivalent here.
 
 ## Feature honesty
 
