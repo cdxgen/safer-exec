@@ -242,4 +242,4 @@ const result = await saferExec("npm", ["install"], {
 - Structured output markers (`FSDIFF:`, `LEARNED:`) are parsed from stdout by the runner
 - Audit entries are JSON lines on stderr
 - Exit code 124 means timeout
-- Exit codes 132, 137, 153 are treated as successful OOM kills on macOS
+- A command ended by a signal exits with 128 plus the signal number; 137 (SIGKILL) usually means the memory limit, which `result.messages` then names

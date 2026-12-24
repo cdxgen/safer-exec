@@ -55,7 +55,7 @@ The macOS line is the one analysts most often get wrong: Seatbelt has no destina
 
 | Capability | macOS | Linux | Windows |
 | --- | --- | --- | --- |
-| Memory limit | `RLIMIT_AS` | cgroup `memory.max` | Job committed-memory limit, workload killed with exit 137 on breach |
+| Memory limit | `RLIMIT_AS` | cgroup `memory.max`, command killed (exit 137) on breach | Job committed-memory limit, workload killed with exit 137 on breach |
 | CPU limit | `RLIMIT_CPU` | cgroup `cpu.max` | Job CPU rate hard cap |
 | Process count | `RLIMIT_NPROC` | cgroup `pids.max` | Job active-process limit |
 | I/O rate limits | no | cgroup `io.max` on the real backing devices | no |

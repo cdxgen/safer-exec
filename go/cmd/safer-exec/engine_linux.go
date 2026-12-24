@@ -192,6 +192,9 @@ func run(cfg config.ExecConfig) error {
 	if cfg.EnableLearn {
 		return runLearn(cfg)
 	}
+	if err := prepareLimits(cfg); err != nil {
+		return err
+	}
 	// Handle dry-run mode
 	if cfg.EnableDryRun {
 		return runDryRun(cfg)
@@ -992,7 +995,7 @@ func runDryRun(cfg config.ExecConfig) error {
 	} else {
 		cmd = exec.Command(selfPath, "--init-dryrun")
 	}
-	cmd.Env = append(config.BuildEnv(cfg.Env), "SAFER_EXEC_CONFIG="+string(cfgJSON))
+	cmd.Env = append(config.BuildEnv(cfg.Env), "SAFER_EXEC_CONFIG="+string(cfgJSON), envCgroupParent+"="+cgroupParent)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -1030,6 +1033,11 @@ func runDryRun(cfg config.ExecConfig) error {
 	var events []config.DryRunEvent
 	if straceFile != "" {
 		events = parseStraceDryRunEvents(straceFile)
+		// The child writes the resource limits before it runs the command.
+		ownCgroup := sandboxCgroupParent() + "/safer-exec-"
+		events = slices.DeleteFunc(events, func(ev config.DryRunEvent) bool {
+			return strings.HasPrefix(ev.Path, ownCgroup)
+		})
 	}
 	result := buildDryRunResult(events, cfg.Cmd, cfg.Args)
 	data, _ := json.Marshal(result)
@@ -1989,8 +1997,7 @@ func rawExecve(path string, argv, envp []string) error {
 }
 
 func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
-	noLimits := cfg.MaxCPUCores == 0 && cfg.MaxMemoryMB == 0 && cfg.MaxProcesses == 0 &&
-		cfg.MaxReadIOPS == 0 && cfg.MaxWriteIOPS == 0 && cfg.MaxReadBps == 0 && cfg.MaxWriteBps == 0
+	noLimits := len(limitControllers(cfg)) == 0
 	// An audited run gets a cgroup without limits too, so the engine can
 	// sample its aggregate CPU and IO for timing channels (cgroupWatch).
 	if noLimits && !cgroupMonitor {
@@ -2002,22 +2009,11 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 		return "", nil
 	}
 
-	// Unprivileged users cannot create cgroups in the root /sys/fs/cgroup.
-	// We must find our current cgroup path from /proc/self/cgroup and create
-	// a sub-cgroup there, where systemd may have delegated write permissions.
-	currentCgroup := ""
-	if data, err := os.ReadFile("/proc/self/cgroup"); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
-			if strings.HasPrefix(line, "0::") {
-				currentCgroup = strings.TrimPrefix(line, "0::")
-				break
-			}
-		}
-	}
-
-	baseDir := cgroupV2Root
-	if currentCgroup != "" && currentCgroup != "/" {
-		baseDir = filepath.Join(cgroupV2Root, currentCgroup)
+	// Unprivileged users cannot create cgroups in the root /sys/fs/cgroup, only
+	// where systemd has delegated a cgroup to them (see prepareLimits).
+	baseDir := sandboxCgroupParent()
+	if baseDir == "" {
+		baseDir = cgroupV2Root
 	}
 
 	name := cgroupName
@@ -2031,8 +2027,7 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 			// Monitoring only: nothing to warn about, nothing enforced.
 			return "", nil
 		}
-		// If we still don't have permission (e.g. systemd delegation is disabled),
-		// gracefully skip cgroup limits instead of failing the sandbox.
+		// Without permission, skip the limits instead of failing the sandbox.
 		if cfg.Strict {
 			return "", fmt.Errorf("cgroup v2 not available: %w", err)
 		}
@@ -2040,8 +2035,7 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 		return "", nil
 	}
 
-	procsPath := filepath.Join(cgroupPath, "cgroup.procs")
-	if err := os.WriteFile(procsPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644); err != nil {
+	if err := writeCgroupFile(cgroupPath, "cgroup.procs", strconv.Itoa(os.Getpid())); err != nil {
 		cleanupCgroup(cgroupPath)
 		if noLimits {
 			return "", nil
@@ -2053,57 +2047,52 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 		return "", nil
 	}
 
-	if cfg.MaxCPUCores > 0 {
-		period := 100000
-		maxUS := int(cfg.MaxCPUCores * float64(period))
-		cpuMax := fmt.Sprintf("%d %d", maxUS, period)
-		if err := os.WriteFile(filepath.Join(cgroupPath, "cpu.max"), []byte(cpuMax+"\n"), 0o644); err != nil {
-			warnf("failed to set cpu.max: %v", err)
+	var failures []error
+	limit := func(file, value string) {
+		if err := writeCgroupFile(cgroupPath, file, value); err != nil {
+			failures = append(failures, fmt.Errorf("failed to set %s: %w", file, err))
 		}
 	}
+	if cfg.MaxCPUCores > 0 {
+		period := 100000
+		limit("cpu.max", fmt.Sprintf("%d %d", int(cfg.MaxCPUCores*float64(period)), period))
+	}
 	if cfg.MaxMemoryMB > 0 {
-		memBytes := cfg.MaxMemoryMB * 1024 * 1024
-		if err := os.WriteFile(filepath.Join(cgroupPath, "memory.max"), []byte(fmt.Sprintf("%d\n", memBytes)), 0o644); err != nil {
-			warnf("failed to set memory.max: %v", err)
-		}
-		// Swap is not part of memory.max. The file is missing where the kernel
-		// has no swap accounting.
-		swapMax := filepath.Join(cgroupPath, "memory.swap.max")
-		if _, err := os.Stat(swapMax); err == nil {
-			if err := os.WriteFile(swapMax, []byte("0\n"), 0o644); err != nil {
-				warnf("failed to set memory.swap.max, so the command can use swap beyond its memory limit: %v", err)
-			}
+		limit("memory.max", strconv.Itoa(cfg.MaxMemoryMB*1024*1024))
+		// Swap is not part of memory.max: without this the command could use swap
+		// beyond its limit. The file is missing where the kernel has no swap
+		// accounting.
+		if _, err := os.Stat(filepath.Join(cgroupPath, "memory.swap.max")); err == nil {
+			limit("memory.swap.max", "0")
 		}
 	}
 	if cfg.MaxProcesses > 0 {
-		if err := os.WriteFile(filepath.Join(cgroupPath, "pids.max"), []byte(fmt.Sprintf("%d\n", cfg.MaxProcesses)), 0o644); err != nil {
-			warnf("failed to set pids.max: %v", err)
-		}
+		limit("pids.max", strconv.Itoa(cfg.MaxProcesses))
 	}
 	if cfg.MaxReadIOPS > 0 || cfg.MaxWriteIOPS > 0 || cfg.MaxReadBps > 0 || cfg.MaxWriteBps > 0 {
-		rio := cfg.MaxReadIOPS
-		wio := cfg.MaxWriteIOPS
-		rbps := cfg.MaxReadBps
-		wbps := cfg.MaxWriteBps
-		if rio == 0 {
-			rio = -1
-		}
-		if wio == 0 {
-			wio = -1
-		}
-		if rbps == 0 {
-			rbps = -1
-		}
-		if wbps == 0 {
-			wbps = -1
-		}
 		var ioMax string
+		for _, l := range []struct {
+			key   string
+			value int64
+		}{
+			{"rbps", cfg.MaxReadBps}, {"wbps", cfg.MaxWriteBps},
+			{"riops", int64(cfg.MaxReadIOPS)}, {"wiops", int64(cfg.MaxWriteIOPS)},
+		} {
+			if l.value > 0 {
+				ioMax += fmt.Sprintf(" %s=%d", l.key, l.value)
+			}
+		}
+		// The kernel accepts one device per write.
 		for _, dev := range ioLimitDevices(cfg) {
-			ioMax += fmt.Sprintf("%s rbps=%d wbps=%d riops=%d wiops=%d\n", dev, rbps, wbps, rio, wio)
+			limit("io.max", dev+ioMax)
 		}
-		if err := os.WriteFile(filepath.Join(cgroupPath, "io.max"), []byte(ioMax), 0o644); err != nil {
-			warnf("failed to set io.max: %v", err)
-		}
+	}
+	if len(failures) > 0 && cfg.Strict {
+		// This process is still in the cgroup, so the outer engine removes it.
+		return "", errors.Join(failures...)
+	}
+	for _, err := range failures {
+		warnf("%v", err)
 	}
 	return cgroupPath, nil
 }
@@ -2130,7 +2119,7 @@ func ioLimitDevices(cfg config.ExecConfig) []string {
 		if err := syscall.Stat(path, &st); err != nil {
 			continue
 		}
-		dev := fmt.Sprintf("%d:%d", unixMajor(st.Dev), unixMinor(st.Dev))
+		dev := wholeDisk(fmt.Sprintf("%d:%d", unixMajor(st.Dev), unixMinor(st.Dev)))
 		if dev == "0:0" || seen[dev] {
 			continue
 		}
@@ -2141,6 +2130,22 @@ func ioLimitDevices(cfg config.ExecConfig) []string {
 		devices = append(devices, "8:0")
 	}
 	return devices
+}
+
+// wholeDisk returns the disk that holds a partition, and any other device
+// unchanged. The kernel refuses I/O limits for partitions.
+func wholeDisk(dev string) string {
+	sysfs, err := filepath.EvalSymlinks(filepath.Join("/sys/dev/block", dev))
+	if err != nil {
+		return dev
+	}
+	if _, err := os.Stat(filepath.Join(sysfs, "partition")); err != nil {
+		return dev
+	}
+	if disk, err := os.ReadFile(filepath.Join(filepath.Dir(sysfs), "dev")); err == nil {
+		return strings.TrimSpace(string(disk))
+	}
+	return dev
 }
 
 // unixMajor/unixMinor decode a Linux expanded-encoded dev_t into its
@@ -2159,11 +2164,14 @@ func setupCgroupV2(cfg config.ExecConfig) (string, error) {
 }
 
 func setupCgroupV1(cfg config.ExecConfig) ([]string, error) {
-	if cfg.MaxCPUCores == 0 && cfg.MaxMemoryMB == 0 && cfg.MaxProcesses == 0 &&
-		cfg.MaxReadIOPS == 0 && cfg.MaxWriteIOPS == 0 && cfg.MaxReadBps == 0 && cfg.MaxWriteBps == 0 {
+	if len(limitControllers(cfg)) == 0 {
 		return nil, nil
 	}
 	if _, err := os.Stat("/sys/fs/cgroup/memory"); err != nil {
+		if cfg.Strict {
+			return nil, errors.New("resource limits cannot be applied: no cgroups at " + cgroupV2Root)
+		}
+		warnf("no cgroups at %s, skipping resource limits", cgroupV2Root)
 		return nil, nil
 	}
 
@@ -2272,6 +2280,9 @@ func setupCgroup(cfg config.ExecConfig) (string, []string, error) {
 	}
 	if cgroupV2Path != "" {
 		return cgroupV2Path, nil, nil
+	}
+	if _, err := os.Stat(filepath.Join(cgroupV2Root, "cgroup.controllers")); err == nil {
+		return "", nil, nil // cgroup v2 host: the reason has been reported
 	}
 	v1Paths, err := setupCgroupV1(cfg)
 	if err != nil {
