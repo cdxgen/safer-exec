@@ -769,7 +769,7 @@ safer-exec runs in one of two modes on Linux, chosen automatically at startup:
 | **Full** (default)     | ✓ bind-mount + pivot_root | ✓             | ✓ (if `--disable-network`) | ✓       | ✓        | ✓             |
 | **Reduced** (fallback) | ✗                         | ✗             | ✗                          | ✓       | ✓        | ✓             |
 
-Full mode requires the ability to create unprivileged user namespaces (`unshare -U`). Reduced mode is used automatically when this is unavailable, and a warning is printed to stderr:
+Full mode requires the ability to create unprivileged user namespaces (`unshare -U`). Reduced mode is used automatically when this is unavailable or the engine cannot be executed in the new namespaces, and a warning is printed to stderr:
 
 ```
 safer-exec: warning: user namespaces unavailable — running with reduced isolation (seccomp + landlock only; no filesystem, PID, or network namespace isolation). Install the safer-exec AppArmor profile for full isolation.
