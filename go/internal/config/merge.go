@@ -4,8 +4,12 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
+	"slices"
 	"sort"
+	"strconv"
+	"strings"
 )
 
 // MergePolicies merges two PolicyFile values according to the canonical
@@ -528,4 +532,51 @@ func mergeCryptoOps(a, b []CryptoOperation) []CryptoOperation {
 		result = []CryptoOperation{}
 	}
 	return result
+}
+
+// AddProxyTargets allows the targets a recording egress proxy forwarded, given
+// as "host:port", and reports whether it allowed any. Host-local addresses are
+// left out.
+//
+// Without allPorts the ports are left out when the policy works without them:
+// it lists none, and the targets use 80 and 443, which are allowed by default.
+// Linux needs that, as it lets a command connect to its allowed ports directly,
+// past the proxy that checks the hosts.
+func AddProxyTargets(policy *PolicyFile, targets []string, allPorts bool) bool {
+	var ports []int
+	named := allPorts || len(policy.AllowPorts) > 0
+	for _, target := range targets {
+		host, number, err := net.SplitHostPort(target)
+		port, portErr := strconv.Atoi(number)
+		if err != nil || portErr != nil || host == "" || port <= 0 || port > 65535 {
+			continue
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
+				continue
+			}
+			policy.AllowIPs = append(policy.AllowIPs, ip.String())
+		} else {
+			host = strings.ToLower(strings.TrimSuffix(host, "."))
+			if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+				continue
+			}
+			policy.AllowHosts = append(policy.AllowHosts, host)
+		}
+		ports = append(ports, port)
+		named = named || (port != 80 && port != 443)
+	}
+	if len(ports) == 0 {
+		return false
+	}
+	if named {
+		policy.AllowPorts = append(policy.AllowPorts, ports...)
+	}
+	slices.Sort(policy.AllowHosts)
+	policy.AllowHosts = slices.Compact(policy.AllowHosts)
+	slices.Sort(policy.AllowIPs)
+	policy.AllowIPs = slices.Compact(policy.AllowIPs)
+	slices.Sort(policy.AllowPorts)
+	policy.AllowPorts = slices.Compact(policy.AllowPorts)
+	return true
 }

@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -401,6 +402,18 @@ func runValidateProfile(cfg config.ExecConfig) error {
 
 // runLearn runs the command in learning mode with Seatbelt trace rules.
 func runLearn(cfg config.ExecConfig) error {
+	proxy, err := startLearningProxy(cfg)
+	if err != nil {
+		return err
+	}
+	env := maps.Clone(cfg.Env)
+	if proxy != nil {
+		defer proxy.Close()
+		withProxy := config.ExecConfig{Env: env}
+		proxy.injectEnv(&withProxy)
+		env = withProxy.Env
+	}
+
 	// Create a trace log file
 	traceFile, err := os.CreateTemp("", "safer-exec-trace-*.log")
 	if err != nil {
@@ -442,7 +455,7 @@ func runLearn(cfg config.ExecConfig) error {
 	cmd := exec.Command("sandbox-exec", fullArgs...)
 
 	// Set environment securely using filtered environment
-	cmd.Env = config.BuildEnv(cfg.Env)
+	cmd.Env = config.BuildEnv(env)
 
 	if cfg.WorkingDir != "" {
 		cmd.Dir = cfg.WorkingDir
@@ -464,6 +477,13 @@ func runLearn(cfg config.ExecConfig) error {
 	// Preserve the hardening/isolation flags this run was configured with so
 	// the learned policy can be re-applied without silently dropping them.
 	policy = config.OverlayExecConfigToPolicy(cfg, policy)
+	if proxy != nil {
+		proxy.flushViolations()
+		config.AddProxyTargets(policy, proxy.connectedTargets(), true)
+		if cfg.TraceCrypto || cfg.CBOMOutputPath != "" {
+			emitCryptoResult(cfg, withProxyCiphers(nil, "darwin", proxy))
+		}
+	}
 
 	// If --policy-file was also given, merge with existing file and write back
 	if cfg.PolicyFilePath != "" {

@@ -858,6 +858,15 @@ func warnTraceGaps(tracer httptrace.Tracer, crypto bool, httpEvents []config.HTT
 func runLearn(cfg config.ExecConfig) error {
 	l := learner.New()
 
+	proxy, err := startLearningProxy(cfg)
+	if err != nil {
+		return err
+	}
+	if proxy != nil {
+		defer proxy.Close()
+		l.UseProxy(proxy.port, proxy.envVars())
+	}
+
 	// Auto-enable HTTP URL tracing if crypto tracing is requested
 	if cfg.TraceCrypto && !cfg.TraceHTTPURLs {
 		cfg.TraceHTTPURLs = true
@@ -906,6 +915,10 @@ func runLearn(cfg config.ExecConfig) error {
 	// The learner already merged (and wrote) the on-disk policy file without
 	// these flags, so write the overlaid result back when merging was active.
 	policy = config.OverlayExecConfigToPolicy(cfg, policy)
+	if proxy != nil {
+		proxy.flushViolations()
+		config.AddProxyTargets(policy, proxy.connectedTargets(), false)
+	}
 
 	// The crypto result comes first: building it completes the entries.
 	var cryptoResult *config.CryptoResult
@@ -914,6 +927,9 @@ func runLearn(cfg config.ExecConfig) error {
 			cryptoResult = buildCryptoResult(httpTracer, httpEntries, cfg.CryptoProbeMode == "operations")
 		}
 		warnTraceGaps(httpTracer, cfg.TraceCrypto, httpEntries)
+	}
+	if proxy != nil && cfg.TraceCrypto {
+		cryptoResult = withProxyCiphers(cryptoResult, "linux", proxy)
 	}
 	addTracedObservations(policy, httpEntries, cryptoResult)
 	if cfg.PolicyFilePath != "" {
@@ -2048,6 +2064,14 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 		if err := os.WriteFile(filepath.Join(cgroupPath, "memory.max"), []byte(fmt.Sprintf("%d\n", memBytes)), 0o644); err != nil {
 			warnf("failed to set memory.max: %v", err)
 		}
+		// Swap is not part of memory.max. The file is missing where the kernel
+		// has no swap accounting.
+		swapMax := filepath.Join(cgroupPath, "memory.swap.max")
+		if _, err := os.Stat(swapMax); err == nil {
+			if err := os.WriteFile(swapMax, []byte("0\n"), 0o644); err != nil {
+				warnf("failed to set memory.swap.max, so the command can use swap beyond its memory limit: %v", err)
+			}
+		}
 	}
 	if cfg.MaxProcesses > 0 {
 		if err := os.WriteFile(filepath.Join(cgroupPath, "pids.max"), []byte(fmt.Sprintf("%d\n", cfg.MaxProcesses)), 0o644); err != nil {
@@ -2064,14 +2088,6 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 		}
 		if wio == 0 {
 			wio = -1
-		// Swap is not part of memory.max. The file is missing where the kernel
-		// has no swap accounting.
-		swapMax := filepath.Join(cgroupPath, "memory.swap.max")
-		if _, err := os.Stat(swapMax); err == nil {
-			if err := os.WriteFile(swapMax, []byte("0\n"), 0o644); err != nil {
-				warnf("failed to set memory.swap.max, so the command can use swap beyond its memory limit: %v", err)
-			}
-		}
 		}
 		if rbps == 0 {
 			rbps = -1

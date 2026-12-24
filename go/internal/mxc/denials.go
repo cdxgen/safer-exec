@@ -424,44 +424,7 @@ func LearnPolicy(in LearnInput) *config.PolicyFile {
 		policy.DisableNetwork = true
 		return policy
 	}
-	hosts := map[string]bool{}
-	ips := map[string]bool{}
-	ports := map[int]bool{}
-	for _, t := range in.ProxyTargets {
-		h, port := splitHostPort(t)
-		if h == "" || port <= 0 || port > 65535 {
-			// The proxy records host:port authorities only.
-			continue
-		}
-		if ip := net.ParseIP(h); ip != nil {
-			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
-				continue
-			}
-			ips[ip.String()] = true
-		} else {
-			h = strings.ToLower(strings.TrimSuffix(h, "."))
-			if h == "localhost" || strings.HasSuffix(h, ".localhost") {
-				continue
-			}
-			hosts[h] = true
-		}
-		if port > 0 {
-			ports[port] = true
-		}
-	}
-	for h := range hosts {
-		policy.AllowHosts = append(policy.AllowHosts, h)
-	}
-	for ip := range ips {
-		policy.AllowIPs = append(policy.AllowIPs, ip)
-	}
-	for port := range ports {
-		policy.AllowPorts = append(policy.AllowPorts, port)
-	}
-	sort.Strings(policy.AllowHosts)
-	sort.Strings(policy.AllowIPs)
-	sort.Ints(policy.AllowPorts)
-	if len(hosts) > 0 || len(ips) > 0 {
+	if config.AddProxyTargets(policy, in.ProxyTargets, true) {
 		// Hostnames are enforced at CONNECT time only through the proxy.
 		policy.ProxyEgress = true
 	}

@@ -240,6 +240,28 @@ func startLearningEgressProxy(cfg config.ExecConfig) (*egressProxy, error) {
 	return p, nil
 }
 
+// startLearningProxy starts the recording proxy for a learning run that asks for
+// an egress proxy. It returns nil when the run goes on without one.
+func startLearningProxy(cfg config.ExecConfig) (*egressProxy, error) {
+	if !cfg.ProxyEgress {
+		return nil, nil
+	}
+	if cfg.DisableNetwork {
+		warnf("proxy egress has no effect in a learning run with the network disabled; the learned policy will not name any host")
+		return nil, nil
+	}
+	p, err := startLearningEgressProxy(cfg)
+	if err != nil {
+		if cfg.Strict {
+			return nil, fmt.Errorf("egress proxy unavailable: %w", err)
+		}
+		warnf("egress proxy unavailable (%v); the learned policy will not name the hosts", err)
+		return nil, nil
+	}
+	infof("egress proxy listening on 127.0.0.1:%d; it records the hosts the command connects to and allows every public one", p.port)
+	return p, nil
+}
+
 // connectedTargets returns the distinct host:port targets the proxy forwarded,
 // sorted.
 func (p *egressProxy) connectedTargets() []string {
