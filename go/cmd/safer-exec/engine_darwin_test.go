@@ -434,7 +434,7 @@ func TestReadConfig_Valid(t *testing.T) {
 	w.WriteString(input)
 	w.Close()
 
-	cfg, err := readConfig()
+	cfg, err := readConfig(os.Stdin)
 	os.Stdin = oldStdin
 
 	if err != nil {
@@ -457,7 +457,7 @@ func TestReadConfig_MissingCmd(t *testing.T) {
 	w.WriteString(input)
 	w.Close()
 
-	_, err := readConfig()
+	_, err := readConfig(os.Stdin)
 	os.Stdin = oldStdin
 
 	if err == nil {
@@ -474,7 +474,7 @@ func TestReadConfig_InvalidJSON(t *testing.T) {
 	w.WriteString(input)
 	w.Close()
 
-	_, err := readConfig()
+	_, err := readConfig(os.Stdin)
 	os.Stdin = oldStdin
 
 	if err == nil {

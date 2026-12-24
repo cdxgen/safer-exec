@@ -8,7 +8,7 @@ Confinement alone hides what happened. safer-exec pairs it with observation: an 
                     +---------------------+
    CLI or API  -->  | Node.js wrapper     |  policies, DNS, JSON config
                     +---------------------+
-                              |  stdin: ExecConfig (one JSON document)
+                              |  stdin, or fd 4: ExecConfig (one JSON document)
                               |  fd 3 : report channel (audit, results, messages)
                               v
                     +---------------------+

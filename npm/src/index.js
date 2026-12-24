@@ -56,6 +56,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { resolveHosts } from './net.js';
 import { stripDangerousEnv } from './env.js';
 import {
@@ -251,6 +252,7 @@ export class SaferExec extends EventEmitter {
    * @param {number[]} [options.allowPorts] - TCP ports to allow (default: [80, 443])
    * @param {boolean} [options.enableDiff] - Enable filesystem mutation diffing
    * @param {boolean} [options.enableLearn] - Enable behavioral auto-profiling (learning mode)
+   * @param {'ignore'|'inherit'|'pipe'} [options.stdin='ignore'] - What the command reads (see {@link stdin})
    * @param {boolean} [options.resolveSymlinks] - Resolve target command symlink in PATH
    * @param {string[]} [options.allowEnvs] - Host environment variables allowed to pass through
    * @param {boolean|string[]} [options.registrySettings] - The registry-settings preset; see registrySettings()
@@ -447,6 +449,7 @@ export class SaferExec extends EventEmitter {
 
     /** @type {boolean} Disconnect from controlling terminal (setsid) */
     this._newSession = options.newSession !== undefined ? options.newSession : true;
+    this.stdin(options.stdin ?? 'ignore');
 
     /** @type {string[]} Create ephemeral writable overlay at paths (Linux only) */
     this._tmpOverlayPaths = Array.isArray(options.tmpOverlayPaths) ? options.tmpOverlayPaths : [];
@@ -1800,6 +1803,37 @@ export class SaferExec extends EventEmitter {
   }
 
   /**
+   * What the command reads from its standard input.
+   *
+   * - `'ignore'` (default): end of file.
+   * - `'inherit'`: this process's standard input. The command gets the
+   *   descriptor itself, so a terminal stays a terminal and can be written to.
+   * - `'pipe'`: what is written to `stdin`, a stream on the promise that
+   *   {@link run} and {@link runPipe} return. End it to give the command end of
+   *   file. What the command no longer reads is discarded once it has exited.
+   *
+   * For a program that runs as long as its input does, use {@link runPipe},
+   * which passes the output on as it arrives, and `timeout(0)`.
+   *
+   * @example
+   * const run = new SaferExec().stdin('pipe').timeout(0)
+   *   .runPipe('engine', [], { stdout: replies });
+   * run.stdin.write('{"id":1}\n');
+   * run.stdin.end();
+   * const { exitCode } = await run;
+   *
+   * @param {'ignore'|'inherit'|'pipe'} mode
+   * @returns {SaferExec} This instance for chaining
+   */
+  stdin(mode) {
+    if (!['ignore', 'inherit', 'pipe'].includes(mode)) {
+      throw new TypeError(`stdin must be 'ignore', 'inherit' or 'pipe', not ${mode}`);
+    }
+    this._stdin = mode === 'ignore' ? undefined : mode;
+    return this;
+  }
+
+  /**
    * Disconnect the sandboxed process from the controlling terminal via setsid().
    * Prevents terminal-based signal injection (SIGHUP, SIGINT).
    * Linux-only. Enabled by default.
@@ -2682,7 +2716,26 @@ export class SaferExec extends EventEmitter {
    *   console.log('Install succeeded');
    * }
    */
-  async run(cmd, args = []) {
+  run(cmd, args = []) {
+    return this._withStdin((stdinStream) => this._run(cmd, args, stdinStream));
+  }
+
+  /**
+   * Calls start, with a stream for the command's input when stdin is 'pipe',
+   * and hangs that stream on the returned promise as `stdin`.
+   */
+  _withStdin(start) {
+    const stream = this._stdin === 'pipe' ? new PassThrough() : undefined;
+    const result = start(stream);
+    if (stream) {
+      // Nothing reads it when the run cannot be started.
+      result.catch(() => stream.resume());
+      result.stdin = stream;
+    }
+    return result;
+  }
+
+  async _run(cmd, args, stdinStream) {
     const { config, binaryPath, effectiveTimeout } = await this._buildConfig(cmd, args);
 
     // Run the Go binary with a slightly longer timeout to let it finish cleanly
@@ -2693,6 +2746,8 @@ export class SaferExec extends EventEmitter {
       enableAudit: this._enableAudit || this._traceLibraries || this._traceHTTPURLs || this._traceCrypto,
       suppressLibLoadStderr: this._suppressLibLoadStderr,
       onAudit: (entry) => this.emit('audit', entry),
+      stdin: this._stdin,
+      stdinStream,
     };
     return runBinary(config, options);
   }
@@ -2725,7 +2780,11 @@ export class SaferExec extends EventEmitter {
    *
    * process.exit(result.exitCode);
    */
-  async runPipe(cmd, args = [], pipeOptions = {}) {
+  runPipe(cmd, args = [], pipeOptions = {}) {
+    return this._withStdin((stdinStream) => this._runPipe(cmd, args, pipeOptions, stdinStream));
+  }
+
+  async _runPipe(cmd, args, pipeOptions, stdinStream) {
     const { config, binaryPath, effectiveTimeout } = await this._buildConfig(cmd, args);
 
     const options = {
@@ -2737,6 +2796,8 @@ export class SaferExec extends EventEmitter {
       stderr: pipeOptions.stderr !== undefined ? pipeOptions.stderr : process.stderr,
       suppressLibLoadStderr: this._suppressLibLoadStderr,
       onAudit: (entry) => this.emit('audit', entry),
+      stdin: this._stdin,
+      stdinStream,
     };
     return runBinaryPipe(config, options);
   }

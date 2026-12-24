@@ -66,6 +66,11 @@ type LockFileSpec struct {
 // ExecConfig is the canonical JSON structure the Go binary reads from stdin.
 // The Node.js wrapper populates this after DNS resolution and path expansion.
 type ExecConfig struct {
+	// InheritStdin gives the command the engine's stdin. The engine sets it
+	// when the config came through --config-fd; a value in the config is
+	// ignored.
+	InheritStdin bool `json:"inheritStdin,omitempty"`
+
 	// Cmd is the command to execute (e.g., "npm", "pip", "java").
 	Cmd string `json:"cmd"`
 

@@ -51,6 +51,9 @@ safer-exec --block-jit -- ./run-untrusted-binary
 # Loader-control vars (DYLD_*, LD_*, NODE_OPTIONS, DEVELOPER_DIR, ...) are stripped unless named here.
 safer-exec --allow-envs=VAR1,VAR2 -- npm install
 
+# Give the command the standard input of safer-exec (default: end of file)
+producer | safer-exec --stdin --timeout=0 -- ./engine | consumer
+
 # Process lifecycle control (Linux only)
 safer-exec --die-with-parent -- npm install
 safer-exec --new-session -- npm install
@@ -486,6 +489,7 @@ All methods return `this` for chaining except `.run()`, `.runPipe()` and the rea
 | `.cryptoProbeMode(mode)`            | Set crypto probe depth: `"tls-only"` (default) or `"operations"` (also counts digest and AES operations)                                                                                                                          |
 | `.setUpDev(enable)`                 | Enabled by default. Pass `false` to disable minimal `/dev` setup inside sandbox. Linux-only.                                                                                                                              |
 | `.dieWithParent()`                  | Enabled by default. End the sandbox with the process that started it. See [process lifetime](#process-lifetime). Pass `false` to disable. |
+| `.stdin(mode)`                      | What the command reads: `'ignore'` (default, end of file), `'inherit'` or `'pipe'`. See [standard input](#standard-input). |
 | `.newSession()`                     | Enabled by default. Disconnect from controlling terminal via setsid(). Linux-only. Pass `false` to disable.                                                                                                               |
 | `.tmpOverlayPaths(...)`             | Create ephemeral writable overlays at paths (overlayfs, Linux only)                                                                                                                                                       |
 | `.bindUseFd(use)`                   | Opt-in. Use fd-based bind mounting for TOCTTOU safety. Linux-only.                                                                                                                                                        |
@@ -595,6 +599,26 @@ interface PipeOptions {
 
 Returns `Promise<Omit<ExecResult, 'stdout' | 'stderr'>>`. stdout and stderr are forwarded raw; audit entries, engine messages and structured results (filesystem diffs, learned policies, profiles) arrive over the report channel described below, and message records are additionally written to the stderr stream in the shape the engine prints without a channel.
 
+### Standard input
+
+By default the command reads end of file. `stdin: 'inherit'` (`--stdin` in the CLI) gives it the standard input of the calling process, and `stdin: 'pipe'` gives it a stream of its own, which is the `stdin` property of the promise that `.run()` and `.runPipe()` return:
+
+```js
+const run = new SaferExec()
+  .stdin("pipe")
+  .timeout(0)
+  .runPipe("engine", ["--ndjson"], { stdout: replies });
+run.stdin.write(JSON.stringify(request) + "\n");
+run.stdin.end();
+const { exitCode } = await run;
+```
+
+Use `.runPipe()` for a program that answers while it runs: it passes the output on as it arrives, while `.run()` collects it until the command has ended. The default timeout of 60 seconds applies, so a long-lived program needs `timeout(0)`. `write()` returns `false` while the command is behind, and `drain` follows when it has caught up. End the stream to give the command end of file. Once the command has exited, what is still written is discarded without an error; the exit code tells what happened. A command that closes its standard input and keeps running holds the writer back until it ends.
+
+With `'inherit'` the command gets the descriptor itself. If that is a terminal, the command can read from it, write to it and change its settings, whatever its output streams are redirected to; if it is a file, the command can read it although no read path covers it. Do not read `process.stdin` in the calling process before the run, or the command misses what Node.js has already buffered.
+
+The config then reaches the engine on a descriptor of its own, so none of the command's input passes through the engine or its report channel. An engine older than this option would read the input as its config, so the wrapper asks the engine first (`safer-exec-rt --features`) and refuses the run when it cannot do it. Standard input is not a policy setting and cannot be turned on by a policy file. On Windows the engine hands the stream to the MXC executor; whether the container receives it has not been tested.
+
 ### Filesystem visibility
 
 A workload can report host paths back to its caller: `lib-load` audit entries, file names in its output, or a symbolic link it leaves in a writable directory. A caller that then reads those paths on the host, for example to hash the libraries a traced program loaded, must not read a file the sandbox hid from the workload. Three read-only methods answer whether the workload could read a host path.
@@ -645,7 +669,7 @@ The check covers which file a path names, not what the file contains or how larg
 
 ## Architecture
 
-The Node.js layer handles policy resolution, DNS lookups, and config serialization. It pipes a JSON `ExecConfig` to the Go binary over stdin. The Go binary reads the config and delegates to a platform-specific engine.
+The Node.js layer handles policy resolution, DNS lookups, and config serialization. It pipes a JSON `ExecConfig` to the Go binary over stdin, or over an extra descriptor (`--config-fd=4`) when [stdin belongs to the command](#standard-input). The Go binary reads the config and delegates to a platform-specific engine.
 
 **macOS path:**
 

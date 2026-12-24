@@ -218,7 +218,8 @@ func run(cfg config.ExecConfig) error {
 		cmd.Dir = cfg.WorkingDir
 	}
 
-	// Connect stdout/stderr to parent
+	// Connect the standard streams to the parent's
+	giveStdin(cmd, cfg)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -497,6 +498,7 @@ func runLearn(cfg config.ExecConfig, signals signalWatch) error {
 		cmd.Dir = cfg.WorkingDir
 	}
 
+	giveStdin(cmd, cfg)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -593,6 +595,7 @@ func runDryRun(cfg config.ExecConfig, signals signalWatch) error {
 	if cfg.WorkingDir != "" {
 		cmd.Dir = cfg.WorkingDir
 	}
+	giveStdin(cmd, cfg)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 

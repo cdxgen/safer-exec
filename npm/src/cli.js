@@ -147,6 +147,7 @@ Options:
       --allow-hidden          Allow access to hidden files and directories (blocked by default)
       --allow-listen=<list>   Comma-separated list of IP addresses or ip:port strings to allow listening on (blocked by default)
       --no-set-up-dev         Disable minimal /dev setup (default: enabled, Linux only)
+      --stdin                 Give the command safer-exec's standard input (default: it reads end of file); add --timeout=0 for a program that runs as long as its input
       --no-die-with-parent    Let the command outlive safer-exec (default: the sandbox is stopped with it)
       --no-new-session        Disable setsid() terminal disconnect (default: enabled, Linux only)
       --bind-use-fd           Enable fd-based bind mounting for TOCTTOU safety (Linux only)
@@ -414,6 +415,9 @@ function parseCliArgs() {
         multiple: true,
       },
       'no-set-up-dev': {
+        type: 'boolean',
+      },
+      stdin: {
         type: 'boolean',
       },
       'no-die-with-parent': {
@@ -696,6 +700,9 @@ function buildExec(values, cmd, args) {
   }
   if (values['no-set-up-dev']) {
     exec.setUpDev(false);
+  }
+  if (values.stdin) {
+    exec.stdin('inherit');
   }
   if (values['no-die-with-parent']) {
     exec.dieWithParent(false);

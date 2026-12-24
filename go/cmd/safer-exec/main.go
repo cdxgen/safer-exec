@@ -35,10 +35,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -132,8 +134,17 @@ func main() {
 		return
 	}
 
-	// Parse configuration from stdin
-	cfg, err := readConfig()
+	// What a caller can ask of this engine. An engine that does not know the
+	// option reads stdin for a config and ends with an error, so a caller can
+	// tell before it sends anything.
+	if len(os.Args) > 1 && os.Args[1] == "--features" {
+		fmt.Println("config-fd")
+		return
+	}
+
+	// The config comes on stdin, or on an inherited descriptor, which leaves
+	// stdin to the command.
+	cfg, err := loadConfig(os.Args[1:])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "safer-exec: invalid config: %v\n", err)
 		os.Exit(1)
@@ -186,12 +197,46 @@ func checkSensitiveEnv(env map[string]string) {
 	}
 }
 
-// readConfig parses the JSON ExecConfig from stdin.
-// It validates required fields and returns a populated config struct.
-func readConfig() (config.ExecConfig, error) {
-	raw, err := io.ReadAll(os.Stdin)
+// configFdArg names the descriptor to read the config from.
+const configFdArg = "--config-fd="
+
+// loadConfig reads the config from the descriptor that args name, and then the
+// command gets the engine's stdin, or from stdin.
+func loadConfig(args []string) (config.ExecConfig, error) {
+	if len(args) == 0 || !strings.HasPrefix(args[0], configFdArg) {
+		cfg, err := readConfig(os.Stdin)
+		cfg.InheritStdin = false
+		return cfg, err
+	}
+	fd, err := strconv.Atoi(strings.TrimPrefix(args[0], configFdArg))
+	if err != nil || fd < 3 {
+		return config.ExecConfig{}, fmt.Errorf("invalid argument %s", args[0])
+	}
+	f, err := inheritedFile(fd, "config")
 	if err != nil {
-		return config.ExecConfig{}, fmt.Errorf("reading stdin: %w", err)
+		return config.ExecConfig{}, err
+	}
+	// Closed before anything is started, so nothing inherits it.
+	defer f.Close()
+	cfg, err := readConfig(f)
+	cfg.InheritStdin = true
+	return cfg, err
+}
+
+// giveStdin passes the engine's stdin on to cmd when the config did not come
+// through it. Without that the command reads end of file.
+func giveStdin(cmd *exec.Cmd, cfg config.ExecConfig) {
+	if cfg.InheritStdin {
+		cmd.Stdin = os.Stdin
+	}
+}
+
+// readConfig parses the JSON ExecConfig.
+// It validates required fields and returns a populated config struct.
+func readConfig(r io.Reader) (config.ExecConfig, error) {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return config.ExecConfig{}, fmt.Errorf("reading the config: %w", err)
 	}
 
 	if len(raw) == 0 {

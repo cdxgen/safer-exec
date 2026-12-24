@@ -414,6 +414,7 @@ func run(cfg config.ExecConfig) (err error) {
 	if cfg.EnableAudit {
 		cmd.Env = append(cmd.Env, "SAFER_EXEC_AUDIT_FD=3")
 	}
+	giveStdin(cmd, cfg)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.ExtraFiles = []*os.File{auditW}
@@ -1036,7 +1037,7 @@ func runDryRun(cfg config.ExecConfig, life *lifetime) error {
 	// command, so this process removes it.
 	cg, env := prepareCgroupWatch(cfg, append(config.BuildEnv(cfg.Env), "SAFER_EXEC_CONFIG="+string(cfgJSON)))
 	cmd.Env = env
-	cmd.Stdin = os.Stdin
+	giveStdin(cmd, cfg)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if cfg.WorkingDir != "" {
@@ -1319,6 +1320,7 @@ func runReduced(cfg config.ExecConfig, life *lifetime, cfgJSON []byte, selfPath 
 	if cfg.EnableAudit {
 		cmd.Env = append(cmd.Env, "SAFER_EXEC_AUDIT_FD=3")
 	}
+	giveStdin(cmd, cfg)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.ExtraFiles = []*os.File{auditW}

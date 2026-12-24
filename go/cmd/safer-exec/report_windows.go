@@ -46,6 +46,12 @@ type startupInfo struct {
 // it starts, so this is a second guard against the launcher or the workload
 // receiving it.
 func reportFile(fd int) (*os.File, error) {
+	return inheritedFile(fd, "report")
+}
+
+// inheritedFile opens C-runtime descriptor fd and keeps it from being
+// inherited.
+func inheritedFile(fd int, name string) (*os.File, error) {
 	var si startupInfo
 	si.Cb = uint32(unsafe.Sizeof(si))
 	procGetStartupInfoW.Call(uintptr(unsafe.Pointer(&si)))
@@ -58,7 +64,7 @@ func reportFile(fd int) (*os.File, error) {
 		return nil, err
 	}
 	_ = windows.SetHandleInformation(h, windows.HANDLE_FLAG_INHERIT, 0)
-	return os.NewFile(uintptr(h), "report"), nil
+	return os.NewFile(uintptr(h), name), nil
 }
 
 // crtHandle reads descriptor fd's handle from a C-runtime inheritance table.

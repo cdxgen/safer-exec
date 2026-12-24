@@ -28,6 +28,10 @@ safer-exec is two processes and one contract. A Node.js wrapper (`npm/src`) reso
 
 Adding a feature means touching the contract in five places, which the repository's AGENTS.md prescribes: the config struct, the wrapper class, each platform engine, the CLI flags, and the tests on every platform.
 
+## Standard input
+
+The config normally arrives on the engine's stdin, and the command then reads end of file. With `stdin: 'inherit'` or `'pipe'` the runner starts the engine with `--config-fd=4`, writes the config to `stdio[4]` and leaves `stdio[0]` to the command. The engine reads the descriptor to its end and closes it before it starts anything, then passes its own stdin down to the command unread, so there is no copy or buffer of its own in between. The engine sets `inheritStdin` in the config it hands to its inner processes; a value from the caller is ignored. `--features` lists `config-fd` for an engine that can do this.
+
 ## The report channel
 
 Everything the engine wants to say travels over a dedicated pipe, not over the streams the workload shares. The runner spawns the engine with `stdio[3]` as a pipe and names it in the config as `reportFd: 3`. Four line shapes, one JSON object per line:

@@ -9,7 +9,7 @@ This document covers the sandboxing guarantees, attack surfaces, and failure mod
 ### Components
 
 - **Node.js wrapper** (`npm/src/`) resolves policies, performs DNS lookups, serializes the execution config, and spawns the Go binary.
-- **Go engine** (`go/cmd/safer-exec/`) reads JSON config from stdin and applies platform-specific isolation.
+- **Go engine** (`go/cmd/safer-exec/`) reads its JSON config from stdin, or from a descriptor of its own (see 3.24), and applies platform-specific isolation.
 - **macOS engine** generates Seatbelt profiles, applies RLIMIT quotas, and runs commands through `sandbox-exec`.
 - **Linux engine** uses namespace isolation, bind mounts, `pivot_root`, seccomp-bpf filters, Landlock network confinement, and cgroup v2 resource quotas.
 - **Windows engine** translates the config into an MXC request (`go/internal/mxc/`) and runs the command through the MXC executor `wxc-exec.exe` inside a job object (`go/internal/winjob/`).
@@ -698,6 +698,16 @@ From the first ClientHello the proxy also records what the client offered: the `
 In reduced isolation `/proc` is the host's. The only grant is the command's own `/proc/self/maps`, which tells it the addresses in its own process. It is not a grant of `/proc/self`, which would add the connection tables of the whole network namespace (`/proc/<pid>/net`) and the host's mount table. Landlock cannot express "each process its own entry", so programs that the command starts get nothing.
 
 **Residual risk:** `--read-path=/proc` in reduced isolation shows the host's `/proc` as far as the user may read it; the domain rule still protects the memory and environment of processes outside the sandbox. A process of the sandbox can read the others of the same sandbox. Where the kernel has no Landlock, or cannot enforce the file rules, `/proc` is as readable as everything else.
+
+---
+
+### 3.24 Standard Input
+
+**Threat:** The config of a run arrives on the engine's stdin. Giving that stream to the command as well would let input that the caller passes on be read as config, and a descriptor the caller passes down is access that no grant describes.
+
+**How isolation works:** The command reads end of file unless the caller asks for `stdin: 'inherit'` or `'pipe'`. Then the config comes on a descriptor of its own, which the engine closes before it starts anything, and the wrapper refuses an engine that would not know the option. The engine never reads the command's input. Audit entries, results and engine messages stay on the report channel. A policy file cannot turn stdin on.
+
+**Residual risk:** `'inherit'` hands the command the caller's descriptor. A terminal can be read, written and reconfigured by the command, and input typed for the caller reaches it. A redirected file or socket is usable as opened, whatever the read and write paths and `disableNetwork` say. Use `'pipe'` for a command that should get nothing but the bytes the caller writes.
 
 ---
 

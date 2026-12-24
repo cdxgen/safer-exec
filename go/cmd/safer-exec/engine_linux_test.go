@@ -402,7 +402,7 @@ func TestReadConfig_Valid(t *testing.T) {
 	os.Stdin = r
 	w.WriteString(`{"cmd":"echo"}`)
 	w.Close()
-	cfg, err := readConfig()
+	cfg, err := readConfig(os.Stdin)
 	os.Stdin = old
 	if err != nil || cfg.Cmd != "echo" {
 		t.Fatal("failed")
@@ -414,7 +414,7 @@ func TestReadConfig_MissingCmd(t *testing.T) {
 	os.Stdin = r
 	w.WriteString(`{}`)
 	w.Close()
-	_, err := readConfig()
+	_, err := readConfig(os.Stdin)
 	os.Stdin = old
 	if err == nil {
 		t.Fatal("should error")

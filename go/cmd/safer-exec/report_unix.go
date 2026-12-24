@@ -13,13 +13,22 @@ import (
 // close-on-exec, so neither the sandbox launcher nor the workload inherits a
 // way to write into it.
 func reportFile(fd int) (*os.File, error) {
+	f, err := inheritedFile(fd, "report")
+	if err != nil {
+		return nil, err
+	}
+	protectReportFd()
+	return f, nil
+}
+
+// inheritedFile opens descriptor fd and marks it close-on-exec.
+func inheritedFile(fd int, name string) (*os.File, error) {
 	var st syscall.Stat_t
 	if err := syscall.Fstat(fd, &st); err != nil {
 		return nil, fmt.Errorf("fd %d: %w", fd, err)
 	}
 	syscall.CloseOnExec(fd)
-	protectReportFd()
-	return os.NewFile(uintptr(fd), "report"), nil
+	return os.NewFile(uintptr(fd), name), nil
 }
 
 // adoptReportFd takes over the report channel an outer engine passed in
