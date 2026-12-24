@@ -366,7 +366,7 @@ func run(cfg config.ExecConfig) error {
 		opts.ProxyPort = proxy.port
 		opts.ProxyEnv = proxy.envVars()
 	}
-	if mode != mxc.ModeEnforce || cfg.EnableAudit {
+	if mode != mxc.ModeEnforce || cfg.EnableAudit || cfg.ReportDenials {
 		opts.CaptureOutputPath = filepath.Join(workDir, "denials.json")
 	}
 	if probe != nil && proxy == nil && requiresHostLoopback(cfg) {
@@ -616,7 +616,7 @@ func run(cfg config.ExecConfig) error {
 		if mode != mxc.ModeEnforce {
 			return
 		}
-		if cfg.EnableAudit {
+		if cfg.EnableAudit || cfg.ReportDenials {
 			collectAudit(cfg, stderr, workDir, plan.SystemRoot)
 		}
 		if snapper != nil {
@@ -834,6 +834,27 @@ func reportImageLoads(cfg config.ExecConfig, s *dlltrace.Session, launcherPID ui
 // delete. The run directory is denied to every sandbox, so only MXC can have
 // written there.
 func readCaptureReport(workDir, systemRoot string) *mxc.DenialReport {
+	report, _ := captureReport(workDir, systemRoot)
+	return report
+}
+
+// addCapturedDenials lists what MXC captured. It does not see every refusal.
+func addCapturedDenials(report *mxc.DenialReport) {
+	setDenialCoverage("partial", "mxc-capture", "MXC records accesses that conflict with a grant and probes of protected directories, not reads or writes outside every grant.")
+	for _, d := range report.Denials {
+		if d.Resource == "" {
+			continue
+		}
+		denial := config.Denial{Operation: mxc.AuditType(d), Path: d.Resource, PID: int(d.PID), Confidence: "reported", Source: "mxc"}
+		if d.Startup {
+			denial.Detail = "may be part of starting a program"
+		}
+		addDenial(denial)
+	}
+}
+
+// captureReport reads the report and says whether there was one.
+func captureReport(workDir, systemRoot string) (*mxc.DenialReport, bool) {
 	var path string
 	matches, _ := filepath.Glob(filepath.Join(workDir, "denials.*.json"))
 	sort.Strings(matches)
@@ -848,7 +869,7 @@ func readCaptureReport(workDir, systemRoot string) *mxc.DenialReport {
 	}
 	if path == "" {
 		warnf("MXC produced no denial report for this run")
-		return &mxc.DenialReport{}
+		return &mxc.DenialReport{}, false
 	}
 	report, err := mxc.ReadDenialReport(path)
 	// Without the counts, a write that may only be startup noise is kept.
@@ -859,20 +880,26 @@ func readCaptureReport(workDir, systemRoot string) *mxc.DenialReport {
 	_ = os.Remove(mxc.VerboseSibling(path))
 	if err != nil {
 		warnf("%v", err)
-		return &mxc.DenialReport{}
+		return &mxc.DenialReport{}, false
 	}
 	if report.Summary.DeniedResourcesTruncated {
 		warnf("the denial report was truncated by MXC's analysis bounds")
 	}
-	return report.WithoutBaseline(systemRoot, checks)
+	return report.WithoutBaseline(systemRoot, checks), true
 }
 
 // collectAudit emits the run's denials as audit entries.
 func collectAudit(cfg config.ExecConfig, stderr *mxc.StderrFilter, workDir, systemRoot string) {
+	if !cfg.EnableAudit && !cfg.ReportDenials {
+		return
+	}
+	report, captured := captureReport(workDir, systemRoot)
+	if cfg.ReportDenials && captured {
+		addCapturedDenials(report)
+	}
 	if !cfg.EnableAudit {
 		return
 	}
-	report := readCaptureReport(workDir, systemRoot)
 	const maxAuditEntries = 1000
 	entries := report.AuditEntries()
 	if len(entries) > maxAuditEntries {

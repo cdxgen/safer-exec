@@ -310,12 +310,12 @@ function spawnEngine(binaryPath, config, options) {
  *
  * @param {(entry: object) => void} [onAudit] - Called for each audit entry
  * @param {{ onMessage?: (message: { level: string, text: string }) => void }} [handlers] - Optional message callback
- * @returns {{ push: (chunk: Buffer|string) => void, end: () => void, results: { fsDiff: object|null, learnedPolicy: object|null, crypto: object|null, dryRun: object|null, profile: string|null, messages: {level: string, text: string}[] } }}
+ * @returns {{ push: (chunk: Buffer|string) => void, end: () => void, results: { fsDiff: object|null, learnedPolicy: object|null, crypto: object|null, dryRun: object|null, profile: string|null, denialReport: object|null, messages: {level: string, text: string}[] } }}
  */
 export function createReportParser(onAudit, handlers = {}) {
-  const results = { fsDiff: null, learnedPolicy: null, crypto: null, dryRun: null, profile: null, messages: [] };
+  const results = { fsDiff: null, learnedPolicy: null, crypto: null, dryRun: null, profile: null, denialReport: null, messages: [] };
   const state = { opened: false };
-  const keys = { FSDIFF: 'fsDiff', LEARNED: 'learnedPolicy', CRYPTO: 'crypto', DRYRUN: 'dryRun' };
+  const keys = { FSDIFF: 'fsDiff', LEARNED: 'learnedPolicy', CRYPTO: 'crypto', DRYRUN: 'dryRun', DENIALS: 'denialReport' };
   let buffer = '';
   const handle = (line) => {
     if (!line.trim()) {
@@ -393,6 +393,27 @@ export function messageText(message) {
     return `safer-exec: warning: ${message.text}\n`;
   }
   return `safer-exec: ${message.text}\n`;
+}
+
+/**
+ * The `denials` and `denialReport` fields of a result. `denials` is null when
+ * the run's refusals are not known: an empty list then would look like "nothing
+ * was refused".
+ *
+ * @param {object} config - The exec config of the run
+ * @param {object|null} report - What the engine sent
+ * @returns {object} The fields to add, none when the run did not ask
+ */
+function denialFields(config, report) {
+  if (!config.reportDenials) {
+    return {};
+  }
+  const { denials = [], ...about } = report ?? {
+    coverage: 'none',
+    note: 'The engine sent no report: it ended early, or it is older than this package.',
+  };
+  const known = about.coverage !== 'none' || denials.length > 0;
+  return { denials: known ? denials : null, denialReport: about };
 }
 
 /**
@@ -625,6 +646,7 @@ export async function run(config, options = {}) {
 
   const { fsDiff, learnedPolicy, crypto, dryRun, profile, messages } = report.results;
   return {
+    ...denialFields(config, report.results.denialReport),
     stdout: Buffer.concat(chunks.stdout).toString('utf-8'),
     stderr: Buffer.concat(chunks.stderr).toString('utf-8'),
     exitCode: status,
@@ -911,6 +933,7 @@ export async function runPipe(config, options = {}) {
 
   const { fsDiff, learnedPolicy, crypto, dryRun, profile, messages } = report.results;
   return {
+    ...denialFields(config, report.results.denialReport),
     exitCode: code,
     timedOut,
     fsDiff,

@@ -464,6 +464,7 @@ All methods return `this` for chaining except `.run()`, `.runPipe()` and the rea
 | `.blockFork()`                      | Prevent the command from forking new processes                                                                                                                                                                            |
 | `.blockInterpreters()`              | Deny Apple-signed scripting engines / sampling tools that can load in-memory shellcode or unsigned dylibs (macOS)                                                                                                         |
 | `.denyPersistenceWrites()`          | Deny writes to LaunchAgents, plugin loaders, `/usr/local/bin` and other persistence locations (enforced on macOS)                                                                                                         |
+| `.reportDenials()`                  | Report what the sandbox refused in `result.denials`. See [refused operations](#refused-operations). |
 | `.noDefaultTmp()`                   | No default read or write access to the temporary directories (macOS, OpenBSD). See [temporary directories](#temporary-directories). |
 | `.allowWritableDylibLoad()`         | Permit loading `.dylib` from writable/temp dirs under `.blockInterpreters()` — for native-addon builds (macOS)                                                                                                            |
 | `.allowSecurityServices()`          | Permit `mach-lookup` to securityd + the user database (macOS). Only for runtimes that need it (.NET); cert validation goes through trustd, always allowed                                                                 |
@@ -565,6 +566,8 @@ interface ExecResult {
   /** The engine's own warnings and errors, from the report channel. */
   messages?: Array<{ level: "warning" | "error" | "info"; text: string }>;
   auditLog?: Array<{ type: string; target: string; detail?: string }>;
+  denials?: Denial[] | null; // with reportDenials; null when it cannot be told
+  denialReport?: { coverage: "logged" | "partial" | "none"; method?: string; note?: string; truncated?: boolean };
   fsDiff?: { added: Entry[]; modified: Entry[]; deleted: Entry[] };
   learnedPolicy?: {
     readPaths: string[];
@@ -620,6 +623,31 @@ Use `.runPipe()` for a program that answers while it runs: it passes the output 
 With `'inherit'` the command gets the descriptor itself. If that is a terminal, the command can read from it, write to it and change its settings, whatever its output streams are redirected to; if it is a file, the command can read it although no read path covers it. Do not read `process.stdin` in the calling process before the run, or the command misses what Node.js has already buffered.
 
 The config then reaches the engine on a descriptor of its own, so none of the command's input passes through the engine or its report channel. An engine older than this option would read the input as its config, so the wrapper asks the engine first (`safer-exec-rt --features`) and refuses the run when it cannot do it. Standard input is not a policy setting and cannot be turned on by a policy file. On Windows the engine hands the stream to the MXC executor; whether the container receives it has not been tested.
+
+### Refused operations
+
+A program can meet a refusal, carry on and exit with 0, and the output then lacks what it could not read. `.reportDenials()` (`--report-denials`, or `--denials-output-file=<file>` for a JSON file) asks what the sandbox refused:
+
+```js
+const result = await new SaferExec().readPaths(project).reportDenials().run("analyzer", [project]);
+if (result.denials === null) {
+  console.warn(`cannot tell what was refused: ${result.denialReport.note}`);
+} else {
+  for (const d of result.denials) {
+    console.log(d.operation, d.path ?? `${d.host}:${d.port}`, d.process, d.confidence);
+  }
+}
+```
+
+Each entry has `operation` (`file-read`, `file-write`, `process-exec`, `network-connect`, `network-bind`, or the platform's name of another), `detail` (the platform's own name), `path` or `host` and `port`, `pid` and `process` where known, `confidence` (`reported`: the component that refused it says so), `source` and `count`. Read `denialReport.coverage` before you trust an empty list.
+
+| Platform | Coverage | What is listed | Cost and limits |
+| -------- | -------- | -------------- | --------------- |
+| macOS | `logged` | Every refusal of the run's Seatbelt profile that the unified log holds, with the process. | About 0.6 s on a quiet machine, more with a busy log; a run stopped by the wrapper's timeout may lose the report. The kernel can drop reports under load, a process that is still running is not covered, and neither are rules of Apple's `system.sb` that do not log. If the log cannot be read, which a user without admin rights may find, the coverage is `none`. |
+| Windows | `partial` | What MXC's denial capture records: accesses that conflict with a grant and probes of protected directories. | Not reads or writes outside every grant. Needs a host where MXC captures denials. |
+| Linux, OpenBSD | `partial` with `proxyEgress`, else `none` | Connections the egress proxy refused. | Landlock, mounts, seccomp, unveil and pledge do not tell an unprivileged process what they refused. Use a dry run to see what a command tries. |
+
+Programs often try things that they can do without, such as opening `/dev/tty`, so an entry is not by itself a failure. Look for the paths and hosts your run needs. The list holds at most 1000 different entries (`truncated`). The option is not a policy setting, and learning mode and dry runs, which have reports of their own, give coverage `none`.
 
 ### Temporary directories
 

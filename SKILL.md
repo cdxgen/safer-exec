@@ -29,6 +29,7 @@ safer-exec [OPTIONS] -- COMMAND [ARGS...]
 | `--env=<KEY=VALUE>`   | `-e`  | Set environment variable (repeatable)     |
 | `--cwd=<dir>`         | `-C`  | Set working directory                     |
 | `--stdin`             |       | Give the command safer-exec's stdin       |
+| `--report-denials`    |       | List what the sandbox refused (macOS in full) |
 | `--no-default-tmp`    |       | No default access to `/tmp` (macOS)       |
 
 ### Feature Flags

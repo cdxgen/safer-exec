@@ -186,6 +186,12 @@ func run(cfg config.ExecConfig) error {
 	// Build the Seatbelt profile (after potentially adding the dylib path to ReadPaths)
 	profile := buildSeatbeltProfile(granted, proxyPort)
 
+	denialTag := ""
+	if cfg.ReportDenials {
+		denialTag = newDenialTag()
+		profile = tagDenials(profile, denialTag)
+	}
+
 	// Write profile to a temporary file
 	tmpFile, err := os.CreateTemp("", "safer-exec-profile-*.sb")
 	if err != nil {
@@ -258,6 +264,9 @@ func run(cfg config.ExecConfig) error {
 		proxy.Close()
 	}
 	reportDarwinAudit(cfg, auditStartedAt, end.pid)
+	if cfg.ReportDenials {
+		collectSeatbeltDenials(auditStartedAt, denialTag)
+	}
 	if cfg.EnableAudit {
 		emitDetections(reg.check())
 	}

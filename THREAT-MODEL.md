@@ -711,6 +711,16 @@ In reduced isolation `/proc` is the host's. The only grant is the command's own 
 
 ---
 
+### 3.25 Refusals a Program Hides
+
+**Threat:** A command meets a refusal, leaves out what it could not read or do, and exits with 0. The caller takes the result for complete.
+
+**How isolation works:** `reportDenials` lists what was refused and states how much of that it can see (`coverage`); where it cannot tell, the list is `null`, not empty. On macOS the reports are tied to the run by a random message in its deny rules, and only the kernel's reports are read, so text that a process logs is not taken for one.
+
+**Residual risk:** The report is for the caller's information and is no security boundary. A command can cause entries at will, can learn the run's message from the profile file and still cannot forge a kernel report, and can flood the kernel so that it drops reports, or fill the 1000 entries (`truncated`). A command that keeps a child running past the end of the run is not covered for what the child does later. Linux, OpenBSD and Windows see little or part of the refusals.
+
+---
+
 ## 4. Platform-Aware Policies
 
 Policies are resolved at runtime based on the operating system. The following platform differences affect policy behavior:

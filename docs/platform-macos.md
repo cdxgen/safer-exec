@@ -77,6 +77,8 @@ The I/O limits, `blockJIT`, `seccompFilters`, `protectSystem`, `protectHome`, `p
 
 With `--audit` the engine collects Seatbelt denial reports from the unified log: it queries `log show` from the run's start time with a predicate on sandbox messages and parses lines of the form `Sandbox: <name>(<pid>) deny(<n>) <op> <detail>`. Only deny verbs count, and noisy operation classes (mach-lookup, sysctl-read, user-preference-read, ipc, iokit, system-socket) are dropped. Because `sandbox-exec` execs in place, the launcher PID is the target's PID and attribution uses `pid >= rootPID`, so child attempts are captured too.
 
+With `reportDenials` every deny rule carries `(with message "safer-exec-denial-<random>")`, and the engine reads the reports by that message with `log show --style ndjson` and `processID == 0`, as described in [observability](observability.md#refused-operations).
+
 `--dry-run` builds a deny-all variant of the profile and collects the same reports, producing the attempted-operations list documented in [observability](observability.md). `--validate-profile` writes the profile to disk and has `sandbox-exec` compile it for `/usr/bin/true`, returning `{valid, profile, errors}`: the profile text in the result is the exact text that would run.
 
 ## Learning mode

@@ -163,6 +163,7 @@ func main() {
 
 	// Delegate to the platform-specific engine
 	runErr := run(cfg)
+	emitDenials(cfg)
 	if runErr != nil {
 		if exitErr, ok := runErr.(*ExitError); ok {
 			os.Exit(exitErr.Code)

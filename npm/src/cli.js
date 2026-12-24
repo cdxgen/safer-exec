@@ -141,6 +141,8 @@ Options:
       --validate-profile     Validate the generated profile (macOS Seatbelt syntax, Windows MXC request)
   -a, --audit                Enable sandbox violation auditing
       --audit-output-file=<f> Write audit log to file (implies audit)
+      --report-denials        List what the sandbox refused (in full on macOS, in part on Windows; elsewhere only what the egress proxy refused)
+      --denials-output-file=<f> Write that report as JSON to a file (implies --report-denials)
   -s, --strict               Treat sandbox setup warnings as errors
       --allow-envs=<vars>     Comma-separated host env vars to pass through (sanitized by default; also the opt-in for loader-control vars like DYLD_*, LD_*, NODE_OPTIONS)
       --registry-settings=<list> Keep the registry variables and config files of these tool families (npm, pnpm, yarn, bun, python, maven, gradle, go, cargo, nuget, rubygems, composer); package-tool policies keep their own by default
@@ -376,6 +378,12 @@ function parseCliArgs() {
       audit: {
         type: 'boolean',
         short: 'a',
+      },
+      'report-denials': {
+        type: 'boolean',
+      },
+      'denials-output-file': {
+        type: 'string',
       },
       'audit-output-file': {
         type: 'string',
@@ -775,6 +783,9 @@ function buildExec(values, cmd, args) {
   }
 
   // Features
+  if (values['report-denials'] || values['denials-output-file']) {
+    exec.reportDenials();
+  }
   if (values.audit || values['audit-output-file']) {
     exec.enableAudit();
     if (values['audit-output-file']) {
@@ -1337,6 +1348,7 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
           .map((e) => e.target);
         writeFileSync(values['trace-output-file'], JSON.stringify(libLoads, null, 2));
       }
+      writeDenials(result, values['denials-output-file'], false);
       process.stdout.write(JSON.stringify(result, null, 2) + '\n');
       process.exit(result.exitCode);
     }
@@ -1386,6 +1398,8 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
       }
     }
 
+    writeDenials(result, values['denials-output-file'], true);
+
     // Output dry-run report
     if (result.dryRun) {
       process.stderr.write('\n');
@@ -1410,6 +1424,37 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
       process.stderr.write(`[safer-exec] Error: ${err.message}\n`);
     }
     process.exit(1);
+  }
+}
+
+/**
+ * Writes the denial report to the file that was asked for, or else lists it on
+ * stderr. The file is written for a report that cannot tell, too, so that a
+ * reader never takes an old or a missing file for "nothing was refused".
+ *
+ * @param {object} result - The run's result
+ * @param {string} [file] - The --denials-output-file value
+ * @param {boolean} [print] - Whether to list the entries when there is no file
+ */
+function writeDenials(result, file, print) {
+  if (!result.denialReport) {
+    return;
+  }
+  const { denials, denialReport } = result;
+  if (file) {
+    writeFileSync(file, JSON.stringify({ ...denialReport, denials }, null, 2) + '\n');
+    return;
+  }
+  if (!print) {
+    return;
+  }
+  if (denialReport.coverage !== 'logged') {
+    process.stderr.write(`[safer-exec] Refusals: ${denialReport.coverage} coverage. ${denialReport.note ?? ''}\n`);
+  }
+  for (const d of denials ?? []) {
+    const target = d.path ?? (d.port ? `${d.host}:${d.port}` : d.host) ?? '';
+    const by = d.process ? ` (${d.process}, pid ${d.pid})` : '';
+    process.stderr.write(`[safer-exec] Refused: ${d.operation} ${target}${by}${d.count > 1 ? ` x${d.count}` : ''}\n`);
   }
 }
 

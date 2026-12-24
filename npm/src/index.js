@@ -252,6 +252,7 @@ export class SaferExec extends EventEmitter {
    * @param {number[]} [options.allowPorts] - TCP ports to allow (default: [80, 443])
    * @param {boolean} [options.enableDiff] - Enable filesystem mutation diffing
    * @param {boolean} [options.enableLearn] - Enable behavioral auto-profiling (learning mode)
+   * @param {boolean} [options.reportDenials] - Report what the sandbox refused (see {@link reportDenials})
    * @param {boolean} [options.noDefaultTmp] - No default access to the temporary directories (see {@link noDefaultTmp})
    * @param {'ignore'|'inherit'|'pipe'} [options.stdin='ignore'] - What the command reads (see {@link stdin})
    * @param {boolean} [options.resolveSymlinks] - Resolve target command symlink in PATH
@@ -371,6 +372,7 @@ export class SaferExec extends EventEmitter {
     /** @type {boolean} Deny writes to auto-execution / persistence locations */
     this._denyPersistenceWrites = options.denyPersistenceWrites || false;
     this._noDefaultTmp = options.noDefaultTmp || false;
+    this._reportDenials = options.reportDenials || false;
 
     /** @type {boolean} Permit loading .dylib from writable/temp dirs under blockInterpreters (macOS) */
     this._allowWritableDylibLoad = options.allowWritableDylibLoad || false;
@@ -1452,6 +1454,26 @@ export class SaferExec extends EventEmitter {
    */
   blockInterpreters() {
     this._blockInterpreters = true;
+    return this;
+  }
+
+  /**
+   * Adds to the result what the sandbox refused, as far as the platform tells:
+   * `denials`, a list, or null when it cannot tell, and `denialReport` with
+   * `coverage` ('logged', 'partial' or 'none'), `method`, `note` and
+   * `truncated`. A program can hide a refusal behind exit code 0.
+   *
+   * Each entry has `operation`, `path` or `host` and `port`, `process` and
+   * `pid` where known, `confidence`, `source` and `count`. macOS reads the
+   * unified log, which adds about half a second or more to a run; Windows lists
+   * what MXC captured; Linux and OpenBSD list only what the egress proxy
+   * refused.
+   *
+   * @param {boolean} [enable=true] - Pass false to disable
+   * @returns {SaferExec} This instance for chaining
+   */
+  reportDenials(enable = true) {
+    this._reportDenials = enable;
     return this;
   }
 
@@ -2664,6 +2686,7 @@ export class SaferExec extends EventEmitter {
       blockInterpreters: this._blockInterpreters,
       denyPersistenceWrites: this._denyPersistenceWrites,
       noDefaultTmp: this._noDefaultTmp,
+      reportDenials: this._reportDenials,
       allowWritableDylibLoad: this._allowWritableDylibLoad,
       allowSecurityServices: this._allowSecurityServices,
       blockJIT: this._blockJIT,
