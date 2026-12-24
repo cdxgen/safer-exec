@@ -1,0 +1,48 @@
+THREAT-MODEL.md
+  s_0a951012ae4859::t_20a9f402aaa3ed 349,380-381
+docs/platform-linux.md
+  s_0a951012ae4859::t_20a9f402aaa3ed 58-59
+go/cmd/safer-exec/seccomp_hardening_test.go
+  s_0a951012ae4859::t_dee97bcddcf117 121
+docs/platform-macos.md
+  s_0a951012ae4859::t_20a9f402aaa3ed 40
+docs/platform-matrix.md
+  s_0a951012ae4859::t_20a9f402aaa3ed 63
+AGENTS.md
+  s_0a951012ae4859::t_20a9f402aaa3ed 53
+npm/src/index.js
+  s_0a951012ae4859::t_20a9f402aaa3ed 1393-1395
+go/cmd/safer-exec/engine_linux.go
+  s_0a951012ae4859::t_dee97bcddcf117 1384-1385,1578-1584,3291-3293
+docs/security-model.md
+  s_0a951012ae4859::t_20a9f402aaa3ed 30
+go/cmd/safer-exec/allowexec_unix.go
+  s_0a951012ae4859::t_dee97bcddcf117 59-75,86-87,89-91,95-96,98
+tests/security.test.js
+  s_0a951012ae4859::t_20a9f402aaa3ed 333-342
+go/cmd/safer-exec/blockexec_linux.go
+  s_0a951012ae4859::t_dee97bcddcf117 1-220
+go/internal/config/config.go
+  s_0a951012ae4859::t_20a9f402aaa3ed 193-194
+README.md
+  s_0a951012ae4859::t_20a9f402aaa3ed 312-314,523,1062
+  s_0a951012ae4859::t_fef24147dd9fe2 1063
+go/cmd/safer-exec/blockexec_linux_test.go
+  s_0a951012ae4859::t_dee97bcddcf117 1-120
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "369d2ce0d699c9a51feecc20aa0247bb8c8bb9ce",
+  "prompts": {},
+  "sessions": {
+    "s_0a951012ae4859": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2df1b134-bf0b-4387-8baf-e7ba7cda9bb1",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
