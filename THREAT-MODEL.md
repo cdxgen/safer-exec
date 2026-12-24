@@ -301,6 +301,8 @@ The `cdxgen` policy runs all of these tools and exposes all of the rows.
 
 There are no blanket `file-read*` or `file-write*` allows in the enforce profile; the learning profile still uses them by design.
 
+**The one named semaphore.** Every program built with GraalVM native-image opens the POSIX semaphore `/cSunMiscSignal-<pid>` at startup, with `O_CREAT`, and unlinks it at once. The profile allows `ipc-posix-sem` for names of exactly that form, without an option, and for no other name. Named semaphores are one namespace for the whole host, so what a sandboxed program gains is this: it can create, open, post, wait for and unlink semaphores called `/cSunMiscSignal-<number>`. It can use them to exchange a few bits with another process of the same user that agrees on a number. It can create one under the PID that a native image started later is going to have, which the image then opens instead of a new one: that can stop it from starting or wake its signal handling thread, and nothing more, because a semaphore carries no data. It can open the semaphore of a running native image only in the instant before that program unlinks it. A semaphore that the sandboxed program leaves behind stays until it is unlinked or the host restarts. It cannot reach the semaphores of other software, such as those Python's `multiprocessing` or a database uses.
+
 **Residual risk:** The default read set is broad (system directories, `/Library`, Homebrew prefixes), so a workload can read any installed software even though it cannot write outside its write paths. The Linux path provides stronger isolation through the tmpfs + bind mount approach.
 
 ### 3.7 Seccomp Filter (Linux)

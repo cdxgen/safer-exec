@@ -843,6 +843,7 @@ func buildLearnProfile(cfg config.ExecConfig, tracePath string) string {
 	sb.WriteString("(allow signal)\n")
 	sb.WriteString("(allow file-read-metadata)\n")
 	sb.WriteString("(allow user-preference-read)\n")
+	sb.WriteString(graalVMSignalRule)
 
 	return sb.String()
 }
@@ -1179,6 +1180,13 @@ func seatbeltListenAddress(entry string) (address string, exact bool) {
 	return "*:" + port, false
 }
 
+// graalVMSignalRule allows the one named POSIX semaphore that every program
+// built with GraalVM native-image opens at startup, to hand signals to a Java
+// thread: "/cSunMiscSignal-<pid>", which it unlinks right away. Without it the
+// program ends with "CSunMiscSignal.open() failed". Named semaphores are
+// shared by all processes of the host, so no other name is allowed.
+const graalVMSignalRule = `(allow ipc-posix-sem (ipc-posix-name-regex #"^/cSunMiscSignal-[0-9]+$"))` + "\n"
+
 // buildSeatbeltProfile generates a macOS Seatbelt profile from the config.
 // proxyPort is the loopback port of the egress proxy when ProxyEgress is
 // active, 0 otherwise.
@@ -1214,6 +1222,8 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 		sb.WriteString(`(allow mach-lookup (global-name "com.apple.system.opendirectoryd"))` + "\n")
 		sb.WriteString(`(allow mach-lookup (global-name "com.apple.memberd"))` + "\n")
 	}
+
+	sb.WriteString(graalVMSignalRule)
 
 	// Fork control — always allow fork (deny default blocks it);
 	// only when BlockFork is true do we deny fork.

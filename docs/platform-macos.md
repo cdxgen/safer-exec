@@ -43,6 +43,8 @@ Several properties of this text are worth reading closely.
 
 **Sensitive locations are denied explicitly.** Even inside an allowed subpath, Keychains, the TCC database, browser profiles, cookies, `master.passwd`, sudo state and the directory service database get explicit read and write denies. The persistence-write option denies LaunchAgents, plugin loaders and `/usr/local/bin` the same way.
 
+**One named semaphore is allowed.** Programs built with GraalVM native-image open the semaphore `/cSunMiscSignal-<pid>` at startup and end with `CSunMiscSignal.open() failed` without it. The profile allows `ipc-posix-sem` for names of that form only; [the threat model](../THREAT-MODEL.md) says what that gives a sandboxed program. Any other named semaphore is refused.
+
 **Trustd is allowed, securityd is not.** The baseline permits `mach-lookup` to `com.apple.trustd`, the certificate trust endpoint that TLS validation needs, but not `com.apple.SecurityServer`, the keychain endpoint. The opt-in `allowSecurityServices` adds securityd and the directory service lookups; the nuget policy is the only built-in that sets it, because .NET's TLS stack talks to securityd.
 
 **Network is rule-expressed.** `deny network-outbound` appears with `disableNetwork`. Port grants become `(allow network-outbound (remote ip "*:PORT"))` rules. Seatbelt cannot name a remote host, so with `allowHosts` or `allowIPs` alone every host is reachable on the allowed ports, in a strict run too, and the engine warns about it. Under `proxyEgress` the profile confines all egress to the proxy's loopback port alone.
