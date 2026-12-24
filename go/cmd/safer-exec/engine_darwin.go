@@ -323,8 +323,9 @@ func reportDarwinAudit(cfg config.ExecConfig, startedAt time.Time, rootPID int) 
 	}
 }
 
-// runValidateProfile validates the generated Seatbelt profile using sandbox-exec -n.
-// This syntax-checks the profile without executing the command, reporting any errors.
+// runValidateProfile has sandbox-exec compile the generated Seatbelt profile and
+// reports any errors. It applies the profile to /usr/bin/true, not to the
+// command of cfg.
 func runValidateProfile(cfg config.ExecConfig) error {
 	profile := buildSeatbeltProfile(cfg, 0)
 
@@ -353,8 +354,7 @@ func runValidateProfile(cfg config.ExecConfig) error {
 	}
 	tmpFile.Close()
 
-	// Run sandbox-exec -n to syntax-check the profile without executing
-	cmd := exec.Command(sandboxPath, "-n", "-f", tmpFile.Name(), "/bin/true")
+	cmd := exec.Command(sandboxPath, "-f", tmpFile.Name(), "/usr/bin/true")
 	var stderrBuf strings.Builder
 	cmd.Stderr = &stderrBuf
 
@@ -363,6 +363,14 @@ func runValidateProfile(cfg config.ExecConfig) error {
 
 	result := config.ProfileValidationResult{
 		Profile: profile,
+	}
+
+	// sandbox-exec exits with 65 (EX_DATAERR) for a profile it cannot compile.
+	// Other failures come after that, such as a profile that does not allow
+	// /usr/bin/true to start.
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) && exitErr.ExitCode() != 65 {
+		runErr = nil
 	}
 
 	if runErr != nil {
