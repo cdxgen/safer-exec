@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -730,5 +732,180 @@ func TestSeatbeltProfileDeniesRunRegistry(t *testing.T) {
 	grant := fmt.Sprintf("(allow file-write* (subpath %q))", cache)
 	if !strings.Contains(profile, grant) || strings.LastIndex(profile, rule) < strings.LastIndex(profile, grant) {
 		t.Fatal("the registry deny comes before a later grant of its parent")
+	}
+}
+
+// linkedTree creates real/, link -> real and outside/, and returns the
+// directory that holds them by its resolved path.
+func linkedTree(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"real/sub", "outside"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("real", filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func TestResolveGrants(t *testing.T) {
+	root := linkedTree(t)
+	in := func(p string) string { return filepath.Join(root, p) }
+	planted := in("real/planted")
+	if err := os.Symlink(in("outside"), planted); err != nil {
+		t.Fatal(err)
+	}
+	// The temporary directory is readable in every run, /Users is not.
+	unreadable := in("real/unreadable")
+	if err := os.Symlink("/Users", unreadable); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		cfg         config.ExecConfig
+		read, write []string
+	}{
+		{
+			name:  "links in the parent directories are followed",
+			cfg:   config.ExecConfig{ReadPaths: []string{in("link/sub")}, WritePaths: []string{in("link/sub/new")}},
+			read:  []string{in("link/sub"), in("real/sub")},
+			write: []string{in("link/sub/new"), in("real/sub/new")},
+		},
+		{
+			name:  "a link out of the grants is not followed",
+			cfg:   config.ExecConfig{ReadPaths: []string{unreadable}, WritePaths: []string{in("real"), planted}},
+			read:  []string{unreadable},
+			write: []string{in("real"), planted},
+		},
+		{
+			name:  "a link into another grant is followed",
+			cfg:   config.ExecConfig{ReadPaths: []string{planted, in("outside")}},
+			read:  []string{planted, in("outside")},
+			write: []string{},
+		},
+		{
+			name:  "a writable link is not followed into a read-only grant",
+			cfg:   config.ExecConfig{ReadPaths: []string{in("outside")}, WritePaths: []string{planted}},
+			read:  []string{in("outside")},
+			write: []string{planted},
+		},
+		{
+			name:  "a link in a writable directory is not followed out of the grants",
+			cfg:   config.ExecConfig{WritePaths: []string{in("real"), filepath.Join(planted, "cache")}},
+			read:  []string{},
+			write: []string{in("real"), filepath.Join(planted, "cache")},
+		},
+		{
+			name:  "a planted link does not make its target a grant for others",
+			cfg:   config.ExecConfig{WritePaths: []string{in("real"), filepath.Join(planted, "a"), filepath.Join(planted, "a/b")}},
+			read:  []string{},
+			write: []string{in("real"), filepath.Join(planted, "a"), filepath.Join(planted, "a/b")},
+		},
+		{
+			name:  "a link in a writable directory is followed into a grant",
+			cfg:   config.ExecConfig{WritePaths: []string{in("real"), in("outside"), filepath.Join(planted, "cache")}},
+			read:  []string{},
+			write: []string{in("real"), in("outside"), filepath.Join(planted, "cache"), in("outside/cache")},
+		},
+		{
+			name:  "a grant that is a link below another link",
+			cfg:   config.ExecConfig{ReadPaths: []string{in("link/unreadable")}},
+			read:  []string{in("link/unreadable")},
+			write: []string{},
+		},
+		{
+			name:  "links of macOS are followed",
+			cfg:   config.ExecConfig{ReadPaths: []string{"/etc"}, WritePaths: []string{"/tmp", "/var/tmp/x"}},
+			read:  []string{"/etc", "/private/etc"},
+			write: []string{"/tmp", "/private/tmp", "/var/tmp/x", "/private/var/tmp/x"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveGrants(tc.cfg)
+			if !slices.Equal(got.read, tc.read) || !slices.Equal(got.write, tc.write) {
+				t.Errorf("read %q, write %q\nwant %q and %q", got.read, got.write, tc.read, tc.write)
+			}
+		})
+	}
+}
+
+// TestSeatbeltFollowsLinks runs commands against grants and exec rules that go
+// through a link.
+func TestSeatbeltFollowsLinks(t *testing.T) {
+	root := linkedTree(t)
+	in := func(p string) string { return filepath.Join(root, p) }
+	run := func(t *testing.T, cfg config.ExecConfig, script string) error {
+		t.Helper()
+		profile := in("profile.sb")
+		if cfg.Cmd == "" {
+			cfg.Cmd = "/bin/sh"
+		}
+		if err := os.WriteFile(profile, []byte(buildSeatbeltProfile(cfg, 0)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command("sandbox-exec", "-f", profile, "/bin/sh", "-c", script).CombinedOutput()
+		t.Logf("%s: %v %s", script, err, out)
+		return err
+	}
+
+	write := "echo x > " + in("link/sub/out")
+	if err := run(t, config.ExecConfig{}, write); err == nil {
+		t.Error("a path without a grant was writable")
+	}
+	if err := run(t, config.ExecConfig{WritePaths: []string{in("link/sub")}}, write); err != nil {
+		t.Errorf("a write grant through a link did not work: %v", err)
+	}
+
+	planted := in("real/planted")
+	if err := os.Symlink(in("outside"), planted); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(t, config.ExecConfig{WritePaths: []string{in("real"), planted}}, "echo x > "+planted+"/out"); err == nil {
+		t.Error("a planted link gave write access to its target")
+	}
+	if err := os.Mkdir(in("outside/cache"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(planted, "cache")
+	if err := run(t, config.ExecConfig{WritePaths: []string{in("real"), cache}}, "echo x > "+cache+"/out"); err == nil {
+		t.Error("a planted link in the parent directory gave write access to its target")
+	}
+
+	// Programs that allowExec names are found through links, but not through
+	// one in a writable directory.
+	tools := in("real/tools")
+	if err := os.Symlink("/", tools); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/usr/bin", in("bin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(t, config.ExecConfig{AllowExec: []string{tools}, WritePaths: []string{in("real")}}, "/usr/bin/id"); err == nil {
+		t.Error("a planted link allowed every program")
+	}
+	if err := run(t, config.ExecConfig{AllowExec: []string{in("bin")}}, "/usr/bin/id"); err != nil {
+		t.Errorf("a program that allowExec names through a link did not run: %v", err)
+	}
+
+	if err := os.Symlink("/usr/bin/true", in("tool")); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(t, config.ExecConfig{}, in("tool")); err != nil {
+		t.Fatalf("the linked program does not run: %v", err)
+	}
+	if err := run(t, config.ExecConfig{BlockExec: []string{in("tool")}}, in("tool")); err == nil {
+		t.Error("a blocked program ran through the link that names it")
+	}
+	if err := os.Symlink("/bin/sh", in("shell")); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(t, config.ExecConfig{BlockExec: []string{in("shell")}}, "true"); err != nil {
+		t.Errorf("blocking a link to the command blocked the command: %v", err)
 	}
 }

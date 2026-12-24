@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -975,6 +976,212 @@ func persistenceWriteDenies() []string {
 	return paths
 }
 
+// writeExecRule writes an exec rule for the program at path. Seatbelt compares
+// it with the resolved path of the program, so a link gets a rule for its
+// target too.
+func writeExecRule(sb *strings.Builder, verb, path string) {
+	for _, p := range withResolved([]string{path}) {
+		sb.WriteString(fmt.Sprintf("(%s process-exec (literal %q))\n", verb, p))
+	}
+}
+
+// writeExecDeny blocks the program at path, or the programs below it when it is
+// a directory. When path is a link to the very
+// program the run is for, only the link is named, so that the command itself
+// can still start.
+func writeExecDeny(sb *strings.Builder, path, resolvedCmd string) {
+	target := resolvePath(path)
+	if target != filepath.Clean(path) && target == resolvePath(resolvedCmd) {
+		warnf("blocked executable %q is a link to the command %q, which stays allowed", path, target)
+		sb.WriteString(fmt.Sprintf("(deny process-exec (literal %q))\n", path))
+		return
+	}
+	writeExecRule(sb, "deny", path)
+	for _, p := range withResolved([]string{path}) {
+		sb.WriteString(fmt.Sprintf("(deny process-exec (subpath %q))\n", p))
+	}
+}
+
+// resolvePath returns path with every link in it resolved. The part that does
+// not exist is kept as it is.
+func resolvePath(path string) string {
+	path = filepath.Clean(path)
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return path
+	}
+	return filepath.Join(resolvePath(parent), filepath.Base(path))
+}
+
+// withResolved returns every path and, after it, its resolved form where that
+// differs.
+func withResolved(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		out = append(out, p)
+		if p == "" {
+			continue
+		}
+		if real := resolvePath(p); real != filepath.Clean(p) {
+			out = append(out, real)
+		}
+	}
+	return dedupeStrings(out)
+}
+
+// pathGrants are the path grants of a run, as given and resolved.
+type pathGrants struct {
+	workingDir, read, write, settings []string
+}
+
+// systemReadPaths can be read in every run.
+var systemReadPaths = []string{
+	"/System", "/usr/lib", "/usr/share", "/bin", "/sbin",
+	"/usr/bin", "/usr/sbin", "/private/etc", "/private/var",
+	"/dev", "/Library", "/opt/homebrew/", "/usr/local/Cellar/",
+}
+
+// systemLinks are links that macOS itself ships.
+var systemLinks = map[string]bool{"/tmp": true, "/var": true, "/etc": true}
+
+// linkFollower follows the links in the path grants of a run. A link that an
+// earlier run may have planted, because it lies in a writable grant, is followed
+// only into another grant.
+type linkFollower struct {
+	writeRoots         []string // where links may have been planted
+	readable, writable []string // where such a link may lead
+}
+
+func newLinkFollower(cfg config.ExecConfig) *linkFollower {
+	f := &linkFollower{writeRoots: []string{"/private/tmp"}}
+	for _, p := range cfg.WritePaths {
+		if p != "" {
+			at := filepath.Join(resolvePath(filepath.Dir(p)), filepath.Base(p))
+			f.writeRoots = append(f.writeRoots, at, resolvePath(p))
+		}
+	}
+	roots := func(paths []string) []string {
+		var out []string
+		for _, p := range paths {
+			if p == "" {
+				continue
+			}
+			if real, planted := f.followGrant(p); !planted {
+				out = append(out, real)
+			}
+		}
+		return out
+	}
+	f.writable = append(roots(cfg.WritePaths), "/private/tmp")
+	f.readable = slices.Concat(roots(append([]string{cfg.WorkingDir}, cfg.ReadPaths...)), f.writable, systemReadPaths)
+	return f
+}
+
+// followGrant resolves a path grant, and reports whether that led through a link
+// that may have been planted. A grant that is a link itself counts as one
+// wherever it lies.
+func (f *linkFollower) followGrant(p string) (real string, planted bool) {
+	p = filepath.Clean(p)
+	if systemLinks[p] {
+		return resolvePath(p), false
+	}
+	dir, planted := f.follow(filepath.Dir(p))
+	at := filepath.Join(dir, filepath.Base(p))
+	if _, err := os.Readlink(at); err != nil {
+		return at, planted
+	}
+	real, _ = f.follow(at)
+	return real, true
+}
+
+// follow resolves every link in p, and reports whether one of them lies in a
+// writable grant.
+func (f *linkFollower) follow(p string) (real string, planted bool) {
+	current, rest, links := "/", filepath.Clean(p), 0
+	for rest != "" {
+		name, tail, _ := strings.Cut(strings.TrimLeft(rest, "/"), "/")
+		rest = tail
+		if name == ".." {
+			current = filepath.Dir(current)
+			continue
+		}
+		at := filepath.Join(current, name)
+		target, err := os.Readlink(at)
+		if err != nil {
+			current = at
+			continue
+		}
+		if links++; links > 64 {
+			return p, true
+		}
+		planted = planted || withinAny(at, f.writeRoots)
+		if filepath.IsAbs(target) {
+			current = "/"
+		}
+		rest = target + "/" + tail
+	}
+	return current, planted
+}
+
+// withinAny reports whether path is one of roots or lies below one.
+func withinAny(path string, roots []string) bool {
+	return slices.ContainsFunc(roots, func(root string) bool {
+		root = strings.TrimSuffix(root, "/")
+		return path == root || strings.HasPrefix(path, root+"/")
+	})
+}
+
+// resolve returns each path and its resolved form, except for the paths that a
+// link leads out of allowed.
+func (f *linkFollower) resolve(kind string, paths, allowed []string) []string {
+	var out []string
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		out = append(out, p)
+		real, planted := f.followGrant(p)
+		if planted && !withinAny(real, allowed) {
+			warnf("%s %s leads through a link to %s, which is outside the allowed paths; it is not followed. Pass the real path to allow it.", kind, p, real)
+			continue
+		}
+		out = append(out, real)
+	}
+	return dedupeStrings(out)
+}
+
+// resolveGrants adds the resolved form of each path grant of cfg. Links are
+// followed, except for one that is a grant itself or lies in a writable grant:
+// it has to lead into another grant, and for a writable grant into a writable
+// one. An earlier run may have planted it.
+func resolveGrants(cfg config.ExecConfig) pathGrants {
+	f := newLinkFollower(cfg)
+	return pathGrants{
+		workingDir: f.resolve("working directory", []string{cfg.WorkingDir}, f.readable),
+		read:       f.resolve("read path", cfg.ReadPaths, f.readable),
+		write:      f.resolve("write path", cfg.WritePaths, f.writable),
+		settings:   f.resolve("settings path", cfg.SettingsPaths, f.readable),
+	}
+}
+
+// allowedExecutable returns path and, where links lead somewhere else, its
+// resolved form. A link in a writable grant is not followed, as an earlier run
+// may have planted it to have another program allowed.
+func (f *linkFollower) allowedExecutable(path string) []string {
+	real, planted := f.follow(path)
+	if real == filepath.Clean(path) {
+		return []string{path}
+	}
+	if planted {
+		warnf("allowed executable %s leads through a link in a writable path to %s; it is not followed. Pass the real path to allow it.", path, real)
+		return []string{path}
+	}
+	return []string{path, real}
+}
+
 // buildSeatbeltProfile generates a macOS Seatbelt profile from the config.
 // proxyPort is the loopback port of the egress proxy when ProxyEgress is
 // active, 0 otherwise.
@@ -1031,7 +1238,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 		if hasWildcard(cfg.BlockExec) {
 			// Wildcard blocks all subprocess execs, so we only allow the target command itself and common shell variants if it is a shell
 			if resolvedCmd != "" {
-				sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", resolvedCmd))
+				writeExecRule(&sb, "allow", resolvedCmd)
 				if strings.HasSuffix(resolvedCmd, "/sh") || strings.HasSuffix(resolvedCmd, "/bash") || strings.HasSuffix(resolvedCmd, "/zsh") || strings.HasSuffix(resolvedCmd, "/fish") {
 					sb.WriteString("(allow process-exec (literal \"/bin/bash\"))\n")
 					sb.WriteString("(allow process-exec (literal \"/bin/zsh\"))\n")
@@ -1044,19 +1251,18 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 			sb.WriteString("(allow process-exec)\n")
 			for _, item := range cfg.BlockExec {
 				if filepath.IsAbs(item) {
-					sb.WriteString(fmt.Sprintf("(deny process-exec (literal %q))\n", item))
-					sb.WriteString(fmt.Sprintf("(deny process-exec (subpath %q))\n", item))
+					writeExecDeny(&sb, item, resolvedCmd)
 				} else {
-					sb.WriteString(fmt.Sprintf("(deny process-exec (literal %q))\n", "/bin/"+item))
-					sb.WriteString(fmt.Sprintf("(deny process-exec (literal %q))\n", "/usr/bin/"+item))
-					sb.WriteString(fmt.Sprintf("(deny process-exec (literal %q))\n", "/usr/local/bin/"+item))
+					writeExecDeny(&sb, "/bin/"+item, resolvedCmd)
+					writeExecDeny(&sb, "/usr/bin/"+item, resolvedCmd)
+					writeExecDeny(&sb, "/usr/local/bin/"+item, resolvedCmd)
 				}
 			}
 		}
 	} else if len(cfg.AllowExec) > 0 {
 		// Only allow specified paths/names and the target command itself
 		if resolvedCmd != "" {
-			sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", resolvedCmd))
+			writeExecRule(&sb, "allow", resolvedCmd)
 			if strings.HasSuffix(resolvedCmd, "/sh") || strings.HasSuffix(resolvedCmd, "/bash") || strings.HasSuffix(resolvedCmd, "/zsh") || strings.HasSuffix(resolvedCmd, "/fish") {
 				sb.WriteString("(allow process-exec (literal \"/bin/bash\"))\n")
 				sb.WriteString("(allow process-exec (literal \"/bin/zsh\"))\n")
@@ -1065,14 +1271,19 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 				sb.WriteString("(allow process-exec (literal \"/opt/homebrew/bin/fish\"))\n")
 			}
 		}
+		links := newLinkFollower(cfg)
 		for _, item := range cfg.AllowExec {
 			if filepath.IsAbs(item) {
-				sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", item))
-				sb.WriteString(fmt.Sprintf("(allow process-exec (subpath %q))\n", item))
+				for _, p := range links.allowedExecutable(item) {
+					sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", p))
+					sb.WriteString(fmt.Sprintf("(allow process-exec (subpath %q))\n", p))
+				}
 			} else {
-				sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", "/bin/"+item))
-				sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", "/usr/bin/"+item))
-				sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", "/usr/local/bin/"+item))
+				for _, dir := range []string{"/bin/", "/usr/bin/", "/usr/local/bin/"} {
+					for _, p := range links.allowedExecutable(dir + item) {
+						sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", p))
+					}
+				}
 			}
 			if item == "sh" || item == "bash" || item == "zsh" || item == "fish" {
 				sb.WriteString("(allow process-exec (literal \"/bin/bash\"))\n")
@@ -1101,14 +1312,13 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 		sb.WriteString("(trace process-exec)\n")
 	}
 
+	// Seatbelt compares a rule with the resolved path of a file, so a grant
+	// that leads through a link also gets a rule for where it leads.
+	grants := resolveGrants(cfg)
+
 	// File read/write rules — use per-path subpath rules.
 	// We no longer fall back to blanket allows. If no paths are specified,
 	// we allow standard system paths, the working directory, and temp directories.
-	systemReadPaths := []string{
-		"/System", "/usr/lib", "/usr/share", "/bin", "/sbin",
-		"/usr/bin", "/usr/sbin", "/private/etc", "/private/var",
-		"/dev", "/Library", "/opt/homebrew/", "/usr/local/Cellar/",
-	}
 	for _, p := range systemReadPaths {
 		// If BlockCryptoEntropy is true, restrict /dev/random and /dev/urandom
 		if cfg.BlockCryptoEntropy && p == "/dev" {
@@ -1162,7 +1372,9 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 
 	// Always allow reading the working directory if specified
 	if cfg.WorkingDir != "" {
-		sb.WriteString(fmt.Sprintf("(allow file-read* (subpath %q))\n", cfg.WorkingDir))
+		for _, p := range grants.workingDir {
+			sb.WriteString(fmt.Sprintf("(allow file-read* (subpath %q))\n", p))
+		}
 		dir := cfg.WorkingDir
 		for {
 			parent := filepath.Dir(dir)
@@ -1192,10 +1404,10 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 		}
 	}
 
-	for _, path := range cfg.ReadPaths {
+	for _, path := range grants.read {
 		sb.WriteString(fmt.Sprintf("(allow file-read* (subpath %q))\n", path))
 	}
-	for _, path := range cfg.WritePaths {
+	for _, path := range grants.write {
 		sb.WriteString(fmt.Sprintf("(allow file-read* (subpath %q))\n", path))
 		sb.WriteString(fmt.Sprintf("(allow file-write* (subpath %q))\n", path))
 	}
@@ -1211,7 +1423,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 	// Registry configuration files are usually hidden, so these allows come
 	// after the hidden-path denies. The write denies keep them read-only even
 	// inside a write grant. The sensitive-location denies below still win.
-	writeSettingsRules(&sb, cfg.SettingsPaths)
+	writeSettingsRules(&sb, grants.settings)
 
 	// The default system read paths above (/Library, /private/var, /private/etc)
 	// are broad so that ordinary tooling can resolve DNS, load frameworks, and
@@ -1237,7 +1449,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 			filepath.Join(home, "Library/Application Support/Firefox"),
 		)
 	}
-	for _, p := range sensitiveReadDenies {
+	for _, p := range withResolved(sensitiveReadDenies) {
 		sb.WriteString(fmt.Sprintf("(deny file-read* (subpath %q))\n", p))
 		sb.WriteString(fmt.Sprintf("(deny file-write* (subpath %q))\n", p))
 	}
@@ -1250,11 +1462,11 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 	// allows so the denies win; a path the caller explicitly granted via
 	// WritePaths is exempt.
 	if cfg.DenyPersistenceWrites {
-		writePathSet := make(map[string]bool, len(cfg.WritePaths))
-		for _, w := range cfg.WritePaths {
+		writePathSet := make(map[string]bool, len(grants.write))
+		for _, w := range grants.write {
 			writePathSet[filepath.Clean(w)] = true
 		}
-		for _, p := range persistenceWriteDenies() {
+		for _, p := range withResolved(persistenceWriteDenies()) {
 			if writePathSet[filepath.Clean(p)] {
 				continue
 			}
@@ -1276,7 +1488,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 	// libhostfxr, Homebrew libraries, ...). Each deny therefore uses a single
 	// regex anchored to ^<tree>/ … \.dylib$.
 	if cfg.BlockInterpreters && !cfg.AllowWritableDylibLoad {
-		dylibDenyPaths := append([]string{"/private/tmp", "/tmp", os.TempDir()}, cfg.WritePaths...)
+		dylibDenyPaths := withResolved(append([]string{"/private/tmp", "/tmp", os.TempDir()}, grants.write...))
 		seen := make(map[string]bool)
 		for _, p := range dylibDenyPaths {
 			if p == "" {

@@ -58,6 +58,13 @@ function fakeFs(entries) {
       }
       return { isSymbolicLink: () => k.startsWith('->') };
     },
+    readlink: (p) => {
+      const k = kind(p);
+      if (!k?.startsWith('->')) {
+        throw new Error(`EINVAL ${p}`);
+      }
+      return k.slice(2);
+    },
     exists: (p) => {
       try {
         realpath(p);
@@ -232,6 +239,28 @@ describe('buildFilesystemView: darwin', () => {
   it('rejects a link in the project that points at a hidden file', () => {
     strict.equal(darwinView().visible('/tmp/proj/link'), null);
     strict.equal(darwinView({ allowHidden: true }).visible('/tmp/proj/link'), null);
+  });
+
+  it('follows links to a grant as the engine does', () => {
+    const file = '/Users/u/work/app/data.txt';
+    const tree = { ...darwinTree, '/Users/u/w': '->/Users/u/work', '/Users/u/work/planted': '->/Users/u/elsewhere' };
+    const fs = fakeFs(tree);
+    const roots = (overrides) => {
+      const view = buildFilesystemView({ platform: 'darwin', home: '/Users/u', tmpDir: '/tmp', ...overrides }, fs);
+      return { ...view, visible: (p) => resolveVisiblePathInView(view, p, fs) };
+    };
+    // A link in the parent directories.
+    strict.equal(roots({ readPaths: ['/Users/u/w/app'] }).visible(file), file);
+    strict.ok(roots({ writePaths: ['/Users/u/w/app'] }).writeRoots.includes('/Users/u/work/app'));
+    // A grant that is a link itself.
+    strict.equal(roots({ readPaths: ['/Users/u/work/planted'] }).visible('/Users/u/elsewhere/z'), null);
+    const both = roots({ readPaths: ['/Users/u/elsewhere'], writePaths: ['/Users/u/work/planted'] });
+    strict.equal(both.visible('/Users/u/elsewhere/z'), '/Users/u/elsewhere/z');
+    strict.ok(!both.writeRoots.includes('/Users/u/elsewhere'));
+    // A link in a writable grant that a grant leads through.
+    const below = roots({ writePaths: ['/Users/u/work', '/Users/u/work/planted/z'] });
+    strict.ok(!below.writeRoots.includes('/Users/u/elsewhere/z'));
+    strict.equal(below.visible('/Users/u/elsewhere/z'), null);
   });
 
   it('applies the credential-store and registry denies under granted roots', () => {

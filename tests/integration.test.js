@@ -21,6 +21,9 @@ const __dirname = dirname(__filename);
 // Test fixture directory
 const FIXTURE_DIR = join(__dirname, 'fixtures');
 const FIXTURE_OUTPUT = join(FIXTURE_DIR, 'output');
+// A checkout below a hidden directory, such as a git worktree, is out of reach
+// of the sandbox by default.
+const IN_HIDDEN_DIR = /[\\/]\.[^\\/]/.test(FIXTURE_DIR);
 
 /**
  * Set up test fixtures: create directories and files needed for tests.
@@ -232,6 +235,7 @@ describe('Integration Tests', () => {
 
       const result = await new SaferExec()
         .writePaths(FIXTURE_OUTPUT)
+        .allowHidden(IN_HIDDEN_DIR)
         .run('sh', ['-c', `echo "written content" > ${outputPath}`]);
 
       strict.equal(result.exitCode, 0, 'should exit with code 0');
@@ -248,6 +252,7 @@ describe('Integration Tests', () => {
 
       const result = await new SaferExec()
         .readPaths(FIXTURE_DIR)
+        .allowHidden(IN_HIDDEN_DIR)
         .run('sh', ['-c', `cat ${inputPath}`]);
 
       strict.equal(result.exitCode, 0, 'should exit with code 0');
@@ -327,6 +332,7 @@ describe('Integration Tests', () => {
         .enableAudit()
         .workingDir(FIXTURE_DIR)
         .readPaths([FIXTURE_DIR])
+        .allowHidden(IN_HIDDEN_DIR)
         .run('node', ['trace_fixture.js']);
 
       strict.equal(result.exitCode, 0);
@@ -363,6 +369,7 @@ describe('Integration Tests', () => {
         .suppressLibLoadStderr(true)
         .enableAudit()
         .writePaths([FIXTURE_OUTPUT])
+        .allowHidden(IN_HIDDEN_DIR)
         .run('/bin/sh', ['-c', `ls /safer-exec-no-such-path > ${outFile} 2>&1`]);
 
       const redirected = readFileSync(outFile, 'utf-8');

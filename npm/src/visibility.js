@@ -15,7 +15,7 @@
  * @module visibility
  */
 
-import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 
 /**
@@ -72,6 +72,7 @@ const DARWIN_INTERPRETER_READ_DENIES = [
 const defaultFs = {
   realpath: (p) => realpathSync.native(p),
   lstat: (p) => lstatSync(p),
+  readlink: (p) => readlinkSync(p),
   exists: (p) => {
     try {
       statSync(p);
@@ -271,12 +272,82 @@ function linuxView(input, fs) {
   return view;
 }
 
+/** Links that macOS itself ships. */
+const DARWIN_SYSTEM_LINKS = ['/tmp', '/var', '/etc'];
+
+/**
+ * Mirrors `linkFollower` in `engine_darwin.go`. Returns a function that adds
+ * the resolved form of each grant. A grant that is a link itself, or leads
+ * through a link in a writable grant, is followed only into another grant.
+ */
+function darwinLinkFollower(fs, input) {
+  const platform = 'darwin';
+  const within = (path, roots) => roots.some((root) => isUnder(platform, path, root));
+  const readlink = (path) => {
+    try {
+      return fs.readlink(path);
+    } catch {
+      return null;
+    }
+  };
+  const writeRoots = ['/private/tmp'];
+  const follow = (path) => {
+    let current = '/';
+    let rest = path;
+    let planted = false;
+    for (let links = 0; rest;) {
+      const [name, ...tail] = rest.replace(/^\/+/, '').split('/');
+      rest = tail.join('/');
+      if (name === '..') {
+        current = posix.dirname(current);
+        continue;
+      }
+      const at = posix.join(current, name);
+      const target = readlink(at);
+      if (target === null) {
+        current = at;
+        continue;
+      }
+      if (++links > 64) {
+        return { real: path, planted: true };
+      }
+      planted ||= within(at, writeRoots);
+      if (posix.isAbsolute(target)) {
+        current = '/';
+      }
+      rest = `${target}/${rest}`;
+    }
+    return { real: current, planted };
+  };
+  const followGrant = (path) => {
+    if (DARWIN_SYSTEM_LINKS.includes(path)) {
+      return { real: follow(path).real, planted: false };
+    }
+    const dir = follow(posix.dirname(path));
+    const at = posix.join(dir.real, posix.basename(path));
+    return readlink(at) === null ? { real: at, planted: dir.planted } : { real: follow(at).real, planted: true };
+  };
+  const clean = (paths) => paths.map((p) => normalize(platform, p)).filter(Boolean);
+  const roots = (paths) => clean(paths).map(followGrant).filter((r) => !r.planted).map((r) => r.real);
+
+  for (const path of clean(input.writePaths)) {
+    writeRoots.push(posix.join(follow(posix.dirname(path)).real, posix.basename(path)), follow(path).real);
+  }
+  const writable = [...roots(input.writePaths), '/private/tmp'];
+  const readable = [...roots([input.workingDir, ...input.readPaths]), ...writable, ...DARWIN_SYSTEM_READ_PATHS];
+  return (grants, { write = false } = {}) => clean(grants).flatMap((path) => {
+    const { real, planted } = followGrant(path);
+    return planted && !within(real, write ? writable : readable) ? [path] : [path, real];
+  });
+}
+
 /**
  * Models the macOS Seatbelt profile built by `buildSeatbeltProfile` (or the
  * dry-run and learn profiles). Seatbelt matches rules against the resolved
  * path of the file being opened and does not resolve the paths in its rules,
- * so allow rules are kept as written. Deny rules are matched both as written
- * and resolved, which can only widen what is denied.
+ * so the engine adds the resolved form of each grant (see
+ * `darwinLinkFollower`). Deny rules are matched both as written and resolved,
+ * which can only widen what is denied.
  */
 function darwinView(input, fs) {
   const platform = 'darwin';
@@ -297,15 +368,20 @@ function darwinView(input, fs) {
   }
 
   const tempDirs = ['/private/tmp', '/tmp', input.tmpDir];
-  const reads = [...DARWIN_SYSTEM_READ_PATHS, ...tempDirs, ...input.readPaths, ...input.writePaths];
+  const grantRoots = darwinLinkFollower(fs, input);
+  const writeGrants = grantRoots(input.writePaths, { write: true });
+  const reads = [
+    ...DARWIN_SYSTEM_READ_PATHS, ...tempDirs, ...writeGrants,
+    ...grantRoots(input.readPaths),
+  ];
   if (posix.isAbsolute(input.cmd || '')) {
     reads.push(input.cmd);
   }
   if (input.workingDir) {
-    reads.push(input.workingDir);
+    reads.push(...grantRoots([input.workingDir]));
   }
   view.readRoots = uniq(reads.map(norm));
-  view.writeRoots = uniq([...tempDirs, ...input.writePaths].map(norm));
+  view.writeRoots = uniq([...tempDirs, ...writeGrants].map(norm));
 
   const denies = [...DARWIN_SENSITIVE_DENIES];
   const home = norm(input.home);
@@ -330,14 +406,14 @@ function darwinView(input, fs) {
   if (input.blockInterpreters) {
     denies.push(...DARWIN_INTERPRETER_READ_DENIES);
     if (!input.allowWritableDylibLoad) {
-      const trees = [...tempDirs, ...input.writePaths].map(norm).filter(Boolean);
+      const trees = [...tempDirs, ...writeGrants].map(norm).filter(Boolean);
       view.deniedDylibTrees = uniq(trees.flatMap((t) => [t, norm(tryRealpath(fs, t))]));
     }
   }
   view.deniedRoots = uniq(denies.map(norm).flatMap((p) => [p, norm(tryRealpath(fs, p))]));
   view.denyHidden = !input.allowHidden;
   // Registry settings files are readable even when hidden.
-  view.settingsRoots = uniq((input.settingsPaths || []).map(norm));
+  view.settingsRoots = uniq(grantRoots(input.settingsPaths || []).map(norm));
   return view;
 }
 
