@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-	"unsafe"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
 )
@@ -116,17 +115,17 @@ func applyLandlockExec(cfg config.ExecConfig) error {
 	attr := landlockRulesetAttr{HandledAccessFS: landlockAccessFSExecute}
 	// Kernels before ABI 4 know only the first field, and accept the longer
 	// structure because the rest of it is zero.
-	ruleset, _, errno := syscall.RawSyscall(sysLandlockCreateRuleset, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0)
-	if errno != 0 {
-		return fmt.Errorf("create ruleset: %w", errno)
+	ruleset, err := newLandlockRuleset(attr)
+	if err != nil {
+		return fmt.Errorf("create ruleset: %w", err)
 	}
-	defer syscall.Close(int(ruleset))
+	defer syscall.Close(ruleset)
 	for _, p := range append(allowed.files, allowed.dirs...) {
-		if err := addLandlockPathBeneath(int(ruleset), landlockAccessFSExecute, p); err != nil {
+		if err := addLandlockPathBeneath(ruleset, landlockAccessFSExecute, p); err != nil {
 			warnf("allowExec: %s cannot be started: %v", p, err)
 		}
 	}
-	if _, _, errno := syscall.RawSyscall(sysLandlockRestrictSelf, ruleset, 0, 0); errno != 0 {
+	if _, _, errno := syscall.RawSyscall(sysLandlockRestrictSelf, uintptr(ruleset), 0, 0); errno != 0 {
 		return fmt.Errorf("restrict self: %w", errno)
 	}
 	return nil

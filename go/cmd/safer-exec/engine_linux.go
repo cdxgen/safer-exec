@@ -1627,12 +1627,9 @@ func runInit(cfg config.ExecConfig) error {
 	adoptDetectionEnv()
 
 	// Bring up loopback interface if network is disabled but loopback is allowed.
-	// Resolve `ip` from trusted system directories rather than $PATH so a hijacked
-	// PATH cannot substitute a malicious binary; skip silently if unavailable.
 	if cfg.DisableNetwork && cfg.AllowLoopback {
-		if ipPath := lookTrustedTool("ip"); ipPath != "" {
-			cmd := exec.Command(ipPath, "link", "set", "lo", "up")
-			_ = cmd.Run()
+		if err := bringUpLoopback(); err != nil {
+			warnf("the loopback interface of the sandbox stays down: %v", err)
 		}
 	}
 
@@ -2531,6 +2528,11 @@ func setupFilesystem(cfg config.ExecConfig) error {
 	if err != nil {
 		return fmt.Errorf("mkdir temp root: %w", err)
 	}
+	// The old root is left behind below another path, where a link would lead
+	// elsewhere.
+	if real, err := filepath.EvalSymlinks(newRoot); err == nil {
+		newRoot = real
+	}
 
 	if err := syscall.Mount("tmpfs", newRoot, "tmpfs", syscall.MS_NODEV|syscall.MS_NOEXEC|syscall.MS_NOSUID, "size=64m"); err != nil {
 		return fmt.Errorf("mount tmpfs: %w", err)
@@ -2912,6 +2914,8 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 
 	// Make old root private to break mount propagation before unmounting.
 	syscall.Mount("", "/.oldroot", "", syscall.MS_PRIVATE|syscall.MS_REC, "")
+	// The directory on which the new root was mounted is empty and no longer used.
+	_ = os.Remove(filepath.Join("/.oldroot", newRoot))
 	_ = syscall.Unmount("/.oldroot", syscall.MNT_DETACH)
 	_ = os.RemoveAll("/.oldroot")
 
@@ -3071,8 +3075,7 @@ func getBindPortsAndWildcard(allowListen []string) ([]int, bool) {
 			continue
 		}
 		if item == "*" || !strings.Contains(item, ":") {
-			var p int
-			if _, err := fmt.Sscanf(item, "%d", &p); err == nil && p > 0 && p <= 65535 {
+			if p, err := strconv.Atoi(item); err == nil && p > 0 && p <= 65535 {
 				ports = append(ports, p)
 			} else {
 				hasWildcard = true
@@ -3101,6 +3104,49 @@ func getBindPortsAndWildcard(allowListen []string) ([]int, bool) {
 	return ports, hasWildcard
 }
 
+// newLandlockRuleset creates a ruleset that restricts only what attr handles.
+// The kernel refuses to move and link files between directories in every domain
+// that does not allow it, even in one that is only about the network, so a
+// ruleset that does not handle that right grants it everywhere. The kernel still
+// refuses a move that would give a file more rights than it had.
+func newLandlockRuleset(attr landlockRulesetAttr) (int, error) {
+	keepMoves := attr.HandledAccessFS&landlockAccessFSRefer == 0 && landlockABI() >= 2
+	if keepMoves {
+		attr.HandledAccessFS |= landlockAccessFSRefer
+	}
+	rid, _, errno := syscall.RawSyscall(sysLandlockCreateRuleset, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0)
+	if errno != 0 {
+		return -1, errno
+	}
+	if keepMoves {
+		if err := addLandlockPathBeneath(int(rid), landlockAccessFSRefer, "/"); err != nil {
+			syscall.Close(int(rid))
+			return -1, err
+		}
+	}
+	return int(rid), nil
+}
+
+// bringUpLoopback turns on the loopback interface of the current network namespace.
+func bringUpLoopback() error {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+	request := struct {
+		name  [syscall.IFNAMSIZ]byte
+		flags uint16
+		_     [22]byte
+	}{flags: syscall.IFF_UP | syscall.IFF_RUNNING}
+	copy(request.name[:], "lo")
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.SIOCSIFFLAGS, uintptr(unsafe.Pointer(&request)))
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
 func applyLandlockNetwork(cfg config.ExecConfig) error {
 	// Prevent unit tests from accidentally poisoning the Go test runner.
 	if os.Getenv("SAFER_EXEC_CONFIG_PATH") == "" && os.Getenv("SAFER_EXEC_CONFIG") == "" && strings.HasSuffix(os.Args[0], ".test") {
@@ -3110,13 +3156,15 @@ func applyLandlockNetwork(cfg config.ExecConfig) error {
 	var handledAccess uint64 = 0
 
 	bindPorts, bindWildcard := getBindPortsAndWildcard(cfg.AllowListen)
-	restrictBind := !bindWildcard
+	// The loopback interface of a network namespace of its own reaches nobody else.
+	ownLoopback := cfg.DisableNetwork && cfg.AllowLoopback && !reducedIsolation
+	restrictBind := !bindWildcard && !ownLoopback
 	if restrictBind {
 		handledAccess |= landlockAccessNetBindTCP
 	}
 
 	// A host that does not resolve must not lift the restriction.
-	restrictConnect := pinsHosts(cfg) || len(cfg.AllowPorts) > 0 || len(cfg.AllowURLRules) > 0 || cfg.DisableNetwork
+	restrictConnect := !ownLoopback && (pinsHosts(cfg) || len(cfg.AllowPorts) > 0 || len(cfg.AllowURLRules) > 0 || cfg.DisableNetwork)
 	if restrictConnect {
 		handledAccess |= landlockAccessNetConnectTCP
 	}
@@ -3135,11 +3183,11 @@ func applyLandlockNetwork(cfg config.ExecConfig) error {
 	}
 
 	attr := landlockRulesetAttr{HandledAccessNet: handledAccess}
-	rid, _, errno := syscall.RawSyscall(sysLandlockCreateRuleset, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0)
-	if errno != 0 {
-		return fmt.Errorf("create landlock net ruleset: %v", errno)
+	rid, err := newLandlockRuleset(attr)
+	if err != nil {
+		return fmt.Errorf("create landlock net ruleset: %w", err)
 	}
-	defer syscall.Close(int(rid))
+	defer syscall.Close(rid)
 
 	portAccess := make(map[int]uint64)
 
@@ -3187,11 +3235,11 @@ func applyLandlockNetwork(cfg config.ExecConfig) error {
 		access &= handledAccess
 		if access > 0 {
 			ruleAttr := landlockNetPortAttr{AllowedAccess: access, Port: uint64(port)}
-			syscall.Syscall6(sysLandlockAddRules, rid, uintptr(landlockRuleNetPort), uintptr(unsafe.Pointer(&ruleAttr)), 0, 0, 0)
+			syscall.Syscall6(sysLandlockAddRules, uintptr(rid), uintptr(landlockRuleNetPort), uintptr(unsafe.Pointer(&ruleAttr)), 0, 0, 0)
 		}
 	}
 
-	if _, _, errno := syscall.RawSyscall(sysLandlockRestrictSelf, rid, 0, 0); errno != 0 {
+	if _, _, errno := syscall.RawSyscall(sysLandlockRestrictSelf, uintptr(rid), 0, 0); errno != 0 {
 		return fmt.Errorf("landlock restrict self (net): %v", errno)
 	}
 	return nil
@@ -3215,12 +3263,12 @@ func applyLandlockScoped(cfg config.ExecConfig) error {
 		landlockScopeSignal             = 1 << 1
 	)
 	attr := landlockRulesetAttr{Scoped: landlockScopeAbstractUnixSocket | landlockScopeSignal}
-	rid, _, errno := syscall.RawSyscall(sysLandlockCreateRuleset, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0)
-	if errno != 0 {
-		return fmt.Errorf("create ruleset: %w", errno)
+	rid, err := newLandlockRuleset(attr)
+	if err != nil {
+		return fmt.Errorf("create ruleset: %w", err)
 	}
-	defer syscall.Close(int(rid))
-	if _, _, errno := syscall.RawSyscall(sysLandlockRestrictSelf, rid, 0, 0); errno != 0 {
+	defer syscall.Close(rid)
+	if _, _, errno := syscall.RawSyscall(sysLandlockRestrictSelf, uintptr(rid), 0, 0); errno != 0 {
 		return fmt.Errorf("restrict self: %w", errno)
 	}
 	return nil
@@ -3380,6 +3428,11 @@ func applyLandlockFilesystem(cfg config.ExecConfig) error {
 		devNullAccess |= landlockAccessFSTruncate
 	}
 	_ = addLandlockPathBeneath(int(rid), devNullAccess, "/dev/null")
+
+	// /dev/shm belongs to this run, and semaphores and shared memory live there.
+	if cfg.SetUpDev && !reducedIsolation {
+		_ = addLandlockPathBeneath(int(rid), handledFS&^landlockAccessFSExecute, "/dev/shm")
+	}
 
 	// Write paths: strip directory-only rights when the target is a regular file.
 	writeDirAccess := handledFS
@@ -3691,6 +3744,7 @@ func buildSeccompProgram(cfg config.ExecConfig) []syscall.SockFilter {
 		)
 	}
 
+	insts = append(insts, allowOwnIDs(uint32(os.Getuid()), uint32(os.Getgid()))...)
 	for _, call := range actualBlockCalls {
 		insts = append(insts, syscall.SockFilter{Code: bpfJmpEq, Jf: 1, K: uint32(call)})
 		// Always return EPERM for the default hardening blocklist.
@@ -3700,6 +3754,39 @@ func buildSeccompProgram(cfg config.ExecConfig) []syscall.SockFilter {
 		insts = append(insts, syscall.SockFilter{Code: bpfJmpReturn, K: uint32(seccompRetErrno) | uint32(syscall.EPERM)})
 	}
 	insts = append(insts, syscall.SockFilter{Code: bpfJmpReturn, K: seccompRetAllow})
+	return insts
+}
+
+// allowOwnIDs lets a program set the user and group that it already has, and
+// nothing else, which posix_spawn does with POSIX_SPAWN_RESETIDS. GNU make starts
+// every command that way.
+func allowOwnIDs(uid, gid uint32) []syscall.SockFilter {
+	const unchanged = ^uint32(0)
+	const arg1Offset = seccompDataArg0Offset + 8
+	allow := syscall.SockFilter{Code: bpfJmpReturn, K: uint32(seccompRetAllow)}
+	deny := syscall.SockFilter{Code: bpfJmpReturn, K: uint32(seccompRetErrno) | uint32(syscall.EPERM)}
+	var insts []syscall.SockFilter
+	for _, call := range []struct {
+		set, setRes int
+		id          uint32
+	}{{syscall.SYS_SETUID, syscall.SYS_SETRESUID, uid}, {syscall.SYS_SETGID, syscall.SYS_SETRESGID, gid}} {
+		insts = append(insts,
+			syscall.SockFilter{Code: bpfJmpEq, Jf: 4, K: uint32(call.set)},
+			syscall.SockFilter{Code: bpfLoadWordAbsolute, K: seccompDataArg0Offset},
+			syscall.SockFilter{Code: bpfJmpEq, Jf: 1, K: call.id},
+			allow,
+			deny,
+			syscall.SockFilter{Code: bpfJmpEq, Jf: 8, K: uint32(call.setRes)},
+			syscall.SockFilter{Code: bpfLoadWordAbsolute, K: seccompDataArg0Offset},
+			syscall.SockFilter{Code: bpfJmpEq, Jf: 5, K: unchanged},
+			syscall.SockFilter{Code: bpfLoadWordAbsolute, K: arg1Offset},
+			syscall.SockFilter{Code: bpfJmpEq, Jf: 3, K: call.id},
+			syscall.SockFilter{Code: bpfLoadWordAbsolute, K: seccompDataArg2Offset},
+			syscall.SockFilter{Code: bpfJmpEq, Jf: 1, K: unchanged},
+			allow,
+			deny,
+		)
+	}
 	return insts
 }
 

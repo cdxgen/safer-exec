@@ -118,9 +118,40 @@ func TestSeccomp_X32Rejected(t *testing.T) {
 
 func TestSeccomp_DefaultBlocklist(t *testing.T) {
 	prog := buildSeccompProgram(config.ExecConfig{})
+	otherID := uint64(os.Getuid()) + 1
 	for _, nr := range []uintptr{syscall.SYS_PTRACE, sysPIDFD_GETFD, syscall.SYS_MOUNT, syscall.SYS_UMOUNT2, sysMOVE_MOUNT, sysMOUNT_SETATTR, syscall.SYS_UNSHARE, syscall.SYS_PIVOT_ROOT, syscall.SYS_SETUID, syscall.SYS_CHROOT} {
-		if got := evalSeccomp(t, prog, seccompAuditArch, uint32(nr), [6]uint64{}); got != resErrno(syscall.EPERM) {
+		if got := evalSeccomp(t, prog, seccompAuditArch, uint32(nr), [6]uint64{otherID, otherID, otherID}); got != resErrno(syscall.EPERM) {
 			t.Fatalf("blocked syscall %d: got %#x, want EPERM", nr, uint32(got))
+		}
+	}
+}
+
+func TestSeccomp_OnlyOwnIDs(t *testing.T) {
+	const own, other, same = 1000, 0, uint64(^uint32(0))
+	prog := append([]syscall.SockFilter{{Code: bpfLoadWordAbsolute, K: seccompDataNROffset}}, allowOwnIDs(own, own)...)
+	prog = append(prog, syscall.SockFilter{Code: bpfJmpReturn, K: seccompRetKill})
+	for _, c := range []struct {
+		nr      uint32
+		args    [6]uint64
+		allowed bool
+	}{
+		{syscall.SYS_SETUID, [6]uint64{own}, true},
+		{syscall.SYS_SETUID, [6]uint64{other}, false},
+		{syscall.SYS_SETGID, [6]uint64{own}, true},
+		{syscall.SYS_SETGID, [6]uint64{other}, false},
+		{syscall.SYS_SETRESUID, [6]uint64{same, own, same}, true},
+		{syscall.SYS_SETRESUID, [6]uint64{same, other, same}, false},
+		{syscall.SYS_SETRESUID, [6]uint64{other, own, same}, false},
+		{syscall.SYS_SETRESUID, [6]uint64{same, own, other}, false},
+		{syscall.SYS_SETRESGID, [6]uint64{same, own, same}, true},
+		{syscall.SYS_SETRESGID, [6]uint64{same, own, other}, false},
+	} {
+		want := resErrno(syscall.EPERM)
+		if c.allowed {
+			want = resAllow
+		}
+		if got := evalSeccomp(t, prog, seccompAuditArch, c.nr, c.args); got != want {
+			t.Errorf("%d%v: got %#x, want %#x", c.nr, c.args, uint32(got), uint32(want))
 		}
 	}
 }

@@ -322,7 +322,8 @@ numbers differ) or the x32 ABI. The architecture guard runs before the syscall
 number is inspected.
 
 **Blocked syscalls:** ptrace, kcmp, pidfd_getfd, unshare, mount, pivot_root, syscall
-(meta-syscall), personality, the setuid/setgid family, capset, the
+(meta-syscall), personality, the setuid/setgid family (setting the user and
+group that the process already has is allowed), capset, the
 setxattr/removexattr family, bpf, perf_event_open, userfaultfd, keyctl,
 request_key, fanotify/inotify, io_uring (setup/enter/register), process_vm_readv/writev,
 module loading (init/finit/delete_module), quotactl, swapon/swapoff, time
@@ -518,7 +519,7 @@ privileged caches.
 
 **Network namespace:**
 
-A new network namespace is created when `disableNetwork` is true. This prevents the sandboxed process from observing host network interfaces, listening sockets, or network connection state, and it severs outbound connectivity entirely: `allowHosts` / `allowPorts` apply only while the host network namespace is shared, and only `allowLoopback` can bring up loopback inside the new namespace.
+A new network namespace is created when `disableNetwork` is true. This prevents the sandboxed process from observing host network interfaces, listening sockets, or network connection state, and it severs outbound connectivity entirely: `allowHosts` / `allowPorts` apply only while the host network namespace is shared, and only `allowLoopback` can bring up loopback inside the new namespace. The command may then listen and connect on every port of that interface, which nothing outside the sandbox can reach.
 
 **Network Port Listening Restriction:**
 By default, the sandboxed process is prevented from listening on any network port (including local loopback `lo`) on macOS, Linux and Windows. Listening or binding to specific IP addresses or ports must be explicitly permitted using `allowListen` / `--allow-listen`.
