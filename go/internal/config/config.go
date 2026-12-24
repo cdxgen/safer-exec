@@ -181,10 +181,11 @@ type ExecConfig struct {
 	// overridden to 0. When set, EnableAudit is implicitly enabled.
 	EnableDryRun bool `json:"enableDryRun"`
 
-	// AllowExec lists executable names the sandboxed process is allowed
-	// to exec. Empty means any executable. On macOS this becomes
-	// (allow process-exec (file ...)) rules. On Linux this is enforced
-	// via seccomp-bpf execve tracing.
+	// AllowExec lists the executables (names, paths or directories) the
+	// sandboxed process is allowed to exec besides Cmd. Empty, or "*", means
+	// any executable. On macOS this becomes (allow process-exec) rules. On
+	// Linux it is enforced with Landlock. Elsewhere, and on kernels without
+	// Landlock, the engine reports it as not enforced.
 	AllowExec []string `json:"allowExec"`
 
 	// BlockExec lists executable names to prevent execution. Takes

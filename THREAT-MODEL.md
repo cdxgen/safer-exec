@@ -346,7 +346,7 @@ the fork block.
 **How isolation works:**
 
 - **macOS:** Seatbelt rules restrict `process-exec` to specified binaries. The `blockFork` flag removes the `process-fork` allow rule. The `traceExec` flag adds `(trace process-exec "*")` to log all child processes.
-- **Linux:** Seccomp-bpf filters `fork`, `vfork`, and `clone` (flag-checked to allow `CLONE_THREAD`), and forces `clone3` to ENOSYS, when `blockFork` is set. The `allowExec`/`blockExec` flags filter exec by executable name.
+- **Linux:** Seccomp-bpf filters `fork`, `vfork`, and `clone` (flag-checked to allow `CLONE_THREAD`), and forces `clone3` to ENOSYS, when `blockFork` is set. `allowExec` is enforced with a Landlock ruleset that covers only execution (kernel 5.13 or later; otherwise the engine warns, and a strict run fails). `blockExec` stops the command itself, programs that `allowExec` would otherwise permit, and every program with `*`.
 
 **Exec-control limitation (important):** Stateless seccomp cannot allow the
 target's own initial `exec` while blocking every descendant — the launcher and
@@ -371,6 +371,12 @@ on this asymmetry, combine `blockExec: ['*']` with `blockFork`.
 
 **Residual risk:**
 
+- `allowExec` limits which program files the kernel starts, not what an allowed
+  program does. An allowed interpreter runs any script it can read, and native
+  code in an allowed program can run code from memory. On Linux the dynamic
+  loader of an allowed program is allowed too, and it can load any program the
+  command can read (`/lib64/ld-linux-x86-64.so.2 /usr/bin/id`), because Landlock
+  does not check files that are mapped rather than executed.
 - Wildcard blocking (`blockExec: ['*']`) without `blockFork` leaves the `execveat`
   syscall reachable by descendants, as described above.
 - The `traceExec` flag on Linux uses seccomp `SIGSYS` trapping on `execve`. This adds overhead to every child process spawn.

@@ -32,7 +32,7 @@ safer-exec --diff --write-path=/tmp -- sh -c "echo hello > /tmp/out.txt"
 safer-exec --learn --learn-output=policy.json -- npm install
 
 # Fork and exec control
-safer-exec --allow-exec=node --allow-exec=npx -- npm run build
+safer-exec --allow-exec=node --allow-exec=npx --allow-exec=sh -- npm run build
 safer-exec --block-exec=sh -- npm install
 safer-exec --block-fork -- npm install
 safer-exec --trace-exec -- npm install
@@ -396,7 +396,7 @@ Every configuration method returns `this` for chaining. The `.run()` method retu
 | `enableDiff`             | `boolean`  | `false`         | Enable filesystem mutation diffing                                                                                                                                                                                                                                            |
 | `enableLearn`            | `boolean`  | `false`         | Enable behavioral auto-profiling                                                                                                                                                                                                                                              |
 | `validateProfile`        | `boolean`  | `false`         | Validate Seatbelt profile syntax without executing (macOS only)                                                                                                                                                                                                               |
-| `allowExec`              | `string[]` | `[]`            | Executables the command is allowed to run                                                                                                                                                                                                                                     |
+| `allowExec`              | `string[]` | `[]`            | Executables the command is allowed to run, besides itself: names, paths or directories. See [Fork and Exec Control](#fork-and-exec-control) |
 | `blockExec`              | `string[]` | `[]`            | Executables to block from running                                                                                                                                                                                                                                             |
 | `blockFork`              | `boolean`  | `false`         | Prevent forking new processes                                                                                                                                                                                                                                                 |
 | `blockInterpreters`      | `boolean`  | `false`         | Deny Apple-signed scripting engines / sampling tools that can load in-memory shellcode or unsigned dylibs (macOS only)                                                                                                                                                        |
@@ -520,7 +520,7 @@ All methods return `this` for chaining except `.run()`, `.runPipe()` and the rea
 | `.enableDiff()`                        |   Yes   |  Yes  |   Yes   | No  | None (macOS), Unprivileged User Namespaces (Linux)                          | macOS: Shadow dir snapshot. Linux: OverlayFS mount. Windows: Snapshot diff of the write paths.                                                                                                                                                                                                                                                           |
 | `.enableLearn()`                       |   Yes   |  Yes  | Partial | No  | None (macOS), `SYS_PTRACE` or `ptrace_scope=0` (Linux)                      | Linux uses `strace` or a fallback. macOS learns no files. Both learn hostnames with `.proxyEgress()`. Windows: contained run; hostnames via the recording proxy (host-local addresses refused), files as reported by denial capture.                                                                                                                     |
 | `.enableDryRun()`                      |   Yes   |  Yes  | Partial | No  | None (macOS), `strace` (Linux)                                              | Deny-all run with an attempted-operations report (`result.dryRun`). macOS collects kernel sandbox reports via `log show`; Linux traces with `strace`. Windows: Deny-all run reported through MXC denial capture.                                                                                                                                         |
-| `.allowExec(...)` / `.blockExec(...)`  |   Yes   |  Yes  | Partial | No  | None                                                                        | Restricts process execution. macOS uses Seatbelt; Linux uses Seccomp. Windows: enforced when the program is unreachable inside the container (bare names through `PATH`), or by `.blockFork()` on an executable; otherwise reported as not enforced.                                                                                                     |
+| `.allowExec(...)` / `.blockExec(...)`  |   Yes   |  Yes  | Partial | No  | Linux: Landlock (5.13+) for `allowExec` | Restricts process execution. macOS uses Seatbelt. Linux uses Landlock for `allowExec`, and Seccomp for `blockExec("*")`. Windows: enforced when the program is unreachable inside the container (bare names through `PATH`), or by `.blockFork()` on an executable; otherwise reported as not enforced. OpenBSD reports `allowExec` as not enforced. |
 | `.blockFork()`                         |   Yes   |  Yes  |   Yes   | No  | None                                                                        | macOS uses Seatbelt; Linux uses Seccomp. Windows: job active-process limit. Not enforced for `.bat`/`.cmd` commands, whose two interpreter slots any child can use.                                                                                                                                                                                      |
 | `.blockInterpreters()`                 |   Yes   |  n/a  |   n/a   | No  | None                                                                        | macOS-only. Denies tclsh/wish/perl/python/ruby/SamplingTools exec + starves Tcl/Tk/Ffidl reads. No-op elsewhere.                                                                                                                                                                                                                                         |
 | `.denyPersistenceWrites()`             |   Yes   |  Yes  |   Yes   | No  | None (macOS), Unprivileged User Namespaces (Linux)                          | macOS: Seatbelt write denies on LaunchAgents/plugins/`/usr/local/bin`. Linux: already deny-by-default via Landlock allowlist. Windows: denies Startup folders, PowerShell profiles, per-user `PATH` directories and shell, git, npm and SSH configuration under broader write grants; locations that do not exist yet cannot be denied and are reported. |
@@ -1038,9 +1038,9 @@ console.log(result.dryRun.events); // [{ type: "file-write", path: "/proj/node_m
 Restrict which executables the sandboxed process can run, block specific binaries, prevent forking, or trace all child processes.
 
 ```js
-// Allow only specific executables
+// Allow only specific executables. npm scripts run through sh.
 const result = await new SaferExec()
-  .allowExec("node", "npx", "corepack")
+  .allowExec("node", "npx", "sh")
   .run("npm", ["install"]);
 
 // Block specific executables (takes precedence over allow list)
@@ -1056,6 +1056,14 @@ const result = await new SaferExec().traceExec().run("npm", ["install"]);
 
 console.log(result.auditLog); // process-exec entries with command lines and PIDs
 ```
+
+`allowExec` limits which programs may start. The command itself is always allowed. A name stands for every program of that name in the command's `PATH`, in `/bin`, `/usr/bin` and `/usr/local/bin`, and on macOS in the active developer directory. A path allows that file, and a directory allows every program below it. For a script, the interpreter on its `#!` line is allowed as well, including the program that `env` starts. Everything else has to be listed, such as the `sh` that npm runs scripts with. An entry that matches no program gives a warning, and `"*"` allows every program.
+
+`blockExec` takes precedence, so `allowExec` adds nothing to a policy with `blockExec: ["*"]`, which most built-in policies have.
+
+On Linux, `allowExec` needs Landlock (kernel 5.13 or later). Where it cannot be enforced, on older Linux kernels, on Windows without `blockFork` and on OpenBSD, the engine warns and a strict run fails.
+
+The list applies to program files, not to what an allowed program does. An allowed interpreter runs any script it can read. On Linux the dynamic loader has to be allowed for programs that use it, and it can start any program that the command can read. A program with several functions, such as BusyBox, is one file: allowing `sh` on Alpine allows all of its commands. Do not list a program in a path that the command can write to, because the command can replace it.
 
 On macOS these map to Seatbelt `process-exec` and `process-fork` rules. On Linux they add seccomp-bpf filters for `clone`, `fork`, `vfork`, and `execve` syscalls.
 

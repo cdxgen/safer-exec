@@ -46,6 +46,10 @@ go/                           — Go engine (platform-specific sandboxing)
     engine_linux.go           — Linux: namespaces + seccomp + Landlock (net + fs) + cgroup
     engine_openbsd.go         — OpenBSD: unveil(2) + pledge(2) engine
     engine_windows.go         — Windows: MXC ProcessContainer (wxc-exec.exe) + job objects
+    allowexec_unix.go         — allowExec: names, paths and #! interpreters to program files (Linux, macOS);
+                                allowexec_linux.go holds the Landlock ruleset, allowexec_darwin.go the
+                                macOS program directories
+    links_unix.go             — link resolution that does not trust links in writable grants
     nnp_nonlinux.go           — no-op no_new_privs stub for non-Linux builds
     engine_linux_amd64.go     — x86_64 syscall numbers
     engine_linux_arm64.go     — arm64 syscall numbers

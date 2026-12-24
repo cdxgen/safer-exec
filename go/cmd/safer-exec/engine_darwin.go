@@ -1022,18 +1022,16 @@ func writeExecDeny(sb *strings.Builder, path, resolvedCmd string) {
 	}
 }
 
-// resolvePath returns path with every link in it resolved. The part that does
-// not exist is kept as it is.
-func resolvePath(path string) string {
-	path = filepath.Clean(path)
-	if real, err := filepath.EvalSymlinks(path); err == nil {
-		return real
+// writeNamedExecDeny blocks a blockExec entry: a path, or a name looked up in
+// the system's program directories.
+func writeNamedExecDeny(sb *strings.Builder, item, resolvedCmd string) {
+	if filepath.IsAbs(item) {
+		writeExecDeny(sb, item, resolvedCmd)
+		return
 	}
-	parent := filepath.Dir(path)
-	if parent == path {
-		return path
+	for _, dir := range systemProgramDirs {
+		writeExecDeny(sb, filepath.Join(dir, item), resolvedCmd)
 	}
-	return filepath.Join(resolvePath(parent), filepath.Base(path))
 }
 
 // withResolved returns every path and, after it, its resolved form where that
@@ -1066,14 +1064,6 @@ var systemReadPaths = []string{
 
 // systemLinks are links that macOS itself ships.
 var systemLinks = map[string]bool{"/tmp": true, "/var": true, "/etc": true}
-
-// linkFollower follows the links in the path grants of a run. A link that an
-// earlier run may have planted, because it lies in a writable grant, is followed
-// only into another grant.
-type linkFollower struct {
-	writeRoots         []string // where links may have been planted
-	readable, writable []string // where such a link may lead
-}
 
 func newLinkFollower(cfg config.ExecConfig) *linkFollower {
 	f := &linkFollower{writeRoots: []string{"/private/tmp"}}
@@ -1117,43 +1107,6 @@ func (f *linkFollower) followGrant(p string) (real string, planted bool) {
 	return real, true
 }
 
-// follow resolves every link in p, and reports whether one of them lies in a
-// writable grant.
-func (f *linkFollower) follow(p string) (real string, planted bool) {
-	current, rest, links := "/", filepath.Clean(p), 0
-	for rest != "" {
-		name, tail, _ := strings.Cut(strings.TrimLeft(rest, "/"), "/")
-		rest = tail
-		if name == ".." {
-			current = filepath.Dir(current)
-			continue
-		}
-		at := filepath.Join(current, name)
-		target, err := os.Readlink(at)
-		if err != nil {
-			current = at
-			continue
-		}
-		if links++; links > 64 {
-			return p, true
-		}
-		planted = planted || withinAny(at, f.writeRoots)
-		if filepath.IsAbs(target) {
-			current = "/"
-		}
-		rest = target + "/" + tail
-	}
-	return current, planted
-}
-
-// withinAny reports whether path is one of roots or lies below one.
-func withinAny(path string, roots []string) bool {
-	return slices.ContainsFunc(roots, func(root string) bool {
-		root = strings.TrimSuffix(root, "/")
-		return path == root || strings.HasPrefix(path, root+"/")
-	})
-}
-
 // resolve returns each path and its resolved form, except for the paths that a
 // link leads out of allowed.
 func (f *linkFollower) resolve(kind string, paths, allowed []string) []string {
@@ -1185,21 +1138,6 @@ func resolveGrants(cfg config.ExecConfig) pathGrants {
 		write:      f.resolve("write path", cfg.WritePaths, f.writable),
 		settings:   f.resolve("settings path", cfg.SettingsPaths, f.readable),
 	}
-}
-
-// allowedExecutable returns path and, where links lead somewhere else, its
-// resolved form. A link in a writable grant is not followed, as an earlier run
-// may have planted it to have another program allowed.
-func (f *linkFollower) allowedExecutable(path string) []string {
-	real, planted := f.follow(path)
-	if real == filepath.Clean(path) {
-		return []string{path}
-	}
-	if planted {
-		warnf("allowed executable %s leads through a link in a writable path to %s; it is not followed. Pass the real path to allow it.", path, real)
-		return []string{path}
-	}
-	return []string{path, real}
 }
 
 // buildSeatbeltProfile generates a macOS Seatbelt profile from the config.
@@ -1254,7 +1192,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 		resolvedCmd = cfg.Cmd
 	}
 
-	if len(cfg.BlockExec) > 0 {
+	if len(cfg.BlockExec) > 0 && (hasWildcard(cfg.BlockExec) || !allowExecActive(cfg)) {
 		if hasWildcard(cfg.BlockExec) {
 			// Wildcard blocks all subprocess execs, so we only allow the target command itself and common shell variants if it is a shell
 			if resolvedCmd != "" {
@@ -1270,48 +1208,21 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 		} else {
 			sb.WriteString("(allow process-exec)\n")
 			for _, item := range cfg.BlockExec {
-				if filepath.IsAbs(item) {
-					writeExecDeny(&sb, item, resolvedCmd)
-				} else {
-					writeExecDeny(&sb, "/bin/"+item, resolvedCmd)
-					writeExecDeny(&sb, "/usr/bin/"+item, resolvedCmd)
-					writeExecDeny(&sb, "/usr/local/bin/"+item, resolvedCmd)
-				}
+				writeNamedExecDeny(&sb, item, resolvedCmd)
 			}
 		}
-	} else if len(cfg.AllowExec) > 0 {
-		// Only allow specified paths/names and the target command itself
-		if resolvedCmd != "" {
-			writeExecRule(&sb, "allow", resolvedCmd)
-			if strings.HasSuffix(resolvedCmd, "/sh") || strings.HasSuffix(resolvedCmd, "/bash") || strings.HasSuffix(resolvedCmd, "/zsh") || strings.HasSuffix(resolvedCmd, "/fish") {
-				sb.WriteString("(allow process-exec (literal \"/bin/bash\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/bin/zsh\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/bin/sh\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/usr/local/bin/fish\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/opt/homebrew/bin/fish\"))\n")
-			}
+	} else if allowExecActive(cfg) {
+		// Only the command, the programs allowExec names and the interpreters
+		// they need may start.
+		allowed := resolveAllowExec(cfg, newLinkFollower(cfg))
+		for _, p := range allowed.files {
+			sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", p))
 		}
-		links := newLinkFollower(cfg)
-		for _, item := range cfg.AllowExec {
-			if filepath.IsAbs(item) {
-				for _, p := range links.allowedExecutable(item) {
-					sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", p))
-					sb.WriteString(fmt.Sprintf("(allow process-exec (subpath %q))\n", p))
-				}
-			} else {
-				for _, dir := range []string{"/bin/", "/usr/bin/", "/usr/local/bin/"} {
-					for _, p := range links.allowedExecutable(dir + item) {
-						sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", p))
-					}
-				}
-			}
-			if item == "sh" || item == "bash" || item == "zsh" || item == "fish" {
-				sb.WriteString("(allow process-exec (literal \"/bin/bash\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/bin/zsh\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/bin/sh\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/usr/local/bin/fish\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/opt/homebrew/bin/fish\"))\n")
-			}
+		for _, p := range allowed.dirs {
+			sb.WriteString(fmt.Sprintf("(allow process-exec (subpath %q))\n", p))
+		}
+		for _, item := range cfg.BlockExec {
+			writeNamedExecDeny(&sb, item, resolvedCmd)
 		}
 	} else {
 		sb.WriteString("(allow process-exec)\n")
@@ -1665,16 +1576,6 @@ func dedupeStrings(in []string) []string {
 		}
 	}
 	return out
-}
-
-// hasWildcard checks if a slice contains the "*" wildcard.
-func hasWildcard(items []string) bool {
-	for _, item := range items {
-		if item == "*" {
-			return true
-		}
-	}
-	return false
 }
 
 // resolveIPs resolves hostnames to IP addresses.

@@ -60,7 +60,7 @@ The macOS line is the one analysts most often get wrong: Seatbelt has no destina
 | Process count | `RLIMIT_NPROC` | cgroup `pids.max` | Job active-process limit |
 | I/O rate limits | no | cgroup `io.max` on the real backing devices | no |
 | Fork blocking | Seatbelt process rules | seccomp | job limit; not enforced for `.bat`/`.cmd`, whose two interpreter slots any child can use |
-| Exec allow/block | Seatbelt | seccomp | enforced when the binary is unreachable inside the container or via fork block; otherwise reported as not enforced |
+| Exec allow/block | Seatbelt | Landlock for `allowExec`, seccomp for `blockExec: ["*"]` | enforced when the binary is unreachable inside the container or via fork block; otherwise reported as not enforced |
 | Die with parent | no | `PR_SET_PDEATHSIG` | job teardown on close |
 | Orphan reaping | no | PID 1 reaper in the PID namespace | job object |
 

@@ -1359,20 +1359,22 @@ export class SaferExec extends EventEmitter {
   /**
    * Restrict which executables the sandboxed process can run.
    *
-   * When allowExec is set, the command can only exec the specified
-   * binary names. This prevents npm from spawning unexpected tools.
-   * Block list takes precedence: an executable in both allow and block
-   * lists is blocked.
+   * When allowExec is set, only the command itself, the listed programs and
+   * the interpreters on their #! lines can start. This prevents npm from
+   * spawning unexpected tools. Block list takes precedence: an executable in
+   * both allow and block lists is blocked.
    *
-   * On macOS this becomes (allow process-exec (file ...)) Seatbelt rules.
-   * On Linux this is enforced via seccomp-bpf execve tracing.
+   * On macOS this becomes Seatbelt process-exec rules. On Linux it is
+   * enforced with Landlock (kernel 5.13 or later). Where it cannot be
+   * enforced (older kernels, OpenBSD, and Windows without blockFork) the
+   * engine warns, and a strict run fails.
    *
-   * @param {...string} cmds - Executable names to allow (e.g. "node", "npx")
+   * @param {...string} cmds - Names, paths or directories to allow (e.g. "node", "npx")
    * @returns {SaferExec} This instance for chaining
    *
    * @example
    * new SaferExec()
-   *   .allowExec('node', 'npx', 'corepack')
+   *   .allowExec('node', 'npx', 'sh')
    *   .run('npm', ['install']);
    */
   allowExec(...cmds) {

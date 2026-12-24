@@ -1398,6 +1398,13 @@ func runInitReduced(cfg config.ExecConfig) error {
 		warnf("landlock filesystem: %v", err)
 	}
 
+	if err := applyLandlockExec(cfg); err != nil {
+		if cfg.Strict {
+			return fmt.Errorf("allowExec cannot be enforced: %w", err)
+		}
+		warnf("allowExec is not enforced, every program can be started: %v", err)
+	}
+
 	if err := applyLandlockScoped(cfg); err != nil {
 		if cfg.Strict {
 			return fmt.Errorf("landlock scoped: %w", err)
@@ -1624,6 +1631,13 @@ func runInit(cfg config.ExecConfig) error {
 			return fmt.Errorf("landlock filesystem: %w", err)
 		}
 		warnf("landlock filesystem: %v", err)
+	}
+
+	if err := applyLandlockExec(cfg); err != nil {
+		if cfg.Strict {
+			return fmt.Errorf("allowExec cannot be enforced: %w", err)
+		}
+		warnf("allowExec is not enforced, every program can be started: %v", err)
 	}
 
 	if err := applyLandlockScoped(cfg); err != nil {

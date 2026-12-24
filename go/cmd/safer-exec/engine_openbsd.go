@@ -18,10 +18,12 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -83,6 +85,13 @@ func pledge(promises string, execpromises string) error {
 func run(cfg config.ExecConfig) error {
 	if cfg.EnableLearn {
 		warnf("learning mode is not yet supported on OpenBSD")
+	}
+
+	if len(cfg.AllowExec) > 0 && !slices.Contains(cfg.AllowExec, "*") {
+		if cfg.Strict {
+			return errors.New("allowExec cannot be enforced on OpenBSD")
+		}
+		warnf("allowExec is not enforced on OpenBSD, every program in a granted path can be started")
 	}
 
 	// Apply resource limits via setrlimit

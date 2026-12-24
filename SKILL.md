@@ -147,8 +147,8 @@ safer-exec --audit -- npm install
 Restrict which executables can run or prevent forking:
 
 ```bash
-# Only allow node and npx
-safer-exec --allow-exec=node --allow-exec=npx -- npm run build
+# Only allow node, npx and the shell that npm runs scripts with
+safer-exec --allow-exec=node --allow-exec=npx --allow-exec=sh -- npm run build
 
 # Block shells
 safer-exec --block-exec=sh --block-exec=bash -- npm install
