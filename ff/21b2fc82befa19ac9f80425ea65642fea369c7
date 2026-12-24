@@ -1,0 +1,35 @@
+npm/src/fsdiff.test.js
+  s_9788a004718a02::t_4cad113d49f044 48-50
+npm/src/registry-settings.test.js
+  s_9788a004718a02::t_92b351bb15e4a8 578-580
+tests/exhaustion.test.js
+  s_0006fa0aacffc5::t_91f60503fee68c 61,70
+tests/integration.test.js
+  s_0006fa0aacffc5::t_881c26a2f09694 130,311-312
+tests/security.test.js
+  s_0006fa0aacffc5::t_8c67c798b0017c 315,319-321,341,566-569,597-599
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ff21b2fc82befa19ac9f80425ea65642fea369c7",
+  "prompts": {},
+  "sessions": {
+    "s_0006fa0aacffc5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d3c4075b-78ba-4fe0-9c8d-5a3ae8ca2085",
+        "model": "unknown"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    },
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
