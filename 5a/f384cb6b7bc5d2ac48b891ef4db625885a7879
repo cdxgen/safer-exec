@@ -1,0 +1,21 @@
+go/internal/learner/learner.go
+  s_9788a004718a02::t_48f7c9db031337 172-173
+go/internal/learner/proxy_test.go
+  s_9788a004718a02::t_48f7c9db031337 1-23
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5af384cb6b7bc5d2ac48b891ef4db625885a7879",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
