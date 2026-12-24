@@ -31,7 +31,7 @@ func TestFileAndNetworkRules(t *testing.T) {
 	}
 	script := fmt.Sprintf(`echo more >> %s && echo granted-write
 cat %s && echo secret-read
-echo x >> %s && echo secret-write
+echo x >> %s
 (echo x > /dev/udp/127.0.0.1/9) && echo udp
 kill -0 %d && echo signal
 echo done`, granted, secret, secret, os.Getpid())
@@ -46,7 +46,13 @@ echo done`, granted, secret, secret, os.Getpid())
 	if !strings.Contains(stdout, "granted-write") {
 		t.Error("a file with a write grant is not writable")
 	}
-	if strings.Contains(stdout, "secret-") {
+	// In full isolation the path can lead to a new file in the sandbox's own
+	// root, so only the real file tells whether the write got out.
+	content, err := os.ReadFile(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stdout, "secret-read") || string(content) != "content\n" {
 		if reduced && landlockABI() == 0 {
 			if !strings.Contains(stderr, "does not provide Landlock") {
 				t.Error("no warning that the files are not protected")

@@ -218,6 +218,8 @@ an attacker server over 443). When host-pinning is requested:
 - **macOS:** `RLIMIT_CPU` limits the CPU time of each process and `RLIMIT_NPROC` the number of processes. Memory is not limited on Apple silicon, where the kernel refuses `RLIMIT_AS`: the engine warns, and `strict` refuses the run.
 - **Windows:** A job object around the launcher enforces job-wide committed memory, a CPU-rate hard cap and the active-process count; see §3.18.
 
+A command that can write to `/sys/fs/cgroup` can raise its limits or move to another cgroup. When a limit is set and a writable path reaches that directory, the engine warns, and `strict` refuses the run.
+
 **Residual risk:**
 
 - Memory, CPU, and process limits default to 0 (unlimited). The timeout defaults to 60 seconds. Users should explicitly set `maxMemory`, `maxCPUCores`, and `maxProcesses` for production use. Sensible recommendations: 512 MB memory, 1.0 CPU core, 100 processes.
@@ -665,6 +667,20 @@ From the first ClientHello the proxy also records what the client offered: the `
 - The run registry only sees runs of the same user that registered. A workload in another sandbox technology, or under another user, is not compared. On Linux and Windows, a policy that grants the user's cache directory lets the workload forge or delete records; the engine bounds and validates what it reads, so this skews findings but cannot hang or crash the engine.
 - In reduced isolation there is no PID namespace, so a process can outlive the run. Once the engine stops serving the watch, that process gets `ENOSYS` from the watched network calls.
 - Linux sandboxes share the host kernel. Kernel and VM escapes like those in the report are outside what a process sandbox can contain; run adversarial agents inside a microVM, with safer-exec as the inner layer.
+
+### 3.22 Orphaned Sandboxes
+
+**Threat:** The caller or the engine ends and the sandboxed command keeps running, or keeps the caller waiting past its timeout.
+
+**Impact:** Processes consume resources and keep their access to the granted paths and the network after nobody is watching them.
+
+**How isolation works:** With `dieWithParent`, the Node wrapper ends active runs when Node.js exits. The Linux and macOS engines stop the sandbox when their parent dies and on SIGTERM, SIGINT and SIGHUP. On Linux, a supervisor holding a pipe to the engine kills the command when the engine dies without doing so. At a timeout the wrapper kills the engine's process group and closes the output pipes a second later.
+
+**Residual risk:**
+
+- In reduced isolation there is no PID namespace. The supervisor finds descendants through `/proc`; before Linux 6.12, which lets Landlock restrict signals, a workload can kill the supervisor, which runs as the same user, and leave the command's own processes behind. Without `dieWithParent`, processes the command started survive a timeout.
+- A SIGKILL of the engine skips its cleanup: a cgroup or temporary directory can be left behind.
+- On macOS nothing stops the command when the engine itself is killed with SIGKILL. The OpenBSD engine does not watch its parent, so a Node.js process ended by a signal it does not handle leaves its runs active there.
 
 ## 4. Platform-Aware Policies
 

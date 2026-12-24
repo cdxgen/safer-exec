@@ -297,6 +297,41 @@ func TestRun_SignalToTheProcessGroup(t *testing.T) {
 	checkNoTempFiles(t, tmp)
 }
 
+// The parent takes the reader of the engine's output with it. The engine leads
+// a process group, as it does under the Node wrapper.
+func TestRun_ParentDies(t *testing.T) {
+	tmp, work := scratch(t)
+	cfg := sleepers(work)
+	cfg.DieWithParent = true
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := exec.Command("/bin/sh", "-c", `set -m; "$0" & wait`, os.Args[0])
+	parent.Env = append(os.Environ(), "SAFER_EXEC_TEST_ENGINE=1")
+	parent.Stdin = bytes.NewReader(data)
+	parent.Stdout, parent.Stderr = writer, writer
+	if err := parent.Start(); err != nil {
+		t.Fatal(err)
+	}
+	writer.Close()
+	pids := recordedPIDs(t, filepath.Join(work, "pids"), 2)
+	reader.Close()
+	_ = parent.Process.Kill()
+	_ = parent.Wait()
+	checkGone(t, pids)
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if left, _ := filepath.Glob(filepath.Join(tmp, "safer-exec-profile-*")); len(left) == 0 {
+			break
+		}
+	}
+	checkNoTempFiles(t, tmp)
+}
+
 func TestRun_SignalWithoutDieWithParent(t *testing.T) {
 	tmp, work := scratch(t)
 	p := startEngine(t, sleepers(work), true)

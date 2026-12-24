@@ -47,7 +47,8 @@ go/                           — Go engine (platform-specific sandboxing)
     supervise_darwin.go       — macOS: timeout, signals and killing the command's process tree
     engine_linux.go           — Linux: namespaces + seccomp + Landlock (net + fs) + cgroup
     cgroup_linux.go           (Linux) delegated systemd scope for resource limits, report of limits that were hit
-    pidns_linux.go            (Linux) --spawn-init, the parent of the inner process (PID namespace, exit code)
+    pidns_linux.go            (Linux) --spawn-init, the supervisor of the command (PID namespace, exit code, killing descendants)
+    lifetime_linux.go         (Linux) dieWithParent: stops a run on signals and when the engine or its parent dies
     engine_openbsd.go         — OpenBSD: unveil(2) + pledge(2) engine
     engine_windows.go         — Windows: MXC ProcessContainer (wxc-exec.exe) + job objects
     allowexec_unix.go         — allowExec: names, paths and #! interpreters to program files (Linux, macOS);
@@ -276,7 +277,7 @@ The following features were added as hardening measures. Some are now enabled by
 | Cross-ns FD Binding  | `bindFds`              | Bind-mount pre-opened file descriptors into the sandbox. Enables privileged parent → sandbox FD handoff.                      |
 | Exclusive File Locks | `lockFiles` (enhanced) | LockFileSpec now supports `exclusive: true` for `LOCK_EX` semantics. `lockFilesExclusive()` convenience method added.         |
 | setUpDev             | `setUpDev`             | Minimal `/dev` setup inside sandbox (null, zero, random, urandom, tty). Enabled by default.                                   |
-| dieWithParent        | `dieWithParent`        | Kill sandboxed process when parent exits (PR_SET_PDEATHSIG). Enabled by default.                                              |
+| dieWithParent        | `dieWithParent`        | Stop the sandbox when the engine or its parent ends. Enabled by default.                                              |
 | newSession           | `newSession`           | Disconnect from controlling terminal (setsid). Enabled by default.                                                            |
 | bindUseFd            | `bindUseFd`            | FD-based bind mounts with TOCTTOU safety checks. Opt-in.                                                                      |
 

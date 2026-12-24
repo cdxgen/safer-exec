@@ -29,6 +29,7 @@ import { parseArgs } from 'node:util';
 import { SaferExec } from './index.js';
 import { runPipe, resolveBinaryPath } from './runner.js';
 import { writeFileSync, readFileSync, appendFileSync } from 'node:fs';
+import { constants as osConstants } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -146,7 +147,7 @@ Options:
       --allow-hidden          Allow access to hidden files and directories (blocked by default)
       --allow-listen=<list>   Comma-separated list of IP addresses or ip:port strings to allow listening on (blocked by default)
       --no-set-up-dev         Disable minimal /dev setup (default: enabled, Linux only)
-      --no-die-with-parent    Disable PR_SET_PDEATHSIG orphan prevention (default: enabled, Linux only)
+      --no-die-with-parent    Let the command outlive safer-exec (default: the sandbox is stopped with it)
       --no-new-session        Disable setsid() terminal disconnect (default: enabled, Linux only)
       --bind-use-fd           Enable fd-based bind mounting for TOCTTOU safety (Linux only)
       --tmp-overlay=<path>    Create an ephemeral writable overlay at path (repeatable, Linux only)
@@ -1296,6 +1297,12 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
         process.stderr.write(`[safer-exec] Warning: failed to write audit entry to file: ${err.message}\n`);
       }
     });
+  }
+
+  // Exit on a signal, so that the runner's 'exit' listener ends the run; a
+  // signal that ends Node on its own does not reach it.
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    process.once(signal, () => process.exit(128 + osConstants.signals[signal]));
   }
 
   // Run the command

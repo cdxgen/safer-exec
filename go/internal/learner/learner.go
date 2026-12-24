@@ -32,6 +32,12 @@ type Learner struct {
 
 	proxyPort int               // see UseProxy
 	proxyEnv  map[string]string // see UseProxy
+
+	// Prepare, when set, adjusts each command before it is started.
+	Prepare func(*exec.Cmd)
+	// Stopped, when set and true, keeps a session that was cut short from
+	// being written to the policy file.
+	Stopped func() bool
 }
 
 // New creates a new Learner.
@@ -82,6 +88,14 @@ func (l *Learner) Learn(cfg config.ExecConfig) (*config.PolicyFile, error) {
 	return l.learnBasic(cfg, cmd, args, env, cfg.WorkingDir)
 }
 
+// run runs a command of the learning session.
+func (l *Learner) run(c *exec.Cmd) error {
+	if l.Prepare != nil {
+		l.Prepare(c)
+	}
+	return c.Run()
+}
+
 // learnWithStrace uses strace to capture all syscalls.
 func (l *Learner) learnWithStrace(cfg config.ExecConfig, stracePath, cmd string, args, env []string, workDir string) (*config.PolicyFile, error) {
 	// strace flags:
@@ -111,7 +125,7 @@ func (l *Learner) learnWithStrace(cfg config.ExecConfig, stracePath, cmd string,
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
 
-	if err := c.Run(); err != nil {
+	if err := l.run(c); err != nil {
 		// Continue even if command fails — we still learn from what happened
 	}
 
@@ -209,7 +223,7 @@ func (l *Learner) learnBasic(cfg config.ExecConfig, cmd string, args, env []stri
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
 
-	_ = c.Run()
+	_ = l.run(c)
 
 	// Capture post-execution network state
 	postConns := getNetworkConnections()
@@ -249,7 +263,7 @@ func (l *Learner) learnBasic(cfg config.ExecConfig, cmd string, args, env []stri
 // when cfg.PolicyFilePath is set, and writes the merged result back atomically.
 // Returns the (possibly merged) policy.
 func (l *Learner) mergeAndWrite(cfg config.ExecConfig, observed *config.PolicyFile) *config.PolicyFile {
-	if cfg.PolicyFilePath == "" {
+	if cfg.PolicyFilePath == "" || (l.Stopped != nil && l.Stopped()) {
 		return observed
 	}
 

@@ -20,6 +20,25 @@ import (
 // stop the command and remove its temporary files before it exits.
 type signalWatch chan os.Signal
 
+// startParent is the engine's parent at startup.
+var startParent = os.Getppid()
+
+// watchParent reports the death of the engine's parent as a SIGTERM, until
+// done is closed. macOS has no parent death signal.
+func (w signalWatch) watchParent(done <-chan struct{}) {
+	for os.Getppid() == startParent {
+		select {
+		case <-done:
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	select {
+	case w <- syscall.SIGTERM:
+	case <-done:
+	}
+}
+
 // watchSignals catches the signals that ask the engine to end. One that was
 // ignored when the engine started, as under nohup, stays ignored.
 func watchSignals() signalWatch {
@@ -29,10 +48,19 @@ func watchSignals() signalWatch {
 			signal.Notify(w, s)
 		}
 	}
+	// When the parent dies, so does the reader of the engine's stdout and
+	// stderr. A write there must not end the engine before it has cleaned up.
+	signal.Notify(brokenPipes, syscall.SIGPIPE)
 	return w
 }
 
-func (w signalWatch) stop() { signal.Stop(w) }
+// brokenPipes receives SIGPIPE, which nothing reads.
+var brokenPipes = make(chan os.Signal, 1)
+
+func (w signalWatch) stop() {
+	signal.Stop(w)
+	signal.Stop(brokenPipes)
+}
 
 // received returns a signal that arrived, waiting at most for the given time,
 // or 0.
@@ -78,7 +106,7 @@ func (e commandEnd) err() error {
 
 // supervise runs cmd until it ends, cfg's timeout passes or the engine is asked
 // to end. The timeout stops the command and everything it started. A signal to
-// the engine does the same with dieWithParent; without it the command is left
+// the engine and the death of its parent do the same with dieWithParent; without it the command is left
 // running, as on Linux. The error is set when the command could not be started.
 func (w signalWatch) supervise(cmd *exec.Cmd, cfg config.ExecConfig) (commandEnd, error) {
 	if s := w.received(0); s != 0 {
@@ -91,6 +119,11 @@ func (w signalWatch) supervise(cmd *exec.Cmd, cfg config.ExecConfig) (commandEnd
 
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	if cfg.DieWithParent {
+		ended := make(chan struct{})
+		defer close(ended)
+		go w.watchParent(ended)
+	}
 
 	var timeout <-chan time.Time
 	if cfg.TimeoutMs > 0 {

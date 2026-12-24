@@ -128,7 +128,7 @@ func inReducedIsolation(cfg config.ExecConfig) error {
 	var events []config.HTTPAccessEntry
 	var done <-chan struct{}
 	var stop chan struct{}
-	return runReduced(cfg, data, self, nil, nil, false, &events, &done, &stop)
+	return runReduced(cfg, nil, data, self, nil, nil, false, &events, &done, &stop)
 }
 
 // TestPlantedLinksAreNotFollowed runs commands that write through a link which

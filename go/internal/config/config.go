@@ -427,9 +427,11 @@ type ExecConfig struct {
 	// the MS_REC loophole. Linux-only.
 	SubmountEnforce bool `json:"submountEnforce,omitempty"`
 
-	// DieWithParent, when true, ensures the sandboxed process receives SIGKILL
-	// when its parent process dies (PR_SET_PDEATHSIG). Prevents orphaned sandbox
-	// processes in CI/CD environments. Linux-only.
+	// DieWithParent, when true, kills the sandbox when the engine dies, and has
+	// the engine stop it and clean up on SIGTERM, SIGINT, SIGHUP and the death
+	// of its own parent. Prevents orphaned sandbox processes in CI/CD
+	// environments. On macOS nothing remains to kill the sandbox when the engine
+	// itself is killed with SIGKILL. Linux and macOS.
 	DieWithParent bool `json:"dieWithParent,omitempty"`
 
 	// NewSession, when true, calls setsid() to disconnect the sandboxed process

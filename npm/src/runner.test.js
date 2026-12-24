@@ -72,6 +72,8 @@ describe('run', () => {
     strict.equal(engineExitCode(137, null, false), 137);
     strict.equal(engineExitCode(null, 'SIGKILL', false), 137);
     strict.equal(engineExitCode(null, 'SIGKILL', true), 1);
+    strict.equal(engineExitCode(143, null, true), 1);
+    strict.equal(engineExitCode(143, null, false), 143);
   });
 
   it('should pass environment variables', async () => {
