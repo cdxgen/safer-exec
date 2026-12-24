@@ -18,18 +18,15 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
 	"golang.org/x/sys/unix"
@@ -95,9 +92,7 @@ func run(cfg config.ExecConfig) error {
 	case cfg.DumpProfile, cfg.ValidateProfile:
 		return errors.New("OpenBSD has no sandbox profile to print or validate, the command was not run")
 	}
-	// execve replaces the engine with the command, so a timeout needs a second
-	// process that waits for it.
-	if cfg.TimeoutMs > 0 {
+	if needsSupervisor(cfg) {
 		return supervise(cfg)
 	}
 
@@ -207,72 +202,6 @@ func run(cfg config.ExecConfig) error {
 		return fmt.Errorf("starting %s: %w (a program outside the read paths is hidden)", cmdPath, err)
 	}
 	return fmt.Errorf("starting %s: %w", cmdPath, err)
-}
-
-// supervise runs cfg in a second engine process and ends it, with exit code
-// 124, when the timeout passes. The command shares the user with this process,
-// so the timeout does not hold against a command that works to escape it.
-func supervise(cfg config.ExecConfig) error {
-	self, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("finding the engine for the timeout: %w", err)
-	}
-	timeout := time.Duration(cfg.TimeoutMs) * time.Millisecond
-	cfg.TimeoutMs = 0
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		return err
-	}
-	cmd := exec.Command(self, "--init")
-	cmd.Env = append(os.Environ(), "SAFER_EXEC_CONFIG_PATH=", "SAFER_EXEC_CONFIG="+string(data))
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if reportActive() {
-		cmd.ExtraFiles = []*os.File{reportOut}
-		cmd.Env = append(cmd.Env, "SAFER_EXEC_REPORT_FD=3")
-	}
-	// Without a terminal the command gets a process group of its own, which the
-	// timeout kills with everything in it. With one it stays in the foreground
-	// group, where it can read and gets Ctrl-C itself.
-	_, noTerminal := unix.IoctlGetTermios(0, unix.TIOCGETA)
-	group := noTerminal != nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: group}
-
-	signals := make(chan os.Signal, 8)
-	for _, s := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT} {
-		if !signal.Ignored(s) {
-			signal.Notify(signals, s)
-		}
-	}
-	defer signal.Stop(signals)
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("starting the engine: %w", err)
-	}
-	target := cmd.Process.Pid
-	if group {
-		target = -target
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	expired := time.After(timeout)
-	for {
-		select {
-		case s := <-signals:
-			if group || s == syscall.SIGTERM || s == syscall.SIGHUP {
-				_ = syscall.Kill(target, s.(syscall.Signal))
-			}
-		case <-expired:
-			_ = syscall.Kill(target, syscall.SIGKILL)
-			<-done
-			return &ExitError{Code: 124}
-		case err := <-done:
-			var exit *exec.ExitError
-			if errors.As(err, &exit) {
-				return &ExitError{Code: exitCodeOf(exit.ProcessState)}
-			}
-			return err
-		}
-	}
 }
 
 // unenforced returns the protections that cfg asks for and this engine cannot

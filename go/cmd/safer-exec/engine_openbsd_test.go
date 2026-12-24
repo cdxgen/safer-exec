@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,7 +13,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -449,39 +447,6 @@ func TestRun_OpenBSD_Timeout(t *testing.T) {
 	time.Sleep(time.Second)
 	if pidAlive(pid) {
 		t.Errorf("the command's child %d outlived the timeout", pid)
-	}
-}
-
-// TestRun_OpenBSD_Signal checks that a signal that ends the engine reaches the
-// command.
-func TestRun_OpenBSD_Signal(t *testing.T) {
-	cfg := shell("trap 'echo terminated; exit 3' TERM; echo ready; while :; do sleep 1; done")
-	cfg.TimeoutMs = 60000
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(os.Args[0], "--init")
-	cmd.Env = append(os.Environ(), "SAFER_EXEC_CONFIG="+string(data))
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	lines := bufio.NewReader(stdout)
-	if line, err := lines.ReadString('\n'); line != "ready\n" {
-		t.Fatalf("%q, %v", line, err)
-	}
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	if line, err := lines.ReadString('\n'); line != "terminated\n" {
-		t.Errorf("%q, %v", line, err)
-	}
-	if got := exitStatus(t, cmd.Wait()); got != 3 {
-		t.Errorf("exit code %d, want 3", got)
 	}
 }
 
