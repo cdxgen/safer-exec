@@ -3,11 +3,47 @@
 package main
 
 import (
+	"bytes"
+	"debug/elf"
+	"io"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
 )
+
+// TestELFLoader compares elfLoader with debug/elf and checks that no value in
+// the headers can crash it.
+func TestELFLoader(t *testing.T) {
+	data, err := os.ReadFile("/bin/sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := elf.NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := ""
+	for _, prog := range file.Progs {
+		if prog.Type == elf.PT_INTERP {
+			name, _ := io.ReadAll(prog.Open())
+			want = strings.TrimRight(string(name), "\x00")
+		}
+	}
+	if got := elfLoader(bytes.NewReader(data)); got != want || got == "" {
+		t.Errorf("loader = %q, want %q", got, want)
+	}
+	for at := range 64 + 13*56 {
+		for _, value := range []byte{0, 1, 2, 0x7f, 0xff} {
+			old := data[at]
+			data[at] = value
+			elfLoader(bytes.NewReader(data))
+			elfLoader(bytes.NewReader(data[:at]))
+			data[at] = old
+		}
+	}
+}
 
 // TestAllowExecRestrictsPrograms runs a shell that starts one program allowExec
 // names and one that it does not.

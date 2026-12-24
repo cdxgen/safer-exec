@@ -4,9 +4,11 @@ package main
 
 import (
 	"debug/elf"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -23,22 +25,62 @@ func platformProgramDirs() []string { return nil }
 // platformHelpers returns the dynamic loader of an ELF program. The kernel
 // opens it for execution too.
 func platformHelpers(path string) []string {
-	f, err := elf.Open(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
-	for _, prog := range f.Progs {
-		if prog.Type != elf.PT_INTERP {
-			continue
-		}
-		data, err := io.ReadAll(io.LimitReader(prog.Open(), 4096))
-		if err != nil {
-			return nil
-		}
-		return []string{strings.TrimRight(string(data), "\x00")}
+	if loader := elfLoader(f); filepath.IsAbs(loader) {
+		return []string{loader}
 	}
 	return nil
+}
+
+// elfLoader returns the dynamic loader that an ELF program names, or "". It
+// reads the program headers only: an earlier run may have written the program,
+// and debug/elf allocates as much memory as the file asks for.
+func elfLoader(r io.ReaderAt) string {
+	read := func(offset, size uint64) []byte {
+		data := make([]byte, size)
+		if n, _ := r.ReadAt(data, int64(offset&(1<<63-1))); n < len(data) {
+			return nil
+		}
+		return data
+	}
+	header := read(0, 52)
+	if header == nil || string(header[:4]) != elf.ELFMAG {
+		return ""
+	}
+	var order binary.ByteOrder = binary.LittleEndian
+	if elf.Data(header[elf.EI_DATA]) == elf.ELFDATA2MSB {
+		order = binary.BigEndian
+	}
+	// Where the headers of 32-bit and 64-bit files keep the same fields.
+	word := func(b []byte, at int) uint64 { return uint64(order.Uint32(b[at:])) }
+	table, sizeAt, offsetAt, lengthAt, entry := uint64(0), 42, 4, 16, uint64(32)
+	if elf.Class(header[elf.EI_CLASS]) == elf.ELFCLASS64 {
+		if header = read(0, 64); header == nil {
+			return ""
+		}
+		word = func(b []byte, at int) uint64 { return order.Uint64(b[at:]) }
+		table, sizeAt, offsetAt, lengthAt, entry = word(header, 32), 54, 8, 32, 56
+	} else {
+		table = word(header, 28)
+	}
+	if uint64(order.Uint16(header[sizeAt:])) != entry {
+		return ""
+	}
+	for i := range uint64(order.Uint16(header[sizeAt+2:])) {
+		segment := read(table+i*entry, entry)
+		if segment == nil {
+			return ""
+		}
+		if elf.ProgType(order.Uint32(segment)) == elf.PT_INTERP {
+			name := read(word(segment, offsetAt), min(word(segment, lengthAt), 4096))
+			return strings.TrimRight(string(name), "\x00")
+		}
+	}
+	return ""
 }
 
 // applyLandlockExec limits the programs that this thread and its children can

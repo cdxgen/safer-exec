@@ -170,11 +170,11 @@ func isUserNamespaceRestricted() bool {
 	return cmd.Run() != nil
 }
 
-// isUnshareFlagSupported checks whether the system's unshare binary supports
-// the given flag (e.g., "-t" for time namespace, "-i" for IPC namespace).
-// Returns true if `unshare <flag> /bin/true` succeeds.
+// isUnshareFlagSupported checks whether the kernel and the system's unshare
+// binary support the namespace of the given flag ("-T" for time, "-i" for IPC).
+// An ordinary user can only create one together with a user namespace.
 func isUnshareFlagSupported(flag string) bool {
-	cmd := exec.Command(unshareTool(), flag, "/bin/true")
+	cmd := exec.Command(unshareTool(), "-U", "-r", flag, "/bin/true")
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	return cmd.Run() == nil
@@ -365,8 +365,8 @@ func run(cfg config.ExecConfig) error {
 	// Use system unshare to create namespaces before Go starts
 	// (the PID namespace comes from spawnInit)
 	unshareArgs := []string{"-U", "-m", "--fork", "-u", "-r"}
-	if isUnshareFlagSupported("-t") {
-		unshareArgs = append(unshareArgs, "-t")
+	if isUnshareFlagSupported("-T") {
+		unshareArgs = append(unshareArgs, "-T")
 	}
 	if isUnshareFlagSupported("-i") {
 		unshareArgs = append(unshareArgs, "-i")

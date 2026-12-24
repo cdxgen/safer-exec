@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -96,6 +97,31 @@ func joinCgroup(t *testing.T, cfg config.ExecConfig) (string, error) {
 		})
 	}
 	return path, err
+}
+
+// TestRun_Namespaces checks that the command gets namespaces of its own.
+func TestRun_Namespaces(t *testing.T) {
+	stdout, stderr, err := runSandbox(t, config.ExecConfig{
+		Cmd: "/bin/sh", Args: []string{"-c", "for n in ipc time uts mnt pid user; do readlink /proc/self/ns/$n; done"},
+		ReadPaths: baseReadPaths(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stderr, "reduced isolation") {
+		t.Skip("user namespaces unavailable")
+	}
+	for _, name := range []string{"ipc", "time", "uts", "mnt", "pid", "user"} {
+		own, err := os.Readlink("/proc/self/ns/" + name)
+		if err != nil {
+			continue // not known to this kernel
+		}
+		if !strings.Contains(stdout, name+":[") {
+			t.Errorf("no %s namespace reported: %q", name, stdout)
+		} else if strings.Contains(stdout, own) {
+			t.Errorf("the command shares the %s namespace of the host", name)
+		}
+	}
 }
 
 // TestSetupCgroupV1 checks that the limits hold for the whole process on a host
@@ -719,11 +745,27 @@ func TestRunDiagnostics_NewFeatures(t *testing.T) {
 
 // --- Phase 1 tests: mount hardening ---
 
-// TestEnforceSubmountReadOnly verifies the function does not panic when
-// parsing /proc/self/mountinfo.
+// TestEnforceSubmountReadOnly checks that a mount below a read-only path
+// becomes read-only too.
 func TestEnforceSubmountReadOnly(t *testing.T) {
-	// / should always exist and be a mount point.
-	enforceSubmountReadOnly("/")
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{dir, sub} {
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mount("tmpfs", target, "tmpfs", 0, "size=1m"); err != nil {
+			t.Skipf("cannot mount: %v", err)
+		}
+		defer syscall.Unmount(target, syscall.MNT_DETACH)
+	}
+	enforceSubmountReadOnly(dir)
+	if err := os.WriteFile(filepath.Join(sub, "file"), nil, 0o600); !errors.Is(err, syscall.EROFS) {
+		t.Errorf("writing below the read-only path: %v", err)
+	}
 }
 
 // TestEnforceSubmountReadOnly_NonExistent ensures the function handles
