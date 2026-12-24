@@ -170,6 +170,10 @@ func isUserNamespaceRestricted() bool {
 	return cmd.Run() != nil
 }
 
+// userNamespacesRestricted is isUserNamespaceRestricted. Tests replace it to
+// run in reduced isolation.
+var userNamespacesRestricted = isUserNamespaceRestricted
+
 // isUnshareFlagSupported checks whether the kernel and the system's unshare
 // binary support the namespace of the given flag ("-T" for time, "-i" for IPC).
 // An ordinary user can only create one together with a user namespace.
@@ -193,6 +197,9 @@ func run(cfg config.ExecConfig) error {
 		return runLearn(cfg)
 	}
 	if err := prepareLimits(cfg); err != nil {
+		return err
+	}
+	if err := checkCgroupGrants(cfg); err != nil {
 		return err
 	}
 	// Handle dry-run mode
@@ -345,7 +352,7 @@ func run(cfg config.ExecConfig) error {
 	// Fall back to reduced isolation when user namespaces are blocked by kernel policy.
 	// Reduced mode skips mount/PID/network/UTS namespace isolation and filesystem pivot,
 	// but still applies seccomp-bpf syscall filtering and Landlock network confinement.
-	if isUserNamespaceRestricted() {
+	if userNamespacesRestricted() {
 		if auditR != nil {
 			auditR.Close()
 		}
@@ -1006,7 +1013,10 @@ func runDryRun(cfg config.ExecConfig) error {
 	} else {
 		cmd = exec.Command(selfPath, "--init-dryrun")
 	}
-	cmd.Env = append(config.BuildEnv(cfg.Env), "SAFER_EXEC_CONFIG="+string(cfgJSON), envCgroupParent+"="+cgroupParent)
+	// The inner process creates the cgroup under this name and execs the
+	// command, so this process removes it.
+	cg, env := prepareCgroupWatch(cfg, append(config.BuildEnv(cfg.Env), "SAFER_EXEC_CONFIG="+string(cfgJSON)))
+	cmd.Env = env
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -1032,6 +1042,7 @@ func runDryRun(cfg config.ExecConfig) error {
 	}
 
 	if err := cmd.Start(); err == nil {
+		defer func() { emitDetections(cg.finish(cfg)) }()
 		if auditR != nil {
 			cmd.ExtraFiles[0].Close()
 		}
@@ -1045,9 +1056,8 @@ func runDryRun(cfg config.ExecConfig) error {
 	if straceFile != "" {
 		events = parseStraceDryRunEvents(straceFile)
 		// The child writes the resource limits before it runs the command.
-		ownCgroup := sandboxCgroupParent() + "/safer-exec-"
 		events = slices.DeleteFunc(events, func(ev config.DryRunEvent) bool {
-			return strings.HasPrefix(ev.Path, ownCgroup)
+			return strings.HasPrefix(ev.Path, cgroupV2Root) && strings.Contains(ev.Path, "/"+cg.name)
 		})
 	}
 	result := buildDryRunResult(events, cfg.Cmd, cfg.Args)
@@ -1437,6 +1447,7 @@ func runInitReduced(cfg config.ExecConfig) error {
 		warnf("landlock scoped: %v", err)
 	}
 
+	restoreFileLimit() // before the filter, which may refuse execve
 	if err := applySeccomp(cfg); err != nil {
 		if cfg.Strict {
 			return fmt.Errorf("seccomp: %w", err)
@@ -1681,6 +1692,7 @@ func runInit(cfg config.ExecConfig) error {
 		warnf("landlock scoped: %v", err)
 	}
 
+	restoreFileLimit() // before the filter, which may refuse execve
 	if err := applySeccomp(cfg); err != nil {
 		if cfg.Strict {
 			return fmt.Errorf("seccomp: %w", err)
@@ -3881,6 +3893,14 @@ func logAuditHTTPEntry(e config.HTTPAccessEntry) {
 	}
 	data, _ := json.Marshal(entry)
 	writeAuditLine(data)
+}
+
+// restoreFileLimit gives this process back the soft limit on open files it was
+// started with, for the command to inherit. The Go runtime raises it, and
+// restores it only in syscall.Exec and os/exec, which the exec of the command
+// does not go through. An exec that cannot succeed does the restore.
+func restoreFileLimit() {
+	_ = syscall.Exec("", []string{""}, nil)
 }
 
 func execCommand(cfg config.ExecConfig) error {

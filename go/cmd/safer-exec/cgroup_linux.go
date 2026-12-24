@@ -218,6 +218,33 @@ func checkBusNamespace(socket string) error {
 	return nil
 }
 
+// checkCgroupGrants warns, and under strict mode refuses the run, when a
+// writable path of a run with limits reaches the cgroup file system: a command
+// that can write there can raise its limits or move to another cgroup.
+func checkCgroupGrants(cfg config.ExecConfig) error {
+	if len(limitControllers(cfg)) == 0 {
+		return nil
+	}
+	root := resolvePath(cgroupV2Root)
+	// Full isolation mounts the working directory writable.
+	for _, path := range append([]string{workingDir(cfg)}, cfg.WritePaths...) {
+		if path == "" {
+			continue
+		}
+		real := resolvePath(absolutePath(path))
+		if !withinAny(real, []string{root}) && !withinAny(root, []string{real}) {
+			continue
+		}
+		reason := fmt.Sprintf("the writable path %s reaches %s, where the command can raise its own limits", path, cgroupV2Root)
+		if cfg.Strict {
+			return fmt.Errorf("resource limits cannot be enforced: %s", reason)
+		}
+		warnf("resource limits can be lifted: %s", reason)
+		return nil
+	}
+	return nil
+}
+
 // writeCgroupFile writes a value to an existing cgroup file.
 func writeCgroupFile(dir, file, value string) error {
 	f, err := os.OpenFile(filepath.Join(dir, file), os.O_WRONLY, 0)
@@ -244,19 +271,36 @@ func cgroupEvent(dir, file, key string) int {
 	return 0
 }
 
+// cgroupCounter returns the number in a cgroup file that holds only one.
+func cgroupCounter(dir, file string) int {
+	data, _ := os.ReadFile(filepath.Join(dir, file))
+	n, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+	return n
+}
+
 // reportLimitEvents warns about the limits that the processes in the cgroup
 // directories ran into. The exit code alone does not tell a kill at the memory
 // limit from any other SIGKILL, and a command can outlive its killed child.
 func reportLimitEvents(cfg config.ExecConfig, dirs []string) {
-	killed, refused := 0, 0
+	killed, refused, reached := 0, 0, 0
 	for _, dir := range dirs {
+		// The kill counters also count a kill that a parent cgroup or the host
+		// called for. These count the times this cgroup was out of memory
+		// (cgroup v2) or a charge ran into its limit (v1, where a limit on
+		// memory and swap together is counted on its own).
+		reached += cgroupEvent(dir, "memory.events", "oom") +
+			cgroupCounter(dir, "memory.failcnt") + cgroupCounter(dir, "memory.memsw.failcnt")
 		// The kill counter is in memory.events with cgroup v2 and in
 		// memory.oom_control with v1.
 		killed += cgroupEvent(dir, "memory.events", "oom_kill") + cgroupEvent(dir, "memory.oom_control", "oom_kill")
 		refused += cgroupEvent(dir, "pids.events", "max")
 	}
-	if cfg.MaxMemoryMB > 0 && killed > 0 {
+	switch {
+	case cfg.MaxMemoryMB <= 0 || killed == 0:
+	case reached > 0:
 		warnf("memory limit of %d MB reached: the kernel killed %d process(es) of the command", cfg.MaxMemoryMB, killed)
+	default:
+		warnf("the kernel killed %d process(es) of the command for lack of memory: a parent cgroup or the host ran out, not the limit of %d MB", killed, cfg.MaxMemoryMB)
 	}
 	if cfg.MaxProcesses > 0 && refused > 0 {
 		warnf("process limit of %d reached: the kernel refused to start %d process(es) of the command", cfg.MaxProcesses, refused)

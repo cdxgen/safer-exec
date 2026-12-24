@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
@@ -63,7 +64,7 @@ func TestRun_StrictMemoryLimitKills(t *testing.T) {
 	}
 	requireLimits(t, cfg)
 	stdout, stderr, err := runSandbox(t, cfg)
-	if strings.Contains(err.Error(), "user namespaces unavailable") {
+	if err != nil && strings.Contains(err.Error(), "user namespaces unavailable") {
 		cfg.Strict = false
 		stdout, stderr, err = runSandbox(t, cfg)
 	}
@@ -140,6 +141,183 @@ func TestSetupCgroupV2_StrictRefusesMissingLimit(t *testing.T) {
 			t.Errorf("%s in strict mode: %v, want a refusal", file, err)
 		}
 		leave()
+	}
+}
+
+// TestReportLimitEvents_WhoseLimit checks that the warning names the
+// configured limit only when the run's own cgroup was out of memory.
+func TestReportLimitEvents_WhoseLimit(t *testing.T) {
+	for name, c := range map[string]struct {
+		files map[string]string
+		own   bool
+	}{
+		"v2 own limit":     {map[string]string{"memory.events": "max 9\noom 1\noom_kill 1\n"}, true},
+		"v2 other limit":   {map[string]string{"memory.events": "max 0\noom 0\noom_kill 1\n"}, false},
+		"v1 memory limit":  {map[string]string{"memory.oom_control": "oom_kill 1\n", "memory.failcnt": "12\n"}, true},
+		"v1 with swap":     {map[string]string{"memory.oom_control": "oom_kill 1\n", "memory.failcnt": "0\n", "memory.memsw.failcnt": "3\n"}, true},
+		"v1 other's limit": {map[string]string{"memory.oom_control": "oom_kill 1\n", "memory.failcnt": "0\n"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			for file, content := range c.files {
+				if err := os.WriteFile(filepath.Join(dir, file), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, stderr, _ := captureOutput(t, func(cfg config.ExecConfig) error {
+				reportLimitEvents(cfg, []string{dir})
+				return nil
+			}, config.ExecConfig{MaxMemoryMB: 64})
+			want := "a parent cgroup or the host ran out"
+			if c.own {
+				want = "memory limit of 64 MB reached"
+			}
+			if !strings.Contains(stderr, want) {
+				t.Errorf("warning = %q, want %q", stderr, want)
+			}
+		})
+	}
+}
+
+// TestRun_ParentCgroupOutOfMemory puts the sandbox's cgroup under one with a
+// lower limit than the configured one.
+func TestRun_ParentCgroupOutOfMemory(t *testing.T) {
+	cfg := config.ExecConfig{
+		Cmd: "python3", Args: []string{"-c", "a = [bytearray(b'x') * 1000000 for _ in range(300)]"},
+		MaxMemoryMB: 1024, ReadPaths: baseReadPaths(),
+	}
+	requireLimits(t, cfg)
+	saved := cgroupParent
+	tight := filepath.Join(sandboxCgroupParent(), "tight")
+	if err := os.Mkdir(tight, 0o755); err != nil {
+		t.Skip(err)
+	}
+	defer func() {
+		cgroupParent = saved
+		os.Remove(tight)
+	}()
+	for file, value := range map[string]string{
+		"memory.max": "48000000", "memory.swap.max": "0", "cgroup.subtree_control": "+memory",
+	} {
+		if err := writeCgroupFile(tight, file, value); err != nil {
+			t.Skip(err)
+		}
+	}
+	cgroupParent = tight
+	_, stderr, err := runSandbox(t, cfg)
+	wantExitCode(t, err, 137)
+	if !strings.Contains(stderr, "a parent cgroup or the host ran out") || strings.Contains(stderr, "limit of 1024 MB reached") {
+		t.Errorf("warning = %q", stderr)
+	}
+}
+
+// TestRun_DryRunRemovesCgroup checks that a dry run with limits leaves no
+// cgroup behind.
+func TestRun_DryRunRemovesCgroup(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(cgroupV2Root, "cgroup.controllers")); err != nil {
+		t.Skip("cgroup v2 not available")
+	}
+	cfg := config.ExecConfig{Cmd: "true", MaxMemoryMB: 64, EnableDryRun: true}
+	_ = prepareLimits(cfg)
+	parent := sandboxCgroupParent()
+	probe := filepath.Join(parent, "probe")
+	if err := os.Mkdir(probe, 0o755); err != nil {
+		t.Skip("no cgroup can be created:", err)
+	}
+	if err := os.Remove(probe); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := filepath.Glob(filepath.Join(parent, "safer-exec-*"))
+	if _, _, err := runSandbox(t, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := filepath.Glob(filepath.Join(parent, "safer-exec-*")); len(after) > len(before) {
+		t.Errorf("left behind: %v", after)
+		for _, dir := range after {
+			os.Remove(dir)
+		}
+	}
+}
+
+// TestCheckCgroupGrants covers write grants that reach the cgroup file system,
+// which would let the command lift its limits.
+func TestCheckCgroupGrants(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink("/sys/fs", link); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		cfg     config.ExecConfig
+		refused bool
+	}{
+		{config.ExecConfig{WritePaths: []string{"/sys/fs/cgroup"}}, true},
+		{config.ExecConfig{WritePaths: []string{"/sys/fs/cgroup/memory"}}, true},
+		{config.ExecConfig{WritePaths: []string{"/sys"}}, true},
+		{config.ExecConfig{WritePaths: []string{"/"}}, true},
+		{config.ExecConfig{WritePaths: []string{link}}, true},
+		{config.ExecConfig{WorkingDir: "/sys/fs/cgroup"}, true},
+		{config.ExecConfig{WritePaths: []string{"/sys/fs/cgroup-other", "/tmp"}, WorkingDir: "/tmp"}, false},
+		{config.ExecConfig{ReadPaths: []string{"/sys/fs/cgroup"}, WorkingDir: "/"}, false},
+	} {
+		if c.cfg.WorkingDir == "" {
+			c.cfg.WorkingDir = "/"
+		}
+		c.cfg.MaxProcesses, c.cfg.Strict = 10, true
+		if err := checkCgroupGrants(c.cfg); (err != nil) != c.refused {
+			t.Errorf("write %v, dir %s: %v", c.cfg.WritePaths, c.cfg.WorkingDir, err)
+		}
+		c.cfg.Strict = false
+		_, stderr, err := captureOutput(t, checkCgroupGrants, c.cfg)
+		if err != nil || strings.Contains(stderr, "can be lifted") != c.refused {
+			t.Errorf("write %v without strict: %v, %q", c.cfg.WritePaths, err, stderr)
+		}
+		c.cfg.MaxProcesses, c.cfg.Strict = 0, true
+		if err := checkCgroupGrants(c.cfg); err != nil {
+			t.Errorf("without limits: %v", err)
+		}
+	}
+}
+
+// TestRun_StrictRefusesCgroupWriteGrant checks that run applies the check.
+func TestRun_StrictRefusesCgroupWriteGrant(t *testing.T) {
+	cfg := config.ExecConfig{Cmd: "true", MaxProcesses: 100, ReadPaths: baseReadPaths()}
+	requireLimits(t, cfg)
+	cfg.Strict, cfg.WritePaths = true, []string{"/sys/fs/cgroup"}
+	_, _, err := runSandbox(t, cfg)
+	if err == nil || !strings.Contains(err.Error(), "can raise its own limits") {
+		t.Errorf("run = %v, want a refusal", err)
+	}
+}
+
+// TestRun_KeepsOpenFileLimit checks that the command gets the soft limit on
+// open files of the caller, not the one the Go runtime raises for itself.
+func TestRun_KeepsOpenFileLimit(t *testing.T) {
+	var saved syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Max <= 512 {
+		t.Skip("the hard limit is too low to see a difference")
+	}
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &syscall.Rlimit{Cur: 512, Max: saved.Max}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &saved) }()
+	for _, reduced := range []bool{false, true} {
+		for _, reaper := range []bool{false, true} {
+			t.Run(fmt.Sprintf("reduced=%v/reaper=%v", reduced, reaper), func(t *testing.T) {
+				if reduced {
+					userNamespacesRestricted = func() bool { return true }
+					defer func() { userNamespacesRestricted = isUserNamespaceRestricted }()
+				}
+				stdout, _, err := runSandbox(t, config.ExecConfig{
+					Cmd: "sh", Args: []string{"-c", "ulimit -Sn"}, UseReaper: reaper, ReadPaths: baseReadPaths(),
+				})
+				if err != nil || stdout != "512\n" {
+					t.Errorf("soft limit %q, %v, want 512", stdout, err)
+				}
+			})
+		}
 	}
 }
 
