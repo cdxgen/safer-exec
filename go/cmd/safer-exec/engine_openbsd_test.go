@@ -3,13 +3,20 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
 )
@@ -51,29 +58,6 @@ func shell(script string) config.ExecConfig {
 		Args:      []string{"-c", script},
 		ReadPaths: []string{"/usr", "/bin"},
 		Env:       map[string]string{"PATH": "/usr/bin:/bin"},
-	}
-}
-
-func TestSetResourceLimitsOpenBSD_Memory(t *testing.T) {
-	cfg := config.ExecConfig{MaxMemoryMB: 256}
-	err := setResourceLimitsOpenBSD(cfg)
-	if err != nil {
-		t.Logf("setResourceLimitsOpenBSD(memory): %v", err)
-	}
-}
-
-func TestSetResourceLimitsOpenBSD_Processes(t *testing.T) {
-	cfg := config.ExecConfig{MaxProcesses: 50}
-	err := setResourceLimitsOpenBSD(cfg)
-	if err != nil {
-		t.Logf("setResourceLimitsOpenBSD(processes): %v", err)
-	}
-}
-
-func TestSetResourceLimitsOpenBSD_NoLimits(t *testing.T) {
-	err := setResourceLimitsOpenBSD(config.ExecConfig{})
-	if err != nil {
-		t.Errorf("no-limit should not error: %v", err)
 	}
 }
 
@@ -151,75 +135,31 @@ func TestRun_OpenBSD_NetworkDisabled(t *testing.T) {
 	}
 }
 
-func TestRunDiagnostics_OpenBSD_Structure(t *testing.T) {
+// TestRunDiagnostics_OpenBSD checks that only what the engine does is reported.
+func TestRunDiagnostics_OpenBSD(t *testing.T) {
 	result := runDiagnostics()
-
-	if result.Platform != "openbsd" {
-		t.Errorf("Platform = %q, want 'openbsd'", result.Platform)
+	if result.Platform != "openbsd" || result.Arch == "" || result.Kernel == "" || result.Release != "OpenBSD "+result.Kernel {
+		t.Errorf("platform %q, arch %q, kernel %q, release %q", result.Platform, result.Arch, result.Kernel, result.Release)
 	}
-	if result.Arch == "" {
-		t.Error("Arch should not be empty")
-	}
-	if result.Kernel == "" {
-		t.Error("Kernel should not be empty")
-	}
-	if result.Release == "" {
-		t.Error("Release should not be empty")
-	}
-	if len(result.Capabilities) == 0 {
-		t.Error("Capabilities should not be empty")
-	}
-	if len(result.Features) == 0 {
-		t.Error("Features should not be empty")
-	}
-}
-
-func TestRunDiagnostics_OpenBSD_Capabilities(t *testing.T) {
-	result := runDiagnostics()
-
-	expectedCaps := []string{"unveil", "pledge", "rlimit_as", "rlimit_nproc"}
-	for _, name := range expectedCaps {
-		cap, ok := result.Capabilities[name]
-		if !ok {
-			t.Errorf("missing capability: %s", name)
-			continue
-		}
-		if !cap.Available {
-			t.Errorf("capability %s should be available on OpenBSD", name)
-		}
-		if cap.Detail == "" {
-			t.Errorf("capability %s has empty detail", name)
+	for _, name := range []string{"unveil", "pledge", "rlimit_data", "rlimit_nproc"} {
+		capability, ok := result.Capabilities[name]
+		want := name != "rlimit_nproc" || os.Getuid() != 0
+		if !ok || capability.Available != want || capability.Detail == "" {
+			t.Errorf("capability %s: %+v", name, capability)
 		}
 	}
-}
-
-func TestRunDiagnostics_OpenBSD_Features(t *testing.T) {
-	result := runDiagnostics()
-
-	expectedFeatures := []string{
-		"network_isolation", "file_read_restriction", "file_write_restriction",
-		"memory_limit", "process_limit",
-		"exec_control", "fork_control",
-		"filesystem_diff", "strict_mode",
+	supported := map[string]bool{
+		"network_isolation": true, "file_read_restriction": true, "file_write_restriction": true,
+		"memory_limit": true, "process_limit": os.Getuid() != 0, "fork_control": true, "strict_mode": true,
 	}
-	for _, name := range expectedFeatures {
+	for name, enabled := range result.Features {
+		if enabled != supported[name] {
+			t.Errorf("feature %s = %v, want %v", name, enabled, supported[name])
+		}
+	}
+	for name := range supported {
 		if _, ok := result.Features[name]; !ok {
 			t.Errorf("missing feature: %s", name)
-		}
-		if !result.Features[name] {
-			t.Errorf("feature %s should be true on OpenBSD", name)
-		}
-	}
-
-	// Features that should be false on OpenBSD
-	falseFeatures := []string{
-		"landlock_filesystem", "audit_tracing", "trace_libraries",
-		"trace_http_urls", "allow_url_rules",
-		"apparmor_safer_exec", "proc_hidepid",
-	}
-	for _, name := range falseFeatures {
-		if result.Features[name] {
-			t.Errorf("feature %s should be false on OpenBSD", name)
 		}
 	}
 }
@@ -251,27 +191,429 @@ func TestRun_OpenBSD_MissingPath(t *testing.T) {
 	}
 }
 
-func TestRunDiagnostics_OpenBSD_ResourceLimits(t *testing.T) {
-	result := runDiagnostics()
-	if _, ok := result.Capabilities["rlimit_as"]; !ok {
-		t.Error("rlimit_as should be present")
+// exitStatus returns the exit code that err, from runEngine, stands for.
+func exitStatus(t *testing.T, err error) int {
+	t.Helper()
+	if err == nil {
+		return 0
 	}
-	if _, ok := result.Capabilities["rlimit_nproc"]; !ok {
-		t.Error("rlimit_nproc should be present")
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatal(err)
+	}
+	return exitCodeOf(exit.ProcessState)
+}
+
+// bothWays runs check once with the command replacing the engine and once with
+// the engine waiting for it, as it does when there is a timeout.
+func bothWays(t *testing.T, check func(t *testing.T, timeoutMs int)) {
+	t.Helper()
+	t.Run("exec", func(t *testing.T) { check(t, 0) })
+	t.Run("supervised", func(t *testing.T) { check(t, 60000) })
+}
+
+func TestRun_OpenBSD_BlockFork(t *testing.T) {
+	bothWays(t, func(t *testing.T, timeoutMs int) {
+		cfg := shell("/bin/echo forked; echo after")
+		cfg.TimeoutMs = timeoutMs
+		if out, err := runEngine(t, cfg); err != nil || out != "forked\nafter\n" {
+			t.Fatalf("without blockFork: %q, %v", out, err)
+		}
+		cfg.BlockFork = true
+		if out, err := runEngine(t, cfg); err == nil || strings.Contains(out, "forked") || strings.Contains(out, "after\n") {
+			t.Errorf("with blockFork: %q, %v", out, err)
+		}
+		// Replacing the program is not forking.
+		cfg.Args = []string{"-c", "exec /bin/echo replaced"}
+		if out, err := runEngine(t, cfg); err != nil || out != "replaced\n" {
+			t.Errorf("exec with blockFork: %q, %v", out, err)
+		}
+	})
+}
+
+func TestRun_OpenBSD_BlockExecAll(t *testing.T) {
+	bothWays(t, func(t *testing.T, timeoutMs int) {
+		cfg := shell("/bin/echo started; echo builtin")
+		cfg.TimeoutMs = timeoutMs
+		cfg.BlockExec = []string{"*"}
+		cfg.Strict = true
+		// The forked shell is aborted when it starts the program, and the
+		// first shell carries on.
+		if out, err := runEngine(t, cfg); strings.Contains(out, "started\n") || !strings.Contains(out, "builtin\n") {
+			t.Errorf("%q, %v", out, err)
+		}
+		cfg.Args = []string{"-c", "exec /bin/echo replaced"}
+		if out, err := runEngine(t, cfg); err == nil || strings.Contains(out, "replaced\n") {
+			t.Errorf("exec: %q, %v", out, err)
+		}
+	})
+}
+
+// TestRun_OpenBSD_Refused checks what a program that handles errors sees, and
+// that it cannot get a withheld promise back.
+func TestRun_OpenBSD_Refused(t *testing.T) {
+	const fork = `if (!defined(my $p = fork())) { print "refused\n" } elsif ($p) { waitpid $p, 0; print "forked\n" }`
+	const execute = `exec "/bin/echo", "started"; print "refused\n"`
+	for name, tc := range map[string]struct {
+		set    func(*config.ExecConfig)
+		script string
+	}{
+		"blockFork": {func(c *config.ExecConfig) { c.BlockFork = true }, fork},
+		"blockExec": {func(c *config.ExecConfig) { c.BlockExec = []string{"*"} }, execute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := shell("")
+			cfg.Cmd, cfg.Args = "/usr/bin/perl", []string{"-e", tc.script}
+			cfg.ReadPaths = append(cfg.ReadPaths, "/dev/null")
+			tc.set(&cfg)
+			if out, err := runEngine(t, cfg); err != nil || out != "refused\n" {
+				t.Errorf("%q, %v", out, err)
+			}
+			// The program asks for the promise itself.
+			cfg.Args = []string{"-MOpenBSD::Pledge", "-e", "pledge(qw(rpath proc exec)); " + tc.script}
+			out, err := runEngine(t, cfg)
+			if strings.Contains(out, "forked\n") || strings.Contains(out, "started\n") {
+				t.Errorf("after pledge: %q, %v", out, err)
+			}
+		})
 	}
 }
 
-// TestRunDiagnostics_OpenBSD_FeatureCount verifies the feature count is correct.
-func TestRunDiagnostics_OpenBSD_FeatureCount(t *testing.T) {
-	result := runDiagnostics()
-	enabled := 0
-	for _, v := range result.Features {
-		if v {
-			enabled++
+func TestRun_OpenBSD_BlockExecNames(t *testing.T) {
+	cfg := shell("/bin/echo started")
+	cfg.BlockExec = []string{"/bin/echo"}
+	out, err := runEngine(t, cfg)
+	if err != nil || !strings.Contains(out, "not enforced on OpenBSD: blockExec for /bin/echo") || !strings.HasSuffix(out, "started\n") {
+		t.Errorf("warning: %q, %v", out, err)
+	}
+	cfg.Strict = true
+	out, err = runEngine(t, cfg)
+	if err == nil || !strings.Contains(out, "strict mode: not enforceable on OpenBSD: blockExec for /bin/echo") || strings.Contains(out, "started\n") {
+		t.Errorf("strict: %q, %v", out, err)
+	}
+
+	// The wrapper adds these to every run.
+	own := []string{"/usr/local/bin/safer-exec-rt", "/opt/x/safer-exec-rt-openbsd-arm64", "/usr/local/bin/safer-exec", "safer-exec", "safer-exec-rt"}
+	for _, all := range []bool{false, true} {
+		cfg := shell("echo ran")
+		cfg.Strict = true
+		cfg.BlockExec = own
+		if all {
+			cfg.BlockExec = append(slices.Clone(own), "*", "/bin/echo")
+		}
+		if out, err := runEngine(t, cfg); err != nil || out != "ran\n" {
+			t.Errorf("the wrapper's entries, with \"*\" %v: %q, %v", all, out, err)
 		}
 	}
-	if enabled < 7 {
-		t.Errorf("expected at least 7 features enabled on OpenBSD, got %d", enabled)
+}
+
+func TestRun_OpenBSD_MaxMemory(t *testing.T) {
+	bothWays(t, func(t *testing.T, timeoutMs int) {
+		cfg := shell(`perl -e '$x = "a" x (300 * 1024 * 1024); print "allocated\n"'`)
+		cfg.ReadPaths = append(cfg.ReadPaths, "/dev/null")
+		cfg.TimeoutMs = timeoutMs
+		if out, err := runEngine(t, cfg); err != nil || out != "allocated\n" {
+			t.Fatalf("without a limit: %q, %v", out, err)
+		}
+		cfg.MaxMemoryMB = 128
+		cfg.Strict = true
+		if out, err := runEngine(t, cfg); err == nil || strings.Contains(out, "allocated\n") {
+			t.Errorf("with a limit: %q, %v", out, err)
+		}
+		// A limit below the engine's own use does not stop the engine from
+		// starting the command, and a limit above the user's own is lowered
+		// to that one.
+		for limit, want := range map[int]string{8: "8192\n", 1 << 30: ""} {
+			cfg.Args = []string{"-c", "ulimit -d"}
+			cfg.MaxMemoryMB = limit
+			if out, err := runEngine(t, cfg); err != nil || want != "" && out != want {
+				t.Errorf("maxMemory %d: %q, %v", limit, out, err)
+			}
+		}
+	})
+}
+
+func TestRun_OpenBSD_MaxProcesses(t *testing.T) {
+	// perl reports a failed fork, where sh retries it for a minute.
+	const script = `for (1..60) { my $p = fork(); last unless defined $p; if (!$p) { sleep 60; exit } push @c, $p } kill 9, @c; waitpid $_, 0 for @c; print scalar(@c), "\n"`
+	bothWays(t, func(t *testing.T, timeoutMs int) {
+		cfg := shell("")
+		cfg.Cmd, cfg.Args = "/usr/bin/perl", []string{"-e", script}
+		cfg.ReadPaths = append(cfg.ReadPaths, "/dev/null")
+		cfg.TimeoutMs = timeoutMs
+		if out, err := runEngine(t, cfg); err != nil || out != "60\n" {
+			t.Fatalf("without a limit: %q, %v", out, err)
+		}
+		cfg.MaxProcesses = 5
+		if os.Getuid() == 0 {
+			out, err := runEngine(t, cfg)
+			if err != nil || !strings.Contains(out, "not enforced on OpenBSD: maxProcesses") || !strings.HasSuffix(out, "\n60\n") {
+				t.Errorf("root: %q, %v", out, err)
+			}
+			cfg.Strict = true
+			if out, err := runEngine(t, cfg); err == nil || strings.HasSuffix(out, "60\n") {
+				t.Errorf("root, strict: %q, %v", out, err)
+			}
+			return
+		}
+		cfg.Strict = true
+		out, err := runEngine(t, cfg)
+		// The limit leaves room for maxProcesses and 10 more; other processes
+		// of the user that end during the run add to that.
+		if n, convErr := strconv.Atoi(strings.TrimSpace(out)); err != nil || convErr != nil || n < 1 || n > 30 {
+			t.Errorf("with a limit: %q, %v", out, err)
+		}
+	})
+}
+
+func TestRun_OpenBSD_ExitCode(t *testing.T) {
+	bothWays(t, func(t *testing.T, timeoutMs int) {
+		for script, want := range map[string]int{"exit 0": 0, "exit 7": 7, "kill -TERM $$": 143} {
+			cfg := shell(script)
+			cfg.TimeoutMs = timeoutMs
+			_, err := runEngine(t, cfg)
+			if got := exitStatus(t, err); got != want {
+				t.Errorf("%s: exit code %d, want %d", script, got, want)
+			}
+		}
+	})
+}
+
+func TestRun_OpenBSD_CommandInPath(t *testing.T) {
+	dir := homeDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "planted-command"), []byte("#!/bin/sh\necho planted\n"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("OpenBSD features enabled: %d/%d", enabled, len(result.Features))
+	bothWays(t, func(t *testing.T, timeoutMs int) {
+		cfg := config.ExecConfig{Cmd: "echo", Args: []string{"found"}, ReadPaths: []string{"/bin"}, TimeoutMs: timeoutMs}
+		if out, err := runEngine(t, cfg); err != nil || out != "found\n" {
+			t.Errorf("%q, %v", out, err)
+		}
+		// A name that PATH does not hold is not looked for in the working
+		// directory.
+		cfg = config.ExecConfig{Cmd: "planted-command", WorkingDir: dir, ReadPaths: []string{"/bin", dir}, TimeoutMs: timeoutMs}
+		out, err := runEngine(t, cfg)
+		if err == nil || strings.Contains(out, "planted\n") || !strings.Contains(out, "finding the command") {
+			t.Errorf("planted: %q, %v", out, err)
+		}
+		// A command in PATH that is not granted does not start.
+		cfg = config.ExecConfig{Cmd: "echo", Args: []string{"hidden"}, TimeoutMs: timeoutMs}
+		out, err = runEngine(t, cfg)
+		if err == nil || !strings.Contains(out, "starting /bin/echo") {
+			t.Errorf("not granted: %q, %v", out, err)
+		}
+	})
+}
+
+func TestRun_OpenBSD_WorkingDirectory(t *testing.T) {
+	dir := homeDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bothWays(t, func(t *testing.T, timeoutMs int) {
+		cfg := shell("cat file")
+		cfg.TimeoutMs = timeoutMs
+		cfg.WorkingDir = dir
+		if out, err := runEngine(t, cfg); err == nil || strings.Contains(out, "content\n") {
+			t.Errorf("the working directory must not be a grant: %q, %v", out, err)
+		}
+		cfg.ReadPaths = append(cfg.ReadPaths, dir)
+		if out, err := runEngine(t, cfg); err != nil || out != "content\n" {
+			t.Errorf("granted: %q, %v", out, err)
+		}
+		cfg.WorkingDir = filepath.Join(dir, "missing")
+		if out, err := runEngine(t, cfg); err == nil || !strings.Contains(out, "working directory") {
+			t.Errorf("a missing directory: %q, %v", out, err)
+		}
+	})
+}
+
+func TestRun_OpenBSD_Timeout(t *testing.T) {
+	dir := homeDir(t)
+	pidFile := filepath.Join(dir, "pid")
+	cfg := shell("echo started; sleep 30 & echo $! > " + pidFile + "; wait")
+	cfg.WritePaths = []string{dir}
+	cfg.TimeoutMs = 1500
+	start := time.Now()
+	out, err := runEngine(t, cfg)
+	if got := exitStatus(t, err); got != 124 || !strings.Contains(out, "started\n") || time.Since(start) > 15*time.Second {
+		t.Errorf("exit code %d after %v: %q", got, time.Since(start), out)
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second)
+	if pidAlive(pid) {
+		t.Errorf("the command's child %d outlived the timeout", pid)
+	}
+}
+
+// TestRun_OpenBSD_Signal checks that a signal that ends the engine reaches the
+// command.
+func TestRun_OpenBSD_Signal(t *testing.T) {
+	cfg := shell("trap 'echo terminated; exit 3' TERM; echo ready; while :; do sleep 1; done")
+	cfg.TimeoutMs = 60000
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "--init")
+	cmd.Env = append(os.Environ(), "SAFER_EXEC_CONFIG="+string(data))
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	lines := bufio.NewReader(stdout)
+	if line, err := lines.ReadString('\n'); line != "ready\n" {
+		t.Fatalf("%q, %v", line, err)
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := lines.ReadString('\n'); line != "terminated\n" {
+		t.Errorf("%q, %v", line, err)
+	}
+	if got := exitStatus(t, cmd.Wait()); got != 3 {
+		t.Errorf("exit code %d, want 3", got)
+	}
+}
+
+// TestRun_OpenBSD_Report checks that the engine's messages still travel over
+// the report channel with a timeout, and that the command cannot write to it.
+func TestRun_OpenBSD_Report(t *testing.T) {
+	bothWays(t, func(t *testing.T, timeoutMs int) {
+		cfg := shell("echo forged >&3; echo ran")
+		cfg.TimeoutMs = timeoutMs
+		cfg.EnableAudit = true
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		cmd := exec.Command(os.Args[0], "--init")
+		cmd.Env = append(os.Environ(), "SAFER_EXEC_CONFIG="+string(data), "SAFER_EXEC_REPORT_FD=3")
+		cmd.ExtraFiles = []*os.File{w}
+		out, _ := cmd.CombinedOutput()
+		w.Close()
+		report, err := io.ReadAll(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(report), "not enforced on OpenBSD: audit") || strings.Contains(string(report), "forged") {
+			t.Errorf("report %q", report)
+		}
+		if strings.Contains(string(out), "not enforced") || !strings.Contains(string(out), "ran\n") {
+			t.Errorf("output %q", out)
+		}
+	})
+}
+
+// TestRun_OpenBSD_NotRun checks the modes that ask for the command not to run.
+func TestRun_OpenBSD_NotRun(t *testing.T) {
+	dir := homeDir(t)
+	for name, set := range map[string]func(*config.ExecConfig){
+		"enableDryRun":    func(c *config.ExecConfig) { c.EnableDryRun = true },
+		"dumpProfile":     func(c *config.ExecConfig) { c.DumpProfile = true },
+		"validateProfile": func(c *config.ExecConfig) { c.ValidateProfile = true },
+	} {
+		bothWays(t, func(t *testing.T, timeoutMs int) {
+			marker := filepath.Join(dir, name)
+			cfg := shell("echo x > " + marker)
+			cfg.WritePaths = []string{dir}
+			cfg.TimeoutMs = timeoutMs
+			set(&cfg)
+			out, err := runEngine(t, cfg)
+			if err == nil || !strings.Contains(out, "the command was not run") {
+				t.Errorf("%s: %q, %v", name, out, err)
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Errorf("%s: the command ran", name)
+			}
+		})
+	}
+}
+
+// TestRun_OpenBSD_Unenforced checks that each protection the engine cannot give
+// is named, and stops a strict run before the command starts.
+func TestRun_OpenBSD_Unenforced(t *testing.T) {
+	home := homeDir(t)
+	t.Setenv("HOME", home)
+	writable := func(c *config.ExecConfig) { c.WritePaths = []string{home} }
+	for want, set := range map[string]func(*config.ExecConfig){
+		"allowHosts":            func(c *config.ExecConfig) { c.AllowHosts = []string{"example.com"} },
+		"allowHosts/allowIPs":   func(c *config.ExecConfig) { c.AllowIPs = []string{"192.0.2.1"} },
+		"allowPorts":            func(c *config.ExecConfig) { c.AllowPorts = []int{443} },
+		"allowListen":           func(c *config.ExecConfig) { c.AllowListen = []string{"127.0.0.1"} },
+		"proxyEgress":           func(c *config.ExecConfig) { c.ProxyEgress = true },
+		"allowURLRules":         func(c *config.ExecConfig) { c.AllowURLRules = []config.AllowURLRule{{Host: "example.com"}} },
+		"maxCPUCores":           func(c *config.ExecConfig) { c.MaxCPUCores = 1 },
+		"I/O rate limits":       func(c *config.ExecConfig) { c.MaxReadIOPS = 1 },
+		"allowExec":             func(c *config.ExecConfig) { c.AllowExec = []string{"ls"} },
+		"blockJIT":              func(c *config.ExecConfig) { c.BlockJIT = true },
+		"seccompFilters":        func(c *config.ExecConfig) { c.SeccompFilters = []config.SeccompFilterSpec{{Policy: "x"}} },
+		"blockCrypto":           func(c *config.ExecConfig) { c.BlockCryptoEntropy = true },
+		"strictFIPS":            func(c *config.ExecConfig) { c.StrictFIPS = true },
+		"lockFiles":             func(c *config.ExecConfig) { c.LockFiles = []config.LockFileSpec{{Path: "/tmp/x"}} },
+		"privateTmp":            func(c *config.ExecConfig) { c.PrivateTmp = true },
+		"protectHome read-only": func(c *config.ExecConfig) { writable(c); c.ProtectHome = "read-only" },
+		"protectHome tmpfs":     func(c *config.ExecConfig) { c.ReadPaths = append(c.ReadPaths, home); c.ProtectHome = "tmpfs" },
+		"protectSystem strict":  func(c *config.ExecConfig) { c.WritePaths = []string{"/usr/local"}; c.ProtectSystem = "strict" },
+		"protectSystem full":    func(c *config.ExecConfig) { writable(c); c.ProtectSystem = "full" },
+		"denyPersistenceWrites": func(c *config.ExecConfig) { writable(c); c.DenyPersistenceWrites = true },
+		"audit":                 func(c *config.ExecConfig) { c.EnableAudit = true },
+		"filesystem diff":       func(c *config.ExecConfig) { c.EnableDiff = true },
+		"learning mode":         func(c *config.ExecConfig) { c.EnableLearn = true },
+		"traceExec":             func(c *config.ExecConfig) { c.TraceExec = true },
+		"traceLibraries":        func(c *config.ExecConfig) { c.TraceLibraries = true },
+		"traceHTTPURLs":         func(c *config.ExecConfig) { c.TraceHTTPURLs = true },
+		"crypto tracing":        func(c *config.ExecConfig) { c.TraceCrypto = true },
+		"allowCiphers":          func(c *config.ExecConfig) { c.AllowCiphers = []string{"x"} },
+	} {
+		t.Run(want, func(t *testing.T) {
+			cfg := shell("echo ran")
+			set(&cfg)
+			out, err := runEngine(t, cfg)
+			if err != nil || !strings.Contains(out, "not enforced on OpenBSD: "+want) || !strings.HasSuffix(out, "ran\n") {
+				t.Errorf("%q, %v", out, err)
+			}
+			cfg.Strict = true
+			out, err = runEngine(t, cfg)
+			if err == nil || !strings.Contains(out, "strict mode: not enforceable on OpenBSD: "+want) || strings.Contains(out, "ran\n") {
+				t.Errorf("strict: %q, %v", out, err)
+			}
+		})
+	}
+}
+
+// TestRun_OpenBSD_StrictDefaults checks that a strict run accepts what the
+// wrapper sends when the caller asks for nothing more.
+func TestRun_OpenBSD_StrictDefaults(t *testing.T) {
+	t.Setenv("HOME", homeDir(t))
+	cfg := shell("echo ran")
+	cfg.Strict = true
+	cfg.TimeoutMs = 60000
+	cfg.WorkingDir = "/tmp"
+	cfg.BlockExec = []string{"safer-exec", "safer-exec-rt"}
+	cfg.SetUpDev, cfg.DieWithParent, cfg.NewSession = true, true, true
+	cfg.BlockInterpreters, cfg.DenyPersistenceWrites = true, true
+	cfg.ProtectHome, cfg.ProtectSystem, cfg.CryptoProbeMode = "off", "off", "tls-only"
+	cfg.AllowCrypto = true
+	cfg.DisableNetwork = true
+	cfg.AllowHosts = []string{"example.com"}
+	cfg.AllowPorts = []int{443}
+	if out, err := runEngine(t, cfg); err != nil || out != "ran\n" {
+		t.Errorf("%q, %v", out, err)
+	}
 }

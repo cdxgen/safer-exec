@@ -18,15 +18,18 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
 	"golang.org/x/sys/unix"
@@ -72,33 +75,53 @@ func checkGrants(cfg config.ExecConfig) (read, write []string) {
 
 // run applies unveil(2) and pledge(2) sandboxing, then executes the target command.
 func run(cfg config.ExecConfig) error {
-	if cfg.EnableLearn {
-		warnf("learning mode is not yet supported on OpenBSD")
+	// These modes ask for the command not to run, and none of them exists here.
+	switch {
+	case cfg.EnableDryRun:
+		return errors.New("dry run is not supported on OpenBSD, the command was not run")
+	case cfg.DumpProfile, cfg.ValidateProfile:
+		return errors.New("OpenBSD has no sandbox profile to print or validate, the command was not run")
 	}
-
-	if len(cfg.AllowExec) > 0 && !slices.Contains(cfg.AllowExec, "*") {
-		if cfg.Strict {
-			return errors.New("allowExec cannot be enforced on OpenBSD")
-		}
-		warnf("allowExec is not enforced on OpenBSD, every program in a granted path can be started")
-	}
-
-	named := slices.DeleteFunc(slices.Clone(cfg.BlockExec), func(entry string) bool {
-		return entry == "" || entry == "*" || namesEngine(entry)
-	})
-	if len(named) > 0 && !slices.Contains(cfg.BlockExec, "*") {
-		if cfg.Strict {
-			return errors.New("blockExec can only be enforced for \"*\" on OpenBSD")
-		}
-		warnf("blockExec is only enforced for \"*\" on OpenBSD, these can start: %s", strings.Join(named, ", "))
-	}
-
-	// Apply resource limits via setrlimit
-	if err := setResourceLimitsOpenBSD(cfg); err != nil {
-		return fmt.Errorf("setting resource limits: %w", err)
+	// execve replaces the engine with the command, so a timeout needs a second
+	// process that waits for it.
+	if cfg.TimeoutMs > 0 {
+		return supervise(cfg)
 	}
 
 	readPaths, writePaths := checkGrants(cfg)
+
+	if missing := unenforced(cfg, readPaths, writePaths); len(missing) > 0 {
+		if cfg.Strict {
+			return fmt.Errorf("strict mode: not enforceable on OpenBSD: %s", strings.Join(missing, "; "))
+		}
+		for _, m := range missing {
+			warnf("not enforced on OpenBSD: %s", m)
+		}
+	}
+	warnUnsupported(cfg)
+
+	// The working directory and the command are looked up before unveil, which
+	// would hide any of them that is not granted from the engine as well. A
+	// command that is not granted then fails to start.
+	if cfg.WorkingDir != "" {
+		if err := os.Chdir(cfg.WorkingDir); err != nil {
+			return fmt.Errorf("working directory: %w", err)
+		}
+	}
+	cmdPath, err := exec.LookPath(cfg.Cmd)
+	if err != nil {
+		// execve would take a bare name for a file in the working directory.
+		return fmt.Errorf("finding the command: %w", err)
+	}
+
+	// The process limit is counted with ps, which unveil hides.
+	processLimit, err := processLimit(cfg)
+	if err != nil {
+		if cfg.Strict {
+			return fmt.Errorf("process limit (RLIMIT_NPROC): %w", err)
+		}
+		warnf("could not apply process limit (RLIMIT_NPROC): %v", err)
+	}
 
 	// A later unveil of the same path replaces the permissions of an earlier
 	// one, so the write paths come last.
@@ -133,9 +156,26 @@ func run(cfg config.ExecConfig) error {
 
 	// The engine itself needs "exec" to start the command. The kernel aborts a
 	// command that starts a process or a program without the promise for it.
-	execPromises := strings.Join(slices.DeleteFunc(promises, func(promise string) bool {
+	// Many programs pledge themselves with "proc exec", sh among them, and
+	// would fail to start once one of the two is withheld. The "error" promise
+	// makes the kernel ignore that request, and refuses a forbidden call with
+	// an error instead of aborting the program.
+	kept := slices.DeleteFunc(slices.Clone(promises), func(promise string) bool {
 		return promise == "proc" && cfg.BlockFork || promise == "exec" && slices.Contains(cfg.BlockExec, "*")
-	}), " ")
+	})
+	if len(kept) < len(promises) {
+		kept = append(kept, "error")
+	}
+	execPromises := strings.Join(kept, " ")
+
+	argv := append([]string{cfg.Cmd}, cfg.Args...)
+	env := config.BuildEnv(cfg.Env)
+
+	// The limits come last: the engine's own memory counts against
+	// RLIMIT_DATA, so it must not need more once that is set.
+	if err := setResourceLimitsOpenBSD(cfg, processLimit); err != nil {
+		return fmt.Errorf("setting resource limits: %w", err)
+	}
 
 	// execve drops both pledge and unveil unless execpromises are set, and the
 	// command would run without any restriction.
@@ -143,20 +183,187 @@ func run(cfg config.ExecConfig) error {
 		return fmt.Errorf("pledge(%s): %w", promiseStr, err)
 	}
 
-	// Set up environment
-	env := config.BuildEnv(cfg.Env)
+	err = syscall.Exec(cmdPath, argv, env)
+	if errors.Is(err, syscall.ENOENT) {
+		return fmt.Errorf("starting %s: %w (a program outside the read paths is hidden)", cmdPath, err)
+	}
+	return fmt.Errorf("starting %s: %w", cmdPath, err)
+}
 
-	// Resolve command
-	cmdPath, err := exec.LookPath(cfg.Cmd)
+// supervise runs cfg in a second engine process and ends it, with exit code
+// 124, when the timeout passes. The command shares the user with this process,
+// so the timeout does not hold against a command that works to escape it.
+func supervise(cfg config.ExecConfig) error {
+	self, err := os.Executable()
 	if err != nil {
-		cmdPath = cfg.Cmd
+		return fmt.Errorf("finding the engine for the timeout: %w", err)
+	}
+	timeout := time.Duration(cfg.TimeoutMs) * time.Millisecond
+	cfg.TimeoutMs = 0
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(self, "--init")
+	cmd.Env = append(os.Environ(), "SAFER_EXEC_CONFIG_PATH=", "SAFER_EXEC_CONFIG="+string(data))
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if reportActive() {
+		cmd.ExtraFiles = []*os.File{reportOut}
+		cmd.Env = append(cmd.Env, "SAFER_EXEC_REPORT_FD=3")
+	}
+	// Without a terminal the command gets a process group of its own, which the
+	// timeout kills with everything in it. With one it stays in the foreground
+	// group, where it can read and gets Ctrl-C itself.
+	_, noTerminal := unix.IoctlGetTermios(0, unix.TIOCGETA)
+	group := noTerminal != nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: group}
+
+	signals := make(chan os.Signal, 8)
+	for _, s := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT} {
+		if !signal.Ignored(s) {
+			signal.Notify(signals, s)
+		}
+	}
+	defer signal.Stop(signals)
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("starting the engine: %w", err)
+	}
+	target := cmd.Process.Pid
+	if group {
+		target = -target
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	expired := time.After(timeout)
+	for {
+		select {
+		case s := <-signals:
+			if group || s == syscall.SIGTERM || s == syscall.SIGHUP {
+				_ = syscall.Kill(target, s.(syscall.Signal))
+			}
+		case <-expired:
+			_ = syscall.Kill(target, syscall.SIGKILL)
+			<-done
+			return &ExitError{Code: 124}
+		case err := <-done:
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				return &ExitError{Code: exitCodeOf(exit.ProcessState)}
+			}
+			return err
+		}
+	}
+}
+
+// unenforced returns the protections that cfg asks for and this engine cannot
+// give. read and write are the grants of the run.
+func unenforced(cfg config.ExecConfig, read, write []string) []string {
+	var out []string
+	add := func(asked bool, what string) {
+		if asked {
+			out = append(out, what)
+		}
 	}
 
-	// Execute the target command
-	if cfg.WorkingDir != "" {
-		_ = os.Chdir(cfg.WorkingDir)
+	// pledge allows the network as a whole or not at all.
+	if !cfg.DisableNetwork {
+		add(len(cfg.AllowHosts) > 0 || len(cfg.AllowIPs) > 0, "allowHosts/allowIPs (pledge cannot tell destinations apart, every host is reachable; disableNetwork cuts the network)")
+		add(len(cfg.AllowPorts) > 0 && !slices.Contains(cfg.AllowPorts, 0), "allowPorts (every port is reachable)")
+		add(len(cfg.AllowListen) > 0, "allowListen (the command can listen on any address)")
+		add(cfg.ProxyEgress, "proxyEgress (no proxy is started, and nothing would confine the command to it)")
+		add(len(cfg.AllowURLRules) > 0, "allowURLRules (Linux-only)")
 	}
-	return syscall.Exec(cmdPath, append([]string{cfg.Cmd}, cfg.Args...), env)
+
+	add(cfg.MaxCPUCores > 0, "maxCPUCores (OpenBSD has no CPU share limit)")
+	add(cfg.MaxProcesses > 0 && os.Getuid() == 0, "maxProcesses (the kernel does not apply RLIMIT_NPROC to root)")
+	add(cfg.MaxReadIOPS > 0 || cfg.MaxWriteIOPS > 0 || cfg.MaxReadBps > 0 || cfg.MaxWriteBps > 0, "I/O rate limits (OpenBSD has none)")
+
+	add(len(cfg.AllowExec) > 0 && !slices.Contains(cfg.AllowExec, "*"), "allowExec (every program in a granted path can be started)")
+	named := slices.DeleteFunc(slices.Clone(cfg.BlockExec), func(entry string) bool {
+		return entry == "" || entry == "*" || namesEngine(entry)
+	})
+	if len(named) > 0 && !slices.Contains(cfg.BlockExec, "*") {
+		add(true, fmt.Sprintf("blockExec for %s (only \"*\" is enforced)", strings.Join(named, ", ")))
+	}
+
+	add(cfg.BlockJIT, "blockJIT (the command keeps the prot_exec promise)")
+	add(len(cfg.SeccompFilters) > 0, "seccompFilters (Linux-only)")
+	add(cfg.BlockCrypto || cfg.BlockCryptoEntropy, "blockCrypto/blockCryptoEntropy (every program can load the system libraries and read random data)")
+	add(cfg.StrictFIPS, "strictFIPS (OpenBSD has no FIPS mode)")
+	add(len(cfg.LockFiles) > 0, "lockFiles (no lock is taken)")
+
+	// /tmp is the host's and writable in every run.
+	add(cfg.PrivateTmp, "privateTmp (/tmp is shared with the host)")
+	home, _ := os.UserHomeDir()
+	if home != "" {
+		home = resolvePath(home)
+	}
+	if mode := cfg.ProtectHome; home != "" && (mode == "read-only" || mode == "tmpfs") {
+		grants := write
+		if mode == "tmpfs" {
+			grants = slices.Concat(read, write)
+		}
+		if exposed := reaching(home, grants); len(exposed) > 0 {
+			add(true, fmt.Sprintf("protectHome %s for %s (granted in the home directory)", mode, strings.Join(exposed, ", ")))
+		}
+	}
+	switch cfg.ProtectSystem {
+	case "strict":
+		if exposed := slices.Concat(reaching("/usr", write), reaching("/etc", write)); len(exposed) > 0 {
+			add(true, fmt.Sprintf("protectSystem strict for %s (granted as writable)", strings.Join(exposed, ", ")))
+		}
+	case "full":
+		add(len(write) > 0, fmt.Sprintf("protectSystem full for %s (granted as writable)", strings.Join(write, ", ")))
+	}
+	if cfg.DenyPersistenceWrites && home != "" {
+		for _, grant := range write {
+			add(withinAny(home, []string{grant}), fmt.Sprintf("denyPersistenceWrites for %s (the grant covers the shell's start-up files)", grant))
+		}
+	}
+
+	// Nothing observes the command.
+	add(cfg.EnableAudit, "audit (no violations are reported)")
+	add(cfg.EnableDiff, "filesystem diff (no report is made)")
+	add(cfg.EnableLearn, "learning mode (no policy is written)")
+	add(cfg.TraceExec, "traceExec")
+	add(cfg.TraceLibraries, "traceLibraries")
+	add(cfg.TraceHTTPURLs, "traceHTTPURLs (Linux-only)")
+	add(cfg.TraceCrypto || cfg.CBOMOutputPath != "" || cfg.FetchTLS13Chains || cfg.CryptoProbeMode == "operations", "crypto tracing and CBOM output")
+	add(len(cfg.AllowCiphers) > 0, "allowCiphers (no cipher is observed)")
+	return out
+}
+
+// reaching returns the grants that expose part of dir: dir itself, a path
+// inside it, or a directory above it.
+func reaching(dir string, grants []string) []string {
+	var out []string
+	for _, grant := range grants {
+		if withinAny(grant, []string{dir}) || withinAny(dir, []string{grant}) {
+			out = append(out, grant)
+		}
+	}
+	return out
+}
+
+// warnUnsupported reports the requested features, other than protections, that
+// this engine does not have.
+func warnUnsupported(cfg config.ExecConfig) {
+	if cfg.DisableNetwork && cfg.AllowLoopback {
+		warnf("allowLoopback is not supported with disableNetwork on OpenBSD, loopback is cut off too")
+	}
+	if len(cfg.TmpOverlayPaths) > 0 {
+		warnf("tmpOverlayPaths are not supported on OpenBSD; those paths are not writable")
+	}
+	if len(cfg.BindFds) > 0 {
+		warnf("bindFds is not supported on OpenBSD")
+	}
+	if cfg.SpoofAntiVM {
+		warnf("spoofAntiVM is not supported on OpenBSD")
+	}
+	if cfg.DetectFIPS {
+		warnf("detectFIPS is not supported on OpenBSD")
+	}
 }
 
 // unveil makes path visible with the given permissions. A path that cannot be
@@ -167,29 +374,47 @@ func unveil(path, permissions string) {
 	}
 }
 
-// setResourceLimitsOpenBSD applies setrlimit quotas for memory, CPU, and processes.
-func setResourceLimitsOpenBSD(cfg config.ExecConfig) error {
+// processLimit returns the RLIMIT_NPROC value for cfg, or 0 for none. The
+// kernel compares the limit with all processes of the user, so it counts those
+// that exist now.
+func processLimit(cfg config.ExecConfig) (uint64, error) {
+	if cfg.MaxProcesses <= 0 || os.Getuid() == 0 {
+		return 0, nil
+	}
+	own, err := exec.Command("/bin/ps", "-U", strconv.Itoa(os.Getuid()), "-o", "pid=").Output()
+	if err != nil {
+		return 0, err
+	}
+	return uint64(bytes.Count(own, []byte("\n")) + cfg.MaxProcesses + 10), nil
+}
+
+// setResourceLimitsOpenBSD applies the setrlimit quotas for memory and processes.
+func setResourceLimitsOpenBSD(cfg config.ExecConfig, processes uint64) error {
 	if cfg.MaxMemoryMB > 0 {
-		bytes := uint64(cfg.MaxMemoryMB * 1024 * 1024)
-		limit := syscall.Rlimit{Cur: bytes, Max: bytes}
-		if err := syscall.Setrlimit(rlimitDATA, &limit); err != nil {
+		if err := lowerLimit(rlimitDATA, uint64(cfg.MaxMemoryMB)<<20); err != nil {
 			return fmt.Errorf("RLIMIT_DATA: %w", err)
 		}
 	}
-	if cfg.MaxProcesses > 0 {
-		// The kernel compares the limit with all processes of the user.
-		own, err := exec.Command("/bin/ps", "-U", strconv.Itoa(os.Getuid()), "-o", "pid=").Output()
-		if err == nil {
-			count := uint64(bytes.Count(own, []byte("\n")) + cfg.MaxProcesses + 10)
-			err = syscall.Setrlimit(rlimitNPROC, &syscall.Rlimit{Cur: count, Max: count})
-		}
-		if err != nil && cfg.Strict {
-			return fmt.Errorf("RLIMIT_NPROC: %w", err)
-		} else if err != nil {
+	if processes > 0 {
+		if err := lowerLimit(rlimitNPROC, processes); err != nil {
+			if cfg.Strict {
+				return fmt.Errorf("RLIMIT_NPROC: %w", err)
+			}
 			warnf("could not apply process limit (RLIMIT_NPROC): %v", err)
 		}
 	}
 	return nil
+}
+
+// lowerLimit sets a resource limit for good, unless a lower one is in place,
+// which only root could raise.
+func lowerLimit(resource int, value uint64) error {
+	var current syscall.Rlimit
+	if err := syscall.Getrlimit(resource, &current); err != nil {
+		return err
+	}
+	value = min(value, current.Max)
+	return syscall.Setrlimit(resource, &syscall.Rlimit{Cur: value, Max: value})
 }
 
 // runInit is a no-op on OpenBSD (re-exec pattern is Linux-specific).
@@ -215,9 +440,7 @@ func runDiagnostics() config.DiagnosticsResult {
 	if uname, err := exec.Command("uname", "-r").Output(); err == nil {
 		result.Kernel = strings.TrimSpace(string(uname))
 	}
-	if uname, err := exec.Command("uname", "-s").Output(); err == nil {
-		result.Release = "OpenBSD " + strings.TrimSpace(string(uname)) + " " + result.Kernel
-	}
+	result.Release = "OpenBSD " + result.Kernel
 
 	// unveil(2) — available since OpenBSD 6.4
 	result.Capabilities["unveil"] = config.CapabilityInfo{Available: true, Detail: "unveil(2) filesystem access control"}
@@ -226,8 +449,13 @@ func runDiagnostics() config.DiagnosticsResult {
 	result.Capabilities["pledge"] = config.CapabilityInfo{Available: true, Detail: "pledge(2) syscall restriction"}
 
 	// setrlimit
-	result.Capabilities["rlimit_as"] = config.CapabilityInfo{Available: true, Detail: "setrlimit(2) available"}
-	result.Capabilities["rlimit_nproc"] = config.CapabilityInfo{Available: true, Detail: "setrlimit(2) available"}
+	result.Capabilities["rlimit_data"] = config.CapabilityInfo{Available: true, Detail: "RLIMIT_DATA memory limit of each process"}
+	processes := os.Getuid() != 0
+	detail := "RLIMIT_NPROC, counted over all processes of the user"
+	if !processes {
+		detail = "the kernel does not apply RLIMIT_NPROC to root"
+	}
+	result.Capabilities["rlimit_nproc"] = config.CapabilityInfo{Available: processes, Detail: detail}
 
 	// Map capabilities to features
 	result.Features["network_isolation"] = true
@@ -235,11 +463,11 @@ func runDiagnostics() config.DiagnosticsResult {
 	result.Features["file_write_restriction"] = true
 	result.Features["memory_limit"] = true
 	result.Features["cpu_limit"] = false
-	result.Features["process_limit"] = true
-	result.Features["exec_control"] = true
+	result.Features["process_limit"] = processes
+	result.Features["exec_control"] = false // only blockExec "*", not allowExec or names
 	result.Features["fork_control"] = true
 	result.Features["audit_tracing"] = false
-	result.Features["filesystem_diff"] = true
+	result.Features["filesystem_diff"] = false
 	result.Features["learning_mode"] = false
 	result.Features["strict_mode"] = true
 	result.Features["crypto_control"] = false
