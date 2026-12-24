@@ -642,15 +642,45 @@ func greaseGroup(g uint16) bool {
 	return hi == lo && hi&0x0f == 0x0a
 }
 
-// parseServerHello fills in the version, suite and (TLS 1.3) group. It
-// reports whether the message was a HelloRetryRequest and whether it parsed.
+// ParseServerHello reads a ServerHello from the start of one TLS record,
+// header first. The record may be cut off anywhere after the cipher suite, as
+// a capture of limited size is; a key-exchange group or a supported_versions
+// extension beyond the cut is left unread. It reports false when record does
+// not start a ServerHello or ends before the suite does.
+func ParseServerHello(record []byte) (Handshake, bool) {
+	var hs Handshake
+	if len(record) < recordHeaderLen || record[0] != recordHandshake || record[1] != 3 {
+		return hs, false
+	}
+	n := int(binary.BigEndian.Uint16(record[3:5]))
+	if n > maxRecordLen {
+		return hs, false
+	}
+	frag := record[recordHeaderLen:]
+	r := reader{b: frag[:min(n, len(frag))]}
+	typ, length := r.u8(), r.u24()
+	if r.bad || typ != msgServerHello {
+		return hs, false
+	}
+	if _, ok := parseServerHello(r.b[:min(length, len(r.b))], &hs); !ok {
+		return Handshake{}, false
+	}
+	// A TLS 1.3 suite says the version even when supported_versions is cut off.
+	if hs.CipherSuite>>8 == 0x13 {
+		hs.Version = 0x0304
+	}
+	return hs, true
+}
+
+// parseServerHello fills in the version, suite and (TLS 1.3) group from a
+// ServerHello body, which may be cut off after the suite. It reports whether
+// the message was a HelloRetryRequest and whether it parsed.
 func parseServerHello(body []byte, hs *Handshake) (retry, ok bool) {
 	r := reader{b: body}
 	legacy := r.u16()
 	random := r.n(32)
 	r.vec8() // session id
 	suite := r.u16()
-	r.u8() // compression
 	if r.bad {
 		return false, false
 	}
@@ -658,24 +688,26 @@ func parseServerHello(body []byte, hs *Handshake) (retry, ok bool) {
 	if retry {
 		hs.HelloRetry = true
 	}
-	version := uint16(legacy)
-	var group uint16
-	extensions(&r, func(typ int, data []byte) {
-		switch typ {
-		case extSupportedVersions:
-			if len(data) == 2 {
-				version = binary.BigEndian.Uint16(data)
-			}
-		case extKeyShare:
-			if len(data) >= 2 {
-				group = binary.BigEndian.Uint16(data)
+	hs.CipherSuite = uint16(suite)
+	hs.Version = uint16(legacy)
+
+	r.u8() // compression
+	// The extensions are read as far as they go: each one up to the end of
+	// the body, even when its declared length runs past it.
+	length := r.u16()
+	ext := reader{b: r.b[:min(length, len(r.b))]}
+	for len(ext.b) >= 4 {
+		typ, size := ext.u16(), ext.u16()
+		data := ext.n(min(size, len(ext.b)))
+		switch {
+		case typ == extSupportedVersions && len(data) == 2:
+			hs.Version = binary.BigEndian.Uint16(data)
+		case typ == extKeyShare && len(data) >= 2:
+			// In a HelloRetryRequest this is the group the server asks for.
+			if g := binary.BigEndian.Uint16(data); g != 0 {
+				hs.Group = g
 			}
 		}
-	})
-	hs.CipherSuite = uint16(suite)
-	hs.Version = version
-	if group != 0 {
-		hs.Group = group
 	}
 	return retry, true
 }

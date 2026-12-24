@@ -265,11 +265,11 @@ type ExecConfig struct {
 	// EnableAudit is true, and as httpAccess entries in --learn mode output.
 	TraceHTTPURLs bool `json:"traceHTTPURLs"`
 
-	// TraceCrypto, when true, attaches eBPF uprobes to TLS cipher negotiation
-	// functions (SSL_get_current_cipher, SSL_CIPHER_get_name for OpenSSL/BoringSSL;
-	// gnutls_cipher_suite_get_name for GnuTLS) and crypto operation functions
-	// (EVP_DigestInit, EVP_EncryptInit_ex, EVP_PKEY_sign for OpenSSL) to capture
-	// the negotiated TLS cipher suite per connection and crypto algorithm usage.
+	// TraceCrypto, when true, records the TLS parameters each process negotiates
+	// and the crypto libraries in use. On Linux an eBPF tracer reads the
+	// ServerHello from the system calls that carry it, and uprobes on OpenSSL
+	// add the connection; CryptoProbeMode "operations" also counts digest and
+	// AES calls of the system's libcrypto. Elsewhere the egress proxy is the source.
 	// Requires Linux kernel >= 5.8, CAP_BPF + CAP_PERFMON. Automatically enables
 	// TraceHTTPURLs if not already set.
 	// Captured cipher info is included in HTTPAccess entries, audit logs, and

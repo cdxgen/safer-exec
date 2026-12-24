@@ -132,7 +132,7 @@ func TestTraceDescendants_KernelProbes(t *testing.T) {
 	var pid uint32
 	var state uint8
 	var states []uint8
-	for it := tracer.objs.PidFilter.Iterate(); it.Next(&pid, &state); {
+	for it := tracer.coll.Maps["pid_filter"].Iterate(); it.Next(&pid, &state); {
 		states = append(states, state)
 	}
 	if len(states) != 1 || states[0] != pidFollowOnly {
@@ -149,7 +149,7 @@ func TestTraceDescendants_KernelProbes(t *testing.T) {
 	tracer.Close()
 
 	seen := make(map[uint16]bool)
-	for _, cr := range tracer.cipherMap {
+	for _, cr := range tracer.Handshakes() {
 		seen[cr.IANAID] = true
 	}
 	for name, suite := range map[string]uint16{

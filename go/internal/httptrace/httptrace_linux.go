@@ -4,21 +4,25 @@
 // Attaches uprobes to TLS write functions to capture plaintext HTTP/1.x
 // and HTTP/2 requests before encryption and emits structured events via a
 // ring buffer.  HTTP/2 HEADERS frames are decoded using per-connection HPACK
-// decoders keyed by the SSL* pointer captured from the uprobe arguments.
+// decoders keyed by the process and the SSL* pointer in the uprobe arguments.
 package httptrace
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cdxgen/safer-exec/go/internal/tlsobserve"
@@ -26,8 +30,6 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
-	"golang.org/x/net/http2/hpack"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -54,174 +56,9 @@ type sslEvent struct {
 	Buf    [maxBufSize]byte
 }
 
-// bpfObjects holds the loaded BPF programs and maps after collection creation.
-type bpfObjects struct {
-	// Programs — HTTP tracing (mandatory)
-	ProbeSSLWrite   *ebpf.Program `ebpf:"probe_ssl_write"`
-	ProbeSSLWriteEx *ebpf.Program `ebpf:"probe_ssl_write_ex"`
-	ProbeGnuTLSSend *ebpf.Program `ebpf:"probe_gnutls_send"`
-	ProbeGoTLSWrite *ebpf.Program `ebpf:"probe_go_tls_write"`
-	// Programs — cipher tracing (optional, may be nil if not compiled into BPF object)
-	ProbeSSLCipher     *ebpf.Program `ebpf:"probe_ssl_cipher,optional"`
-	ProbeSSLCipherName *ebpf.Program `ebpf:"probe_ssl_cipher_name,optional"`
-	ProbeSSLCipherBits *ebpf.Program `ebpf:"probe_ssl_cipher_bits,optional"`
-	ProbeSSLVersion    *ebpf.Program `ebpf:"probe_ssl_version,optional"`
-	ProbeGnuCipherName *ebpf.Program `ebpf:"probe_gnutls_cipher_name,optional"`
-
-	ProbeSSLCipherEntry     *ebpf.Program `ebpf:"probe_ssl_cipher_entry,optional"`
-	ProbeSSLCipherNameEntry *ebpf.Program `ebpf:"probe_ssl_cipher_name_entry,optional"`
-	ProbeSSLCipherBitsEntry *ebpf.Program `ebpf:"probe_ssl_cipher_bits_entry,optional"`
-	ProbeSSLVersionEntry    *ebpf.Program `ebpf:"probe_ssl_version_entry,optional"`
-	ProbeLibcReadEntry      *ebpf.Program `ebpf:"probe_libc_read_entry,optional"`
-	ProbeLibcReadReturn     *ebpf.Program `ebpf:"probe_libc_read_return,optional"`
-
-	// Programs — unified socket-level tracepoints and crypto uprobes
-	TraceSysEnterRead     *ebpf.Program `ebpf:"trace_sys_enter_read,optional"`
-	TraceSysExitRead      *ebpf.Program `ebpf:"trace_sys_exit_read,optional"`
-	TraceSysEnterWrite    *ebpf.Program `ebpf:"trace_sys_enter_write,optional"`
-	TraceSysExitWrite     *ebpf.Program `ebpf:"trace_sys_exit_write,optional"`
-	TraceSysEnterSendto   *ebpf.Program `ebpf:"trace_sys_enter_sendto,optional"`
-	TraceSysExitSendto    *ebpf.Program `ebpf:"trace_sys_exit_sendto,optional"`
-	TraceSysEnterRecvfrom *ebpf.Program `ebpf:"trace_sys_enter_recvfrom,optional"`
-	TraceSysExitRecvfrom  *ebpf.Program `ebpf:"trace_sys_exit_recvfrom,optional"`
-	TraceSysEnterConnect  *ebpf.Program `ebpf:"trace_sys_enter_connect,optional"`
-	ProbeCryptoMD5        *ebpf.Program `ebpf:"probe_crypto_md5,optional"`
-	ProbeCryptoSHA1       *ebpf.Program `ebpf:"probe_crypto_sha1,optional"`
-	ProbeCryptoSHA256     *ebpf.Program `ebpf:"probe_crypto_sha256,optional"`
-	ProbeCryptoSHA512     *ebpf.Program `ebpf:"probe_crypto_sha512,optional"`
-	ProbeCryptoAESEnc     *ebpf.Program `ebpf:"probe_crypto_aes_enc,optional"`
-	ProbeCryptoAESDec     *ebpf.Program `ebpf:"probe_crypto_aes_dec,optional"`
-	ProbeCryptoSHA224     *ebpf.Program `ebpf:"probe_crypto_sha224,optional"`
-	ProbeCryptoSHA384     *ebpf.Program `ebpf:"probe_crypto_sha384,optional"`
-
-	// Programs — LSM BPF hooks
-	BprmCheckSecurity *ebpf.Program `ebpf:"bprm_check_security,optional"`
-	FileOpen          *ebpf.Program `ebpf:"file_open,optional"`
-
-	// Maps — HTTP tracing (mandatory)
-	Events      *ebpf.Map `ebpf:"events"`
-	PidFilter   *ebpf.Map `ebpf:"pid_filter"`
-	ConfigFlags *ebpf.Map `ebpf:"config_flags"`
-	// Maps — cipher tracing (optional)
-	CipherEvents *ebpf.Map `ebpf:"cipher_events,optional"`
-}
-
-func (o *bpfObjects) Close() {
-	if o.ProbeSSLWrite != nil {
-		o.ProbeSSLWrite.Close()
-	}
-	if o.ProbeSSLWriteEx != nil {
-		o.ProbeSSLWriteEx.Close()
-	}
-	if o.ProbeGnuTLSSend != nil {
-		o.ProbeGnuTLSSend.Close()
-	}
-	if o.ProbeGoTLSWrite != nil {
-		o.ProbeGoTLSWrite.Close()
-	}
-	if o.ProbeSSLCipher != nil {
-		o.ProbeSSLCipher.Close()
-	}
-	if o.ProbeSSLCipherName != nil {
-		o.ProbeSSLCipherName.Close()
-	}
-	if o.ProbeSSLCipherBits != nil {
-		o.ProbeSSLCipherBits.Close()
-	}
-	if o.ProbeSSLVersion != nil {
-		o.ProbeSSLVersion.Close()
-	}
-	if o.ProbeGnuCipherName != nil {
-		o.ProbeGnuCipherName.Close()
-	}
-	if o.ProbeSSLCipherEntry != nil {
-		o.ProbeSSLCipherEntry.Close()
-	}
-	if o.ProbeSSLCipherNameEntry != nil {
-		o.ProbeSSLCipherNameEntry.Close()
-	}
-	if o.ProbeSSLCipherBitsEntry != nil {
-		o.ProbeSSLCipherBitsEntry.Close()
-	}
-	if o.ProbeSSLVersionEntry != nil {
-		o.ProbeSSLVersionEntry.Close()
-	}
-	if o.ProbeLibcReadEntry != nil {
-		o.ProbeLibcReadEntry.Close()
-	}
-	if o.ProbeLibcReadReturn != nil {
-		o.ProbeLibcReadReturn.Close()
-	}
-	if o.TraceSysEnterRead != nil {
-		o.TraceSysEnterRead.Close()
-	}
-	if o.TraceSysExitRead != nil {
-		o.TraceSysExitRead.Close()
-	}
-	if o.TraceSysEnterWrite != nil {
-		o.TraceSysEnterWrite.Close()
-	}
-	if o.TraceSysExitWrite != nil {
-		o.TraceSysExitWrite.Close()
-	}
-	if o.TraceSysEnterSendto != nil {
-		o.TraceSysEnterSendto.Close()
-	}
-	if o.TraceSysExitSendto != nil {
-		o.TraceSysExitSendto.Close()
-	}
-	if o.TraceSysEnterRecvfrom != nil {
-		o.TraceSysEnterRecvfrom.Close()
-	}
-	if o.TraceSysExitRecvfrom != nil {
-		o.TraceSysExitRecvfrom.Close()
-	}
-	if o.TraceSysEnterConnect != nil {
-		o.TraceSysEnterConnect.Close()
-	}
-	if o.ProbeCryptoMD5 != nil {
-		o.ProbeCryptoMD5.Close()
-	}
-	if o.ProbeCryptoSHA1 != nil {
-		o.ProbeCryptoSHA1.Close()
-	}
-	if o.ProbeCryptoSHA256 != nil {
-		o.ProbeCryptoSHA256.Close()
-	}
-	if o.ProbeCryptoSHA512 != nil {
-		o.ProbeCryptoSHA512.Close()
-	}
-	if o.ProbeCryptoAESEnc != nil {
-		o.ProbeCryptoAESEnc.Close()
-	}
-	if o.ProbeCryptoAESDec != nil {
-		o.ProbeCryptoAESDec.Close()
-	}
-	if o.ProbeCryptoSHA224 != nil {
-		o.ProbeCryptoSHA224.Close()
-	}
-	if o.ProbeCryptoSHA384 != nil {
-		o.ProbeCryptoSHA384.Close()
-	}
-	if o.BprmCheckSecurity != nil {
-		o.BprmCheckSecurity.Close()
-	}
-	if o.FileOpen != nil {
-		o.FileOpen.Close()
-	}
-	if o.Events != nil {
-		o.Events.Close()
-	}
-	if o.PidFilter != nil {
-		o.PidFilter.Close()
-	}
-	if o.ConfigFlags != nil {
-		o.ConfigFlags.Close()
-	}
-	if o.CipherEvents != nil {
-		o.CipherEvents.Close()
-	}
-}
+// httpPrograms are the programs that record HTTP requests. The others only
+// serve crypto tracing.
+var httpPrograms = []string{"probe_ssl_write", "probe_ssl_write_ex", "probe_gnutls_send", "probe_go_tls_write"}
 
 // ringReader is the part of *ringbuf.Reader the event loops use.
 type ringReader interface {
@@ -237,49 +74,96 @@ type ringReader interface {
 // block it for good.
 var drainTimeout = 5 * time.Second
 
+// connKey identifies a TLS connection: the SSL* or session pointer is unique
+// only within its process.
+type connKey struct {
+	pid  uint32
+	conn uint64
+}
+
+// suiteKey identifies a suite a process negotiated.
+type suiteKey struct {
+	pid   uint32
+	suite uint16
+}
+
+// sslCipherKey identifies an OpenSSL SSL_CIPHER object of a process.
+type sslCipherKey struct {
+	pid    uint32
+	cipher uint64
+}
+
+// sslCipher is what the OpenSSL probes have told about an SSL_CIPHER object.
+type sslCipher struct {
+	name string
+	bits int
+	conn uint64 // the connection last seen to use it, zero if none
+}
+
+// negotiation is one TLS negotiation, seen either as a ServerHello or through
+// the OpenSSL probes. The latter has no Name until OpenSSL was asked for it.
+type negotiation struct {
+	CipherResult
+	fromHello bool
+}
+
 // linuxTracer is the Linux eBPF implementation of Tracer.
 type linuxTracer struct {
-	mu    sync.Mutex
-	objs  bpfObjects
-	links []link.Link
-	// perfEvents are the descriptors openTracepointEvents returned.
-	perfEvents []int
-	reader     ringReader
-	eventsCh   chan HTTPEvent
-	readDone   chan struct{} // closed when readLoop has returned
-	done       chan struct{} // closed to abandon a drain nobody is reading
-	closeOnce  sync.Once
+	mu        sync.Mutex
+	coll      *ebpf.Collection
+	links     []link.Link
+	reader    ringReader
+	eventsCh  chan HTTPEvent
+	readDone  chan struct{} // closed when readLoop has returned
+	done      chan struct{} // closed to abandon a drain nobody is reading
+	closeOnce sync.Once
 
-	// hpackMu protects hpackDecoders.
-	hpackMu       sync.Mutex
-	hpackDecoders map[uint64]*hpack.Decoder // keyed by ConnID (SSL* pointer)
+	// h2 is used by readLoop alone.
+	h2 map[connKey]*HTTP2Decoder
 
-	// Cipher tracing (opt-in)
-	cryptoEnabled bool
+	// Cipher tracing (opt-in). cryptoEnabled is set while readLoop runs.
+	cryptoEnabled atomic.Bool
 	cipherReader  ringReader
 	cipherDone    chan struct{}
-	// cipherMu protects cipherMap, cipherNameMap, cipherPtrToConn and opCounts.
-	cipherMu        sync.Mutex
-	cipherMap       map[uint64]CipherResult // connID (ssl*) → CipherResult
-	cipherNameMap   map[uint32]string       // cipher* (lower 32 bits) → cipher name
-	cipherPtrToConn map[uint32]uint64       // cipher* (lower 32 bits) → ssl* (conn_id)
-	// opCounts counts the digest and cipher primitives each process called. It
-	// is separate from cipherMap because a handshake calls them itself: they
-	// must not replace the suite recorded for the process.
-	opCounts map[uint32]map[uint32]int // PID → BPF algorithm ID → calls
+	// cipherMu protects the fields below.
+	cipherMu sync.Mutex
+	conns    map[connKey]*negotiation   // connections seen by the OpenSSL probes
+	ciphers  map[sslCipherKey]sslCipher // SSL_CIPHER objects
+	hellos   map[suiteKey]CipherResult  // last ServerHello of each suite
+	latest   map[uint32]CipherResult    // last negotiation of each process
+	history  []*negotiation             // every negotiation, oldest first
+	listed   map[CipherResult]bool      // ServerHellos in history, without ConnID
+	opCounts map[uint32]map[uint32]int  // PID → BPF algorithm ID → calls
+	lost     uint64                     // set by Close
 
 	// Detected libraries
 	detectedLibs []CryptoLibraryInfo
 }
 
+func newLinuxTracer() *linuxTracer {
+	return &linuxTracer{
+		eventsCh: make(chan HTTPEvent, 256),
+		readDone: make(chan struct{}),
+		done:     make(chan struct{}),
+		h2:       make(map[connKey]*HTTP2Decoder),
+		conns:    make(map[connKey]*negotiation),
+		ciphers:  make(map[sslCipherKey]sslCipher),
+		hellos:   make(map[suiteKey]CipherResult),
+		latest:   make(map[uint32]CipherResult),
+		listed:   make(map[CipherResult]bool),
+		opCounts: make(map[uint32]map[uint32]int),
+	}
+}
+
 // New loads the pre-compiled BPF object, creates the collection, attaches
 // uprobes to all discovered TLS libraries, and starts the ring-buffer
-// consumer goroutine.
+// consumer goroutine. A host without such a library is not an error: the
+// command may link one statically, which AttachStaticOpenSSL and AttachGoTLS
+// cover, and crypto tracing sees handshakes without any.
 //
 // Returns ErrUnsupported when:
 //   - the kernel does not support BPF ring buffers (< 5.8)
 //   - the process lacks CAP_BPF + CAP_PERFMON
-//   - no supported TLS libraries can be found on the system
 func New() (Tracer, error) {
 	// Remove memlock limit for BPF map creation
 	if err := rlimit.RemoveMemlock(); err != nil {
@@ -300,251 +184,137 @@ func New() (Tracer, error) {
 		delete(spec.Programs, name)
 	}
 
-	var coll *ebpf.Collection
-	coll, err = ebpf.NewCollection(spec)
+	coll, err := ebpf.NewCollection(spec)
 	if err != nil {
-		// The cipher uretprobes (probe_ssl_cipher etc.) may be rejected by the BPF verifier
-		// on older kernels (e.g. 5.15) that don't allow reading function arguments in uretprobe
-		// context. Strip them and retry so HTTP tracing still works on those kernels.
+		// A kernel's verifier may reject a crypto tracing program. Load the
+		// rest, so that HTTP tracing still works.
 		fmt.Fprintf(os.Stderr, "safer-exec: httptrace: BPF load failed (%v); retrying without cipher programs\n", err)
-		for _, name := range []string{
-			"probe_ssl_cipher", "probe_ssl_cipher_name", "probe_ssl_cipher_bits",
-			"probe_ssl_version", "probe_gnutls_cipher_name",
-			"probe_ssl_cipher_entry", "probe_ssl_cipher_name_entry",
-			"probe_ssl_cipher_bits_entry", "probe_ssl_version_entry",
-			"probe_libc_read_entry", "probe_libc_read_return",
-			"trace_sys_enter_read", "trace_sys_exit_read",
-			"trace_sys_enter_write", "trace_sys_exit_write",
-			"trace_sys_enter_sendto", "trace_sys_exit_sendto",
-			"trace_sys_enter_recvfrom", "trace_sys_exit_recvfrom",
-			"trace_sys_enter_connect", "probe_crypto_md5",
-			"probe_crypto_sha1", "probe_crypto_sha256",
-			"probe_crypto_sha512", "probe_crypto_aes_enc",
-			"probe_crypto_aes_dec", "probe_crypto_sha224",
-			"probe_crypto_sha384", "bprm_check_security",
-			"file_open",
-		} {
-			delete(spec.Programs, name)
+		for name := range spec.Programs {
+			if !slices.Contains(httpPrograms, name) {
+				delete(spec.Programs, name)
+			}
 		}
+		// EnableCryptoTracing reports the missing map.
 		delete(spec.Maps, "cipher_events")
-		var err2 error
-		coll, err2 = ebpf.NewCollection(spec)
-		if err2 != nil {
-			return nil, fmt.Errorf("%w: load BPF objects: %v", ErrUnsupported, err2)
+		if coll, err = ebpf.NewCollection(spec); err != nil {
+			return nil, fmt.Errorf("%w: load BPF objects: %v", ErrUnsupported, err)
 		}
 	}
 
-	var objs bpfObjects
-	objs.ProbeSSLWrite = coll.Programs["probe_ssl_write"]
-	objs.ProbeSSLWriteEx = coll.Programs["probe_ssl_write_ex"]
-	objs.ProbeGnuTLSSend = coll.Programs["probe_gnutls_send"]
-	objs.ProbeGoTLSWrite = coll.Programs["probe_go_tls_write"]
-	objs.ProbeSSLCipher = coll.Programs["probe_ssl_cipher"]
-	objs.ProbeSSLCipherName = coll.Programs["probe_ssl_cipher_name"]
-	objs.ProbeSSLCipherBits = coll.Programs["probe_ssl_cipher_bits"]
-	objs.ProbeSSLVersion = coll.Programs["probe_ssl_version"]
-	objs.ProbeGnuCipherName = coll.Programs["probe_gnutls_cipher_name"]
-	objs.ProbeSSLCipherEntry = coll.Programs["probe_ssl_cipher_entry"]
-	objs.ProbeSSLCipherNameEntry = coll.Programs["probe_ssl_cipher_name_entry"]
-	objs.ProbeSSLCipherBitsEntry = coll.Programs["probe_ssl_cipher_bits_entry"]
-	objs.ProbeSSLVersionEntry = coll.Programs["probe_ssl_version_entry"]
-	objs.ProbeLibcReadEntry = coll.Programs["probe_libc_read_entry"]
-	objs.ProbeLibcReadReturn = coll.Programs["probe_libc_read_return"]
-	objs.TraceSysEnterRead = coll.Programs["trace_sys_enter_read"]
-	objs.TraceSysExitRead = coll.Programs["trace_sys_exit_read"]
-	objs.TraceSysEnterWrite = coll.Programs["trace_sys_enter_write"]
-	objs.TraceSysExitWrite = coll.Programs["trace_sys_exit_write"]
-	objs.TraceSysEnterSendto = coll.Programs["trace_sys_enter_sendto"]
-	objs.TraceSysExitSendto = coll.Programs["trace_sys_exit_sendto"]
-	objs.TraceSysEnterRecvfrom = coll.Programs["trace_sys_enter_recvfrom"]
-	objs.TraceSysExitRecvfrom = coll.Programs["trace_sys_exit_recvfrom"]
-	objs.TraceSysEnterConnect = coll.Programs["trace_sys_enter_connect"]
-	objs.ProbeCryptoMD5 = coll.Programs["probe_crypto_md5"]
-	objs.ProbeCryptoSHA1 = coll.Programs["probe_crypto_sha1"]
-	objs.ProbeCryptoSHA256 = coll.Programs["probe_crypto_sha256"]
-	objs.ProbeCryptoSHA512 = coll.Programs["probe_crypto_sha512"]
-	objs.ProbeCryptoAESEnc = coll.Programs["probe_crypto_aes_enc"]
-	objs.ProbeCryptoAESDec = coll.Programs["probe_crypto_aes_dec"]
-	objs.ProbeCryptoSHA224 = coll.Programs["probe_crypto_sha224"]
-	objs.ProbeCryptoSHA384 = coll.Programs["probe_crypto_sha384"]
-	objs.BprmCheckSecurity = coll.Programs["bprm_check_security"]
-	objs.FileOpen = coll.Programs["file_open"]
-	objs.Events = coll.Maps["events"]
-	objs.PidFilter = coll.Maps["pid_filter"]
-	objs.ConfigFlags = coll.Maps["config_flags"]
-	objs.CipherEvents = coll.Maps["cipher_events"]
-
-	reader, err := ringbuf.NewReader(objs.Events)
+	reader, err := ringbuf.NewReader(coll.Maps["events"])
 	if err != nil {
-		objs.Close()
+		coll.Close()
 		return nil, fmt.Errorf("%w: open ring buffer reader: %v", ErrUnsupported, err)
 	}
 
-	t := &linuxTracer{
-		objs:            objs,
-		reader:          reader,
-		eventsCh:        make(chan HTTPEvent, 256),
-		readDone:        make(chan struct{}),
-		done:            make(chan struct{}),
-		hpackDecoders:   make(map[uint64]*hpack.Decoder),
-		cipherMap:       make(map[uint64]CipherResult),
-		cipherNameMap:   make(map[uint32]string),
-		cipherPtrToConn: make(map[uint32]uint64),
-		opCounts:        make(map[uint32]map[uint32]int),
-	}
-
-	if err := t.attachLibraryProbes(); err != nil {
-		t.release()
-		return nil, fmt.Errorf("%w: %v", ErrUnsupported, err)
-	}
+	t := newLinuxTracer()
+	t.coll, t.reader = coll, reader
+	t.attachLibraryProbes()
 
 	go t.readLoop()
 	return t, nil
 }
 
-// attachLibraryProbes attaches SSL_write, SSL_write_ex and gnutls_record_send uprobes to
-// every shared library instance found under standard Linux library paths.
-// Also records detected library paths for later version extraction.
-func (t *linuxTracer) attachLibraryProbes() error {
-	var attached int
-
-	if t.objs.ProbeSSLWrite != nil {
-		n, libs := t.attachUprobesWithLibs(t.objs.ProbeSSLWrite, sslLibPaths(), "SSL_write")
-		attached += n
-		for _, lib := range libs {
+// attachLibraryProbes attaches SSL_write, SSL_write_ex and gnutls_record_send
+// uprobes to every shared library instance found under standard Linux library
+// paths, and records the libraries with their versions.
+func (t *linuxTracer) attachLibraryProbes() {
+	for _, p := range []struct {
+		library, name string
+		probe
+	}{
+		{"libssl", "OpenSSL", probe{"SSL_write", "probe_ssl_write", false}},
+		{"libssl", "OpenSSL", probe{"SSL_write_ex", "probe_ssl_write_ex", false}},
+		{"libgnutls", "GnuTLS", probe{"gnutls_record_send", "probe_gnutls_send", false}},
+	} {
+		for _, path := range t.attachLibrary(p.library, p.probe) {
 			t.detectedLibs = append(t.detectedLibs, CryptoLibraryInfo{
-				Name:   "OpenSSL",
-				Path:   lib.path,
-				Source: "ebpf_uprobe",
+				Name:    p.name,
+				Path:    path,
+				Version: extractLibVersion(path, p.name),
+				Source:  "ebpf_uprobe",
 			})
 		}
 	}
-
-	if t.objs.ProbeSSLWriteEx != nil {
-		n, libs := t.attachUprobesWithLibs(t.objs.ProbeSSLWriteEx, sslLibPaths(), "SSL_write_ex")
-		attached += n
-		for _, lib := range libs {
-			t.detectedLibs = append(t.detectedLibs, CryptoLibraryInfo{
-				Name:   "OpenSSL",
-				Path:   lib.path,
-				Source: "ebpf_uprobe",
-			})
-		}
-	}
-
-	if t.objs.ProbeGnuTLSSend != nil {
-		n, libs := t.attachUprobesWithLibs(t.objs.ProbeGnuTLSSend, gnutlsLibPaths(), "gnutls_record_send")
-		_ = n
-		for _, lib := range libs {
-			t.detectedLibs = append(t.detectedLibs, CryptoLibraryInfo{
-				Name:   "GnuTLS",
-				Path:   lib.path,
-				Source: "ebpf_uprobe",
-			})
-		}
-	}
-
-	if attached == 0 {
-		return errors.New("no SSL/TLS libraries found (install libssl-dev / openssl)")
-	}
-
-	// Deduplicate detected libraries
+	// SSL_write and SSL_write_ex are in the same library.
 	t.detectedLibs = deduplicateLibs(t.detectedLibs)
-	// Fill in versions from library paths
-	for i := range t.detectedLibs {
-		t.detectedLibs[i].Version = extractLibVersion(t.detectedLibs[i].Path, t.detectedLibs[i].Name)
-	}
-
-	return nil
 }
 
-type libAttachment struct {
-	path string
+// probe is a program to attach to a function, at its entry or its return.
+type probe struct {
+	symbol, program string
+	ret             bool
 }
 
-// attachUprobesWithLibs is like attachUprobes but also returns info about the libraries that were attached.
-func (t *linuxTracer) attachUprobesWithLibs(prog *ebpf.Program, patterns []string, symbol string) (int, []libAttachment) {
-	seen := make(map[string]bool)
-	var count int
-	var libs []libAttachment
-
-	for _, pattern := range patterns {
-		matches, err := filepath.Glob(pattern)
-		if err != nil || len(matches) == 0 {
-			continue
-		}
-		for _, p := range matches {
-			real, err := filepath.EvalSymlinks(p)
-			if err != nil {
-				real = p
-			}
-			if seen[real] {
-				continue
-			}
-			seen[real] = true
-
-			ex, err := link.OpenExecutable(real)
-			if err != nil {
-				continue
-			}
-			l, err := ex.Uprobe(symbol, prog, nil)
-			if err != nil {
-				continue
-			}
-			fmt.Fprintf(os.Stderr, "safer-exec: httptrace: attached to %s symbol %s\n", real, symbol)
-			t.links = append(t.links, l)
-			count++
-			libs = append(libs, libAttachment{path: real})
-		}
+// attach attaches p to the function of the executable or library at path, and
+// reports whether it did.
+func (t *linuxTracer) attach(ex *link.Executable, path string, p probe) bool {
+	prog := t.coll.Programs[p.program]
+	if prog == nil {
+		return false
 	}
-	return count, libs
+	uprobe := ex.Uprobe
+	if p.ret {
+		uprobe = ex.Uretprobe
+	}
+	l, err := uprobe(p.symbol, prog, nil)
+	if err != nil {
+		return false
+	}
+	fmt.Fprintf(os.Stderr, "safer-exec: httptrace: attached to %s symbol %s (return=%v)\n", path, p.symbol, p.ret)
+	t.mu.Lock()
+	t.links = append(t.links, l)
+	t.mu.Unlock()
+	return true
 }
 
-// attachUprobes resolves each glob pattern in paths to actual library files,
-// deduplicates symlinks, and attaches a uprobe for the given symbol.
-// Returns the number of successful attachments.
-func (t *linuxTracer) attachUprobes(prog *ebpf.Program, patterns []string, symbol string) int {
-	seen := make(map[string]bool)
-	var count int
-
-	for _, pattern := range patterns {
-		matches, err := filepath.Glob(pattern)
-		if err != nil || len(matches) == 0 {
-			continue
-		}
-		for _, p := range matches {
-			real, err := filepath.EvalSymlinks(p)
-			if err != nil {
-				real = p
-			}
-			if seen[real] {
-				continue
-			}
-			seen[real] = true
-
-			ex, err := link.OpenExecutable(real)
-			if err != nil {
-				continue
-			}
-			l, err := ex.Uprobe(symbol, prog, nil)
-			if err != nil {
-				continue
-			}
-			fmt.Fprintf(os.Stderr, "safer-exec: httptrace: attached to %s symbol %s\n", real, symbol)
-			t.links = append(t.links, l)
-			count++
+// attachLibrary attaches p to every copy of the library and returns those it
+// could be attached to.
+func (t *linuxTracer) attachLibrary(library string, p probe) []string {
+	var attached []string
+	for _, path := range findLibraries(library) {
+		if ex, err := link.OpenExecutable(path); err == nil && t.attach(ex, path, p) {
+			attached = append(attached, path)
 		}
 	}
-	return count
+	return attached
+}
+
+// libraryDirs are where Linux distributions and source builds put libraries.
+var libraryDirs = []string{
+	"/usr/lib/x86_64-linux-gnu",
+	"/usr/lib/aarch64-linux-gnu",
+	"/lib/x86_64-linux-gnu",
+	"/lib/aarch64-linux-gnu",
+	"/usr/lib64",
+	"/lib64",
+	"/usr/lib",
+	"/lib",
+	"/usr/local/lib",
+	"/usr/local/lib64",
+}
+
+// findLibraries returns the files of the shared library ("libssl"), each once
+// however many names lead to it.
+func findLibraries(library string) []string {
+	var found []string
+	for _, dir := range libraryDirs {
+		matches, _ := filepath.Glob(filepath.Join(dir, library+".so*"))
+		for _, path := range matches {
+			if real, err := filepath.EvalSymlinks(path); err == nil {
+				path = real
+			}
+			if !slices.Contains(found, path) {
+				found = append(found, path)
+			}
+		}
+	}
+	return found
 }
 
 // AttachGoTLS attaches a uprobe to Go's crypto/tls.(*Conn).Write in the
 // executable at exePath. This handles Go binaries that bypass OpenSSL.
 func (t *linuxTracer) AttachGoTLS(exePath string) error {
-	if t.objs.ProbeGoTLSWrite == nil {
-		return errors.New("go_tls_write BPF program not available")
-	}
-
 	symbol, err := findGoTLSSymbol(exePath)
 	if err != nil {
 		return fmt.Errorf("find Go TLS symbol: %w", err)
@@ -555,135 +325,55 @@ func (t *linuxTracer) AttachGoTLS(exePath string) error {
 		return fmt.Errorf("open executable: %w", err)
 	}
 
-	l, err := ex.Uprobe(symbol, t.objs.ProbeGoTLSWrite, nil)
-	if err != nil {
-		return fmt.Errorf("attach uprobe %s: %w", symbol, err)
+	if !t.attach(ex, exePath, probe{symbol, "probe_go_tls_write", false}) {
+		return fmt.Errorf("attach uprobe %s to %s", symbol, exePath)
 	}
-
-	t.mu.Lock()
-	t.links = append(t.links, l)
-	t.mu.Unlock()
 	return nil
 }
 
-// AttachStaticOpenSSL attaches the OpenSSL SSL_write/SSL_write_ex uprobes directly to the target executable.
-// This handles statically linked binaries (like Node.js or Python builds) that export the OpenSSL symbol.
+// sslCipherProbes follow what OpenSSL says about its connections.
+var sslCipherProbes = []probe{
+	{"SSL_get_current_cipher", "probe_ssl_cipher_entry", false},
+	{"SSL_get_current_cipher", "probe_ssl_cipher", true},
+	{"SSL_CIPHER_get_name", "probe_ssl_cipher_name_entry", false},
+	{"SSL_CIPHER_get_name", "probe_ssl_cipher_name", true},
+	{"SSL_CIPHER_get_bits", "probe_ssl_cipher_bits_entry", false},
+	{"SSL_CIPHER_get_bits", "probe_ssl_cipher_bits", true},
+	{"SSL_get_version", "probe_ssl_version_entry", false},
+	{"SSL_get_version", "probe_ssl_version", true},
+}
+
+// AttachStaticOpenSSL attaches the OpenSSL probes directly to the target
+// executable. This handles statically linked binaries (like Node.js or Python
+// builds) that export the OpenSSL symbols.
 func (t *linuxTracer) AttachStaticOpenSSL(exePath string) error {
 	ex, err := link.OpenExecutable(exePath)
 	if err != nil {
 		return fmt.Errorf("open target executable: %w", err)
 	}
 
-	var attached bool
-
-	if t.objs.ProbeSSLWrite != nil {
-		l, err := ex.Uprobe("SSL_write", t.objs.ProbeSSLWrite, nil)
-		if err == nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: httptrace: AttachStaticOpenSSL attached to %s symbol SSL_write\n", exePath)
-			t.mu.Lock()
-			t.links = append(t.links, l)
-			t.mu.Unlock()
-			attached = true
-		}
-	}
-
-	if t.objs.ProbeSSLWriteEx != nil {
-		l, err := ex.Uprobe("SSL_write_ex", t.objs.ProbeSSLWriteEx, nil)
-		if err == nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: httptrace: AttachStaticOpenSSL attached to %s symbol SSL_write_ex\n", exePath)
-			t.mu.Lock()
-			t.links = append(t.links, l)
-			t.mu.Unlock()
-			attached = true
-		}
-	}
-
-	if !attached {
+	write := t.attach(ex, exePath, probe{"SSL_write", "probe_ssl_write", false})
+	writeEx := t.attach(ex, exePath, probe{"SSL_write_ex", "probe_ssl_write_ex", false})
+	if !write && !writeEx {
 		return fmt.Errorf("could not attach static SSL_write or SSL_write_ex uprobe to %s", exePath)
 	}
 
-	// If crypto tracing is enabled, also attach cipher uprobes and uretprobes directly to the target executable.
-	if t.cryptoEnabled {
-		if t.objs.ProbeSSLCipherEntry != nil {
-			if l, err := ex.Uprobe("SSL_get_current_cipher", t.objs.ProbeSSLCipherEntry, nil); err == nil {
-				fmt.Fprintf(os.Stderr, "safer-exec: httptrace: AttachStaticOpenSSL attached to %s symbol SSL_get_current_cipher (entry)\n", exePath)
-				t.mu.Lock()
-				t.links = append(t.links, l)
-				t.mu.Unlock()
-			}
-		}
-		if t.objs.ProbeSSLCipher != nil {
-			if l, err := ex.Uretprobe("SSL_get_current_cipher", t.objs.ProbeSSLCipher, nil); err == nil {
-				fmt.Fprintf(os.Stderr, "safer-exec: httptrace: AttachStaticOpenSSL attached to %s symbol SSL_get_current_cipher\n", exePath)
-				t.mu.Lock()
-				t.links = append(t.links, l)
-				t.mu.Unlock()
-			}
-		}
-
-		if t.objs.ProbeSSLCipherNameEntry != nil {
-			if l, err := ex.Uprobe("SSL_CIPHER_get_name", t.objs.ProbeSSLCipherNameEntry, nil); err == nil {
-				fmt.Fprintf(os.Stderr, "safer-exec: httptrace: AttachStaticOpenSSL attached to %s symbol SSL_CIPHER_get_name (entry)\n", exePath)
-				t.mu.Lock()
-				t.links = append(t.links, l)
-				t.mu.Unlock()
-			}
-		}
-		if t.objs.ProbeSSLCipherName != nil {
-			if l, err := ex.Uretprobe("SSL_CIPHER_get_name", t.objs.ProbeSSLCipherName, nil); err == nil {
-				fmt.Fprintf(os.Stderr, "safer-exec: httptrace: AttachStaticOpenSSL attached to %s symbol SSL_CIPHER_get_name\n", exePath)
-				t.mu.Lock()
-				t.links = append(t.links, l)
-				t.mu.Unlock()
-			}
-		}
-
-		if t.objs.ProbeSSLCipherBitsEntry != nil {
-			if l, err := ex.Uprobe("SSL_CIPHER_get_bits", t.objs.ProbeSSLCipherBitsEntry, nil); err == nil {
-				fmt.Fprintf(os.Stderr, "safer-exec: httptrace: AttachStaticOpenSSL attached to %s symbol SSL_CIPHER_get_bits (entry)\n", exePath)
-				t.mu.Lock()
-				t.links = append(t.links, l)
-				t.mu.Unlock()
-			}
-		}
-		if t.objs.ProbeSSLCipherBits != nil {
-			if l, err := ex.Uretprobe("SSL_CIPHER_get_bits", t.objs.ProbeSSLCipherBits, nil); err == nil {
-				fmt.Fprintf(os.Stderr, "safer-exec: httptrace: AttachStaticOpenSSL attached to %s symbol SSL_CIPHER_get_bits\n", exePath)
-				t.mu.Lock()
-				t.links = append(t.links, l)
-				t.mu.Unlock()
-			}
-		}
-
-		if t.objs.ProbeSSLVersionEntry != nil {
-			if l, err := ex.Uprobe("SSL_get_version", t.objs.ProbeSSLVersionEntry, nil); err == nil {
-				fmt.Fprintf(os.Stderr, "safer-exec: httptrace: AttachStaticOpenSSL attached to %s symbol SSL_get_version (entry)\n", exePath)
-				t.mu.Lock()
-				t.links = append(t.links, l)
-				t.mu.Unlock()
-			}
-		}
-		if t.objs.ProbeSSLVersion != nil {
-			if l, err := ex.Uretprobe("SSL_get_version", t.objs.ProbeSSLVersion, nil); err == nil {
-				fmt.Fprintf(os.Stderr, "safer-exec: httptrace: AttachStaticOpenSSL attached to %s symbol SSL_get_version\n", exePath)
-				t.mu.Lock()
-				t.links = append(t.links, l)
-				t.mu.Unlock()
-			}
+	if t.cryptoEnabled.Load() {
+		for _, p := range sslCipherProbes {
+			t.attach(ex, exePath, p)
 		}
 	}
-
 	return nil
 }
 
 // AddPID adds a PID to the eBPF pid_filter map.
 func (t *linuxTracer) AddPID(pid uint32) error {
-	return t.objs.PidFilter.Put(pid, pidRecord)
+	return t.coll.Maps["pid_filter"].Put(pid, pidRecord)
 }
 
 // RemovePID removes a PID from the eBPF pid_filter map.
 func (t *linuxTracer) RemovePID(pid uint32) error {
-	return t.objs.PidFilter.Delete(pid)
+	return t.coll.Maps["pid_filter"].Delete(pid)
 }
 
 // SetTraceAll sets or clears FLAG_TRACE_ALL in the BPF config map.
@@ -693,7 +383,7 @@ func (t *linuxTracer) SetTraceAll(enabled bool) error {
 	if enabled {
 		val = flagTraceAll
 	}
-	return t.objs.ConfigFlags.Put(key, val)
+	return t.coll.Maps["config_flags"].Put(key, val)
 }
 
 // Events returns the channel of parsed HTTPEvents.
@@ -704,6 +394,7 @@ func (t *linuxTracer) Events() <-chan HTTPEvent {
 // Close detaches the probes, delivers the events they had already recorded and
 // releases all eBPF resources. Every event of a process that exited before the
 // call is on Events(), and its ciphers are in CipherForConnID, once it returns.
+// The operation and lost-event counters are read here.
 func (t *linuxTracer) Close() error {
 	t.closeOnce.Do(func() {
 		// Detach first, so that the ring buffers can only shrink.
@@ -713,7 +404,8 @@ func (t *linuxTracer) Close() error {
 		if t.cipherReader != nil {
 			_ = t.cipherReader.Close()
 		}
-		t.objs.Close()
+		t.readCounters()
+		t.closeObjects()
 	})
 	return nil
 }
@@ -752,38 +444,69 @@ func (t *linuxTracer) detach() {
 		l.Close()
 	}
 	t.links = nil
-	for _, fd := range t.perfEvents {
-		_ = unix.Close(fd)
+}
+
+// readCounters copies the counters the programs keep in maps.
+func (t *linuxTracer) readCounters() {
+	if t.coll == nil {
+		return
 	}
-	t.perfEvents = nil
-}
-
-func (t *linuxTracer) release() {
-	t.detach()
-	t.objs.Close()
-}
-
-// hpackDecoderFor returns (creating if needed) the per-connection HPACK
-// decoder for the given connID.  The decoder is seeded with a 4096-byte
-// dynamic table limit which matches curl / browsers defaults.
-func (t *linuxTracer) hpackDecoderFor(connID uint64) *hpack.Decoder {
-	t.hpackMu.Lock()
-	defer t.hpackMu.Unlock()
-	if dec, ok := t.hpackDecoders[connID]; ok {
-		return dec
+	t.cipherMu.Lock()
+	defer t.cipherMu.Unlock()
+	if m := t.coll.Maps["lost_events"]; m != nil {
+		if err := m.Lookup(uint32(0), &t.lost); err != nil {
+			fmt.Fprintf(os.Stderr, "safer-exec: httptrace: warning: failed to read the lost event count: %v\n", err)
+		}
 	}
-	dec := hpack.NewDecoder(4096, nil)
-	t.hpackDecoders[connID] = dec
-	return dec
+	if m := t.coll.Maps["crypto_ops"]; m != nil {
+		var key struct{ PID, Algorithm uint32 }
+		var count uint64
+		entries := m.Iterate()
+		for entries.Next(&key, &count) {
+			t.addOperations(key.PID, key.Algorithm, int(count))
+		}
+		if err := entries.Err(); err != nil {
+			fmt.Fprintf(os.Stderr, "safer-exec: httptrace: warning: failed to read the operation counts: %v\n", err)
+		}
+	}
 }
 
-// removeHPACKDecoder releases the HPACK decoder for connID (call when the
-// TLS connection closes).  Currently unused from the uprobe layer (we have
-// no SSL_free hook), but exposed for future use.
-func (t *linuxTracer) removeHPACKDecoder(connID uint64) {
-	t.hpackMu.Lock()
-	delete(t.hpackDecoders, connID)
-	t.hpackMu.Unlock()
+// addOperations counts calls of a primitive. Callers hold cipherMu.
+func (t *linuxTracer) addOperations(pid, algorithm uint32, count int) {
+	if t.opCounts[pid] == nil {
+		t.opCounts[pid] = make(map[uint32]int)
+	}
+	t.opCounts[pid][algorithm] += count
+}
+
+func (t *linuxTracer) closeObjects() {
+	if t.coll != nil {
+		t.coll.Close()
+	}
+}
+
+// requests returns the HTTP requests in the plaintext of one TLS write, and the
+// body of an HTTP/1.x one.
+func (t *linuxTracer) requests(ev *sslEvent) ([]HTTP2Request, string) {
+	payload := ev.Buf[:ev.Len]
+	key := connKey{ev.PID, ev.ConnID}
+
+	if method, path, query, host, body, ok := ParseHTTPRequest(payload); ok {
+		delete(t.h2, key) // the address of an HTTP/2 connection was reused
+		return []HTTP2Request{{Method: method, Path: path, Query: query, Host: host}}, body
+	}
+
+	// A connection known to speak HTTP/2 gets every write, so that the HPACK
+	// state stays complete.
+	dec := t.h2[key]
+	if dec == nil {
+		if !IsHTTP2(payload) {
+			return nil, ""
+		}
+		dec = NewHTTP2Decoder()
+		t.h2[key] = dec
+	}
+	return dec.Requests(payload), ""
 }
 
 // readLoop consumes records from the BPF ring buffer, parses each one as an
@@ -809,81 +532,63 @@ func (t *linuxTracer) readLoop() {
 			continue
 		}
 
-		payload := ev.Buf[:ev.Len]
-
-		// Fast path: HTTP/1.x plain-text request.
-		method, path, query, host, body, ok := ParseHTTPRequest(payload)
-		if !ok && IsHTTP2(payload) {
-			// Slow path: HTTP/2 binary framing — use per-connection HPACK decoder.
-			dec := t.hpackDecoderFor(ev.ConnID)
-			var q string
-			method, path, q, host, ok = ParseHTTP2Frames(payload, dec)
-			query = q
-		}
-
-		if !ok {
-			continue
-		}
-
-		parsedHost := host
-		port := 443
-		if h, pStr, err := net.SplitHostPort(host); err == nil {
-			parsedHost = h
-			if p, err := strconv.Atoi(pStr); err == nil {
-				port = p
+		requests, body := t.requests(ev)
+		for _, request := range requests {
+			select {
+			case t.eventsCh <- t.httpEvent(ev, request, body):
+			case <-t.done:
+				return
 			}
-		}
-
-		// Look up cipher info for this connection if crypto tracing is enabled
-		var cipherName, tlsVersion, cryptoLib, cryptoLibVersion string
-		var cipherSuite uint16
-		var cipherBits int
-		if t.cryptoEnabled {
-			if cipherResult, ok := t.CipherForConnID(ev.ConnID, ev.PID); ok {
-				cipherName = cipherResult.Name
-				cipherSuite = cipherResult.IANAID
-				tlsVersion = cipherResult.Protocol
-				cipherBits = cipherResult.Bits
-			}
-			// Determine crypto library from source
-			switch Source(ev.Source) {
-			case SourceSSLWrite:
-				cryptoLib = "OpenSSL"
-			case SourceGoTLS:
-				cryptoLib = "Go crypto/tls"
-			case SourceGnuTLSSend:
-				cryptoLib = "GnuTLS"
-			}
-			for _, lib := range t.detectedLibs {
-				if lib.Name == cryptoLib {
-					cryptoLibVersion = lib.Version
-					break
-				}
-			}
-		}
-
-		select {
-		case t.eventsCh <- HTTPEvent{
-			PID:                  ev.PID,
-			Method:               method,
-			Path:                 path,
-			Host:                 parsedHost,
-			Protocol:             "https",
-			Port:                 port,
-			Query:                query,
-			Body:                 body,
-			Source:               Source(ev.Source),
-			CipherName:           cipherName,
-			CipherSuite:          cipherSuite,
-			TLSVersion:           tlsVersion,
-			CipherBits:           cipherBits,
-			CryptoLibrary:        cryptoLib,
-			CryptoLibraryVersion: cryptoLibVersion,
-		}:
-		case <-t.done:
-			return
 		}
 	}
+}
+
+// httpEvent describes a request written in ev, with the cipher of its
+// connection when crypto tracing is on.
+func (t *linuxTracer) httpEvent(ev *sslEvent, request HTTP2Request, body string) HTTPEvent {
+	event := HTTPEvent{
+		PID:      ev.PID,
+		Method:   request.Method,
+		Path:     request.Path,
+		Host:     request.Host,
+		Protocol: "https",
+		Port:     443,
+		Query:    request.Query,
+		Body:     body,
+		Source:   Source(ev.Source),
+	}
+	if h, pStr, err := net.SplitHostPort(request.Host); err == nil {
+		event.Host = h
+		if p, err := strconv.Atoi(pStr); err == nil {
+			event.Port = p
+		}
+	}
+
+	if !t.cryptoEnabled.Load() {
+		return event
+	}
+	if cipher, ok := t.CipherForConnID(ev.ConnID, ev.PID); ok {
+		event.CipherName = cipher.Name
+		event.CipherSuite = cipher.IANAID
+		event.TLSVersion = cipher.Protocol
+		event.CipherBits = cipher.Bits
+	}
+	// Determine crypto library from source
+	switch event.Source {
+	case SourceSSLWrite:
+		event.CryptoLibrary = "OpenSSL"
+	case SourceGoTLS:
+		event.CryptoLibrary = "Go crypto/tls"
+	case SourceGnuTLSSend:
+		event.CryptoLibrary = "GnuTLS"
+	}
+	for _, lib := range t.detectedLibs {
+		if lib.Name == event.CryptoLibrary {
+			event.CryptoLibraryVersion = lib.Version
+			break
+		}
+	}
+	return event
 }
 
 // decodeEvent parses raw ring-buffer bytes into an sslEvent using
@@ -927,175 +632,52 @@ func decodeEvent(data []byte) *sslEvent {
 	return ev
 }
 
-// sslLibPaths returns glob patterns for libssl.so across common Linux distros.
-func sslLibPaths() []string {
-	return []string{
-		// Debian / Ubuntu (amd64 + arm64)
-		"/usr/lib/x86_64-linux-gnu/libssl.so*",
-		"/usr/lib/aarch64-linux-gnu/libssl.so*",
-		"/lib/x86_64-linux-gnu/libssl.so*",
-		"/lib/aarch64-linux-gnu/libssl.so*",
-		// RHEL / Fedora / Amazon Linux
-		"/usr/lib64/libssl.so*",
-		// Alpine / musl (static or pkgs)
-		"/usr/lib/libssl.so*",
-		"/lib/libssl.so*",
-		// Custom / OpenSSL compiled from source
-		"/usr/local/lib/libssl.so*",
-		"/usr/local/lib64/libssl.so*",
-	}
+// cryptoOps names the primitives the crypto uprobes count, by the BPF
+// algorithm ID (see record_crypto_op in ssl_trace.c), and the libcrypto
+// function and program that count each.
+var cryptoOps = []struct {
+	id              uint32
+	kind, algorithm string
+	probe
+}{
+	{1, "digest", "MD5", probe{"MD5_Init", "probe_crypto_md5", false}},
+	{2, "digest", "SHA-1", probe{"SHA1_Init", "probe_crypto_sha1", false}},
+	{3, "digest", "SHA-256", probe{"SHA256_Init", "probe_crypto_sha256", false}},
+	{4, "digest", "SHA-512", probe{"SHA512_Init", "probe_crypto_sha512", false}},
+	{5, "encrypt", "AES", probe{"AES_set_encrypt_key", "probe_crypto_aes_enc", false}},
+	{6, "decrypt", "AES", probe{"AES_set_decrypt_key", "probe_crypto_aes_dec", false}},
+	{7, "digest", "SHA-224", probe{"SHA224_Init", "probe_crypto_sha224", false}},
+	{8, "digest", "SHA-384", probe{"SHA384_Init", "probe_crypto_sha384", false}},
 }
 
-// gnutlsLibPaths returns glob patterns for libgnutls.so.
-func gnutlsLibPaths() []string {
-	return []string{
-		"/usr/lib/x86_64-linux-gnu/libgnutls.so*",
-		"/usr/lib/aarch64-linux-gnu/libgnutls.so*",
-		"/lib/x86_64-linux-gnu/libgnutls.so*",
-		"/usr/lib64/libgnutls.so*",
-		"/usr/lib/libgnutls.so*",
-	}
-}
-
-// libcLibPaths returns glob patterns for libc.so across common Linux distros.
-func libcLibPaths() []string {
-	return []string{
-		"/usr/lib/x86_64-linux-gnu/libc.so*",
-		"/usr/lib/aarch64-linux-gnu/libc.so*",
-		"/lib/x86_64-linux-gnu/libc.so*",
-		"/lib/aarch64-linux-gnu/libc.so*",
-		"/usr/lib64/libc.so*",
-		"/usr/lib/libc.so*",
-		"/lib/libc.so*",
-		"/lib64/libc.so*",
-	}
-}
-
-// EnableCryptoTracing attaches eBPF uretprobes to TLS cipher negotiation
-// functions and starts the cipher event consumer goroutine.
-func (t *linuxTracer) EnableCryptoTracing() error {
-	if t.objs.CipherEvents == nil {
-		return errors.New("cipher tracing BPF programs not compiled into binary (rebuild BPF objects)")
+// EnableCryptoTracing attaches the programs that follow TLS negotiations and
+// starts the cipher event consumer goroutine. With operations, the digest and
+// AES key setup calls are counted too.
+func (t *linuxTracer) EnableCryptoTracing(operations bool) error {
+	events := t.coll.Maps["cipher_events"]
+	if events == nil {
+		return errors.New("cipher tracing is not available on this kernel")
 	}
 
-	reader, err := ringbuf.NewReader(t.objs.CipherEvents)
+	reader, err := ringbuf.NewReader(events)
 	if err != nil {
 		return fmt.Errorf("open cipher ring buffer: %w", err)
 	}
 
 	t.cipherReader = reader
 	t.cipherDone = make(chan struct{})
-	t.cryptoEnabled = true
+	t.cryptoEnabled.Store(true)
 
-	// Attach cipher probes to OpenSSL libraries
-	sslPaths := sslLibPaths()
-	if t.objs.ProbeSSLCipherEntry != nil {
-		t.attachLibProbe(t.objs.ProbeSSLCipherEntry, "SSL_get_current_cipher", false, sslPaths)
+	for _, p := range sslCipherProbes {
+		t.attachLibrary("libssl", p)
 	}
-	if t.objs.ProbeSSLCipher != nil {
-		t.attachLibProbe(t.objs.ProbeSSLCipher, "SSL_get_current_cipher", true, sslPaths)
+	if err := t.attachSocketProbes(); err != nil {
+		// What programs ask OpenSSL is still recorded.
+		fmt.Fprintf(os.Stderr, "safer-exec: warning: crypto-trace: TLS handshakes will be missed: %v\n", err)
 	}
-
-	if t.objs.ProbeSSLCipherNameEntry != nil {
-		t.attachLibProbe(t.objs.ProbeSSLCipherNameEntry, "SSL_CIPHER_get_name", false, sslPaths)
-	}
-	if t.objs.ProbeSSLCipherName != nil {
-		t.attachLibProbe(t.objs.ProbeSSLCipherName, "SSL_CIPHER_get_name", true, sslPaths)
-	}
-
-	if t.objs.ProbeSSLCipherBitsEntry != nil {
-		t.attachLibProbe(t.objs.ProbeSSLCipherBitsEntry, "SSL_CIPHER_get_bits", false, sslPaths)
-	}
-	if t.objs.ProbeSSLCipherBits != nil {
-		t.attachLibProbe(t.objs.ProbeSSLCipherBits, "SSL_CIPHER_get_bits", true, sslPaths)
-	}
-
-	if t.objs.ProbeSSLVersionEntry != nil {
-		t.attachLibProbe(t.objs.ProbeSSLVersionEntry, "SSL_get_version", false, sslPaths)
-	}
-	if t.objs.ProbeSSLVersion != nil {
-		t.attachLibProbe(t.objs.ProbeSSLVersion, "SSL_get_version", true, sslPaths)
-	}
-
-	gnutlsPaths := gnutlsLibPaths()
-	if t.objs.ProbeGnuCipherName != nil {
-		t.attachLibProbe(t.objs.ProbeGnuCipherName, "gnutls_cipher_suite_get_name", true, gnutlsPaths)
-	}
-
-	// Fallback raw handshake tracing: attach to libc read, recv, recvfrom
-	libcPaths := libcLibPaths()
-	if t.objs.ProbeLibcReadEntry != nil {
-		t.attachLibProbe(t.objs.ProbeLibcReadEntry, "read", false, libcPaths)
-		t.attachLibProbe(t.objs.ProbeLibcReadEntry, "recv", false, libcPaths)
-		t.attachLibProbe(t.objs.ProbeLibcReadEntry, "recvfrom", false, libcPaths)
-	}
-	if t.objs.ProbeLibcReadReturn != nil {
-		t.attachLibProbe(t.objs.ProbeLibcReadReturn, "read", true, libcPaths)
-		t.attachLibProbe(t.objs.ProbeLibcReadReturn, "recv", true, libcPaths)
-		t.attachLibProbe(t.objs.ProbeLibcReadReturn, "recvfrom", true, libcPaths)
-	}
-
-	// Attach unified socket tracepoints if compiled
-	t.attachSyscallTracepoints()
-
-	// Attach cryptographic operations uprobes
-	libcryptoPaths := []string{
-		"/usr/lib/x86_64-linux-gnu/libcrypto.so*",
-		"/usr/lib/aarch64-linux-gnu/libcrypto.so*",
-		"/lib/x86_64-linux-gnu/libcrypto.so*",
-		"/lib/aarch64-linux-gnu/libcrypto.so*",
-		"/usr/lib64/libcrypto.so*",
-		"/usr/lib/libcrypto.so*",
-		"/lib/libcrypto.so*",
-	}
-	if t.objs.ProbeCryptoMD5 != nil {
-		t.attachLibProbe(t.objs.ProbeCryptoMD5, "MD5_Init", false, libcryptoPaths)
-	}
-	if t.objs.ProbeCryptoSHA1 != nil {
-		t.attachLibProbe(t.objs.ProbeCryptoSHA1, "SHA1_Init", false, libcryptoPaths)
-	}
-	if t.objs.ProbeCryptoSHA256 != nil {
-		t.attachLibProbe(t.objs.ProbeCryptoSHA256, "SHA256_Init", false, libcryptoPaths)
-	}
-	if t.objs.ProbeCryptoSHA512 != nil {
-		t.attachLibProbe(t.objs.ProbeCryptoSHA512, "SHA512_Init", false, libcryptoPaths)
-	}
-	if t.objs.ProbeCryptoAESEnc != nil {
-		t.attachLibProbe(t.objs.ProbeCryptoAESEnc, "AES_set_encrypt_key", false, libcryptoPaths)
-	}
-	if t.objs.ProbeCryptoAESDec != nil {
-		t.attachLibProbe(t.objs.ProbeCryptoAESDec, "AES_set_decrypt_key", false, libcryptoPaths)
-	}
-	if t.objs.ProbeCryptoSHA224 != nil {
-		t.attachLibProbe(t.objs.ProbeCryptoSHA224, "SHA224_Init", false, libcryptoPaths)
-	}
-	if t.objs.ProbeCryptoSHA384 != nil {
-		t.attachLibProbe(t.objs.ProbeCryptoSHA384, "SHA384_Init", false, libcryptoPaths)
-	}
-
-	// Attach LSM BPF programs if compiled and supported by the kernel
-	if t.objs.BprmCheckSecurity != nil {
-		l, err := link.AttachLSM(link.LSMOptions{
-			Program: t.objs.BprmCheckSecurity,
-		})
-		if err == nil {
-			t.mu.Lock()
-			t.links = append(t.links, l)
-			t.mu.Unlock()
-		} else {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: failed to attach LSM bprm_check_security: %v\n", err)
-		}
-	}
-	if t.objs.FileOpen != nil {
-		l, err := link.AttachLSM(link.LSMOptions{
-			Program: t.objs.FileOpen,
-		})
-		if err == nil {
-			t.mu.Lock()
-			t.links = append(t.links, l)
-			t.mu.Unlock()
-		} else {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: failed to attach LSM file_open: %v\n", err)
+	if operations {
+		for _, op := range cryptoOps {
+			t.attachLibrary("libcrypto", op.probe)
 		}
 	}
 
@@ -1103,130 +685,25 @@ func (t *linuxTracer) EnableCryptoTracing() error {
 	return nil
 }
 
-// attachSyscallTracepoints attaches the socket-level programs to their syscall
-// tracepoints. A failed attachment is reported and the others still go ahead.
-func (t *linuxTracer) attachSyscallTracepoints() {
-	for _, tp := range []struct {
-		name string
-		prog *ebpf.Program
-	}{
-		{"sys_enter_read", t.objs.TraceSysEnterRead},
-		{"sys_exit_read", t.objs.TraceSysExitRead},
-		{"sys_enter_write", t.objs.TraceSysEnterWrite},
-		{"sys_exit_write", t.objs.TraceSysExitWrite},
-		{"sys_enter_sendto", t.objs.TraceSysEnterSendto},
-		{"sys_exit_sendto", t.objs.TraceSysExitSendto},
-		{"sys_enter_recvfrom", t.objs.TraceSysEnterRecvfrom},
-		{"sys_exit_recvfrom", t.objs.TraceSysExitRecvfrom},
-		{"sys_enter_connect", t.objs.TraceSysEnterConnect},
+// attachSocketProbes attaches the programs that search the data of system calls
+// for ServerHello records.
+func (t *linuxTracer) attachSocketProbes() error {
+	for _, hook := range []struct{ tracepoint, prog string }{
+		{"sys_exit", "trace_sys_exit"},
+		{"sys_enter", "trace_sys_enter"},
 	} {
-		if tp.prog == nil {
-			continue
-		}
-		l, err := link.Tracepoint("syscalls", tp.name, tp.prog, nil)
+		l, err := link.AttachRawTracepoint(link.RawTracepointOptions{
+			Name:    hook.tracepoint,
+			Program: t.coll.Programs[hook.prog],
+		})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: failed to attach tracepoint %s: %v\n", tp.name, err)
-			continue
+			return fmt.Errorf("attach %s: %w", hook.tracepoint, err)
 		}
 		t.mu.Lock()
 		t.links = append(t.links, l)
 		t.mu.Unlock()
-		if !strings.HasPrefix(tp.name, "sys_enter_") {
-			continue
-		}
-		events, err := openTracepointEvents(tp.name)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "safer-exec: warning: tracepoint %s may miss system calls made off CPU 0: %v\n", tp.name, err)
-		}
-		t.mu.Lock()
-		t.perfEvents = append(t.perfEvents, events...)
-		t.mu.Unlock()
 	}
-}
-
-// openTracepointEvents opens a perf event for a syscall entry tracepoint on every
-// online CPU but CPU 0, and returns their descriptors, which have to stay open
-// for as long as the program is attached.
-//
-// link.Tracepoint opens one perf event, on CPU 0. That is normally enough,
-// because an attached program runs on every CPU. Some stable kernels (7.1.6, and
-// Ubuntu's 7.0) carry a backport that leaves the syscall entry tracepoint early
-// on a CPU without a perf event, before any program runs, when the kernel copies
-// user memory into the trace record, as it does for write. These events have no
-// program and take no samples, so the program still runs once per system call.
-func openTracepointEvents(name string) ([]int, error) {
-	var raw []byte
-	var err error
-	for _, tracefs := range []string{"/sys/kernel/tracing", "/sys/kernel/debug/tracing"} {
-		if raw, err = os.ReadFile(filepath.Join(tracefs, "events/syscalls", name, "id")); err == nil {
-			break
-		}
-	}
-	if err != nil {
-		return nil, err
-	}
-	id, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
-	if err != nil {
-		return nil, err
-	}
-	cpus, err := ebpf.PossibleCPU()
-	if err != nil {
-		return nil, err
-	}
-
-	var events []int
-	for cpu := 1; cpu < cpus; cpu++ {
-		attr := unix.PerfEventAttr{Type: unix.PERF_TYPE_TRACEPOINT, Config: id}
-		fd, err := unix.PerfEventOpen(&attr, -1, cpu, -1, unix.PERF_FLAG_FD_CLOEXEC)
-		if errors.Is(err, unix.ENODEV) {
-			continue // the CPU is offline
-		}
-		if err != nil {
-			return events, fmt.Errorf("open perf event on CPU %d: %w", cpu, err)
-		}
-		events = append(events, fd)
-	}
-	return events, nil
-}
-
-// attachLibProbe probes known library paths and attaches
-// a uprobe or uretprobe for the given symbol name. Non-fatal on failure.
-func (t *linuxTracer) attachLibProbe(prog *ebpf.Program, symbol string, isUret bool, paths []string) {
-	seen := make(map[string]bool)
-	for _, pattern := range paths {
-		matches, err := filepath.Glob(pattern)
-		if err != nil || len(matches) == 0 {
-			continue
-		}
-		for _, p := range matches {
-			real, err := filepath.EvalSymlinks(p)
-			if err != nil {
-				real = p
-			}
-			if seen[real] {
-				continue
-			}
-			seen[real] = true
-
-			ex, err := link.OpenExecutable(real)
-			if err != nil {
-				continue
-			}
-			var l link.Link
-			if isUret {
-				l, err = ex.Uretprobe(symbol, prog, nil)
-			} else {
-				l, err = ex.Uprobe(symbol, prog, nil)
-			}
-			if err != nil {
-				continue
-			}
-			fmt.Fprintf(os.Stderr, "safer-exec: httptrace: cipher probe attached to %s symbol %s (uret=%v)\n", real, symbol, isUret)
-			t.mu.Lock()
-			t.links = append(t.links, l)
-			t.mu.Unlock()
-		}
-	}
+	return nil
 }
 
 // DetectedLibraries returns the list of crypto libraries detected during probing.
@@ -1234,35 +711,72 @@ func (t *linuxTracer) DetectedLibraries() []CryptoLibraryInfo {
 	return t.detectedLibs
 }
 
-// CipherForConnID returns the cipher suite negotiated on the given connID, or
-// else the last one negotiated by the process pid. A connection whose handshake
-// has not been seen to finish has none yet: the caller can ask again after
-// Close, when every recorded event has been processed.
+// CipherForConnID returns the cipher suite negotiated on the given connID of
+// the process pid, or else the last one negotiated by that process. A
+// connection whose handshake has not been seen to finish has none yet: the
+// caller can ask again after Close, when every recorded event has been
+// processed.
 func (t *linuxTracer) CipherForConnID(connID uint64, pid uint32) (CipherResult, bool) {
 	t.cipherMu.Lock()
 	defer t.cipherMu.Unlock()
-	for _, key := range []uint64{connID, uint64(pid)} {
-		if r, ok := t.cipherMap[key]; ok && r.Name != "" {
-			return r, true
-		}
+	if n := t.conns[connKey{pid, connID}]; n != nil && n.Name != "" {
+		return t.complete(n.CipherResult), true
+	}
+	if latest, ok := t.latest[pid]; ok {
+		return t.complete(latest), true
 	}
 	return CipherResult{}, false
 }
 
-// cryptoOps names the primitives the crypto uprobes report, by BPF algorithm
-// ID (see record_crypto_op in ssl_trace.c).
-var cryptoOps = []struct {
-	id              uint32
-	kind, algorithm string
-}{
-	{1, "digest", "MD5"},
-	{2, "digest", "SHA-1"},
-	{3, "digest", "SHA-256"},
-	{4, "digest", "SHA-512"},
-	{5, "encrypt", "AES"},
-	{6, "decrypt", "AES"},
-	{7, "digest", "SHA-224"},
-	{8, "digest", "SHA-384"},
+// complete adds what the ServerHello of the same process and suite told and
+// OpenSSL was not asked for. Callers hold cipherMu.
+func (t *linuxTracer) complete(cr CipherResult) CipherResult {
+	hello, ok := t.hellos[suiteKey{cr.PID, cr.IANAID}]
+	if !ok || cr.IANAID == 0 {
+		return cr
+	}
+	cr.Protocol = cmp.Or(cr.Protocol, hello.Protocol)
+	cr.Bits = cmp.Or(cr.Bits, hello.Bits)
+	if cr.Protocol == hello.Protocol {
+		cr.Group = cmp.Or(cr.Group, hello.Group)
+	}
+	return cr
+}
+
+// Handshakes returns the distinct negotiations in the order they were first
+// seen. One seen only by the OpenSSL probes is left out when a ServerHello of
+// the same process has its suite.
+func (t *linuxTracer) Handshakes() []CipherResult {
+	t.cipherMu.Lock()
+	defer t.cipherMu.Unlock()
+	type key struct {
+		pid            uint32
+		suite, group   uint16
+		name, protocol string
+	}
+	seen := make(map[key]bool)
+	var result []CipherResult
+	for _, n := range t.history {
+		if _, ok := t.hellos[suiteKey{n.PID, n.IANAID}]; ok && n.IANAID != 0 && !n.fromHello {
+			continue
+		}
+		k := key{pid: n.PID, suite: n.IANAID, group: n.Group, protocol: n.Protocol}
+		if n.IANAID == 0 {
+			k.name = n.Name
+		}
+		if !seen[k] {
+			seen[k] = true
+			result = append(result, n.CipherResult)
+		}
+	}
+	return result
+}
+
+// OperationPIDs returns the processes that called a counted primitive.
+func (t *linuxTracer) OperationPIDs() []uint32 {
+	t.cipherMu.Lock()
+	defer t.cipherMu.Unlock()
+	return slices.Sorted(maps.Keys(t.opCounts))
 }
 
 // OperationsForPID returns the cryptographic primitives the process called.
@@ -1276,6 +790,13 @@ func (t *linuxTracer) OperationsForPID(pid uint32) []CryptoOperation {
 		}
 	}
 	return ops
+}
+
+// LostEvents returns how many events the kernel dropped.
+func (t *linuxTracer) LostEvents() uint64 {
+	t.cipherMu.Lock()
+	defer t.cipherMu.Unlock()
+	return t.lost
 }
 
 // extractLibVersion extracts a library version from a shared library path.
@@ -1327,29 +848,50 @@ func deduplicateLibs(libs []CryptoLibraryInfo) []CryptoLibraryInfo {
 	return result
 }
 
-// cipherEvent mirrors the BPF-side struct cipher_event (ssl_trace.c).
-//
-// The C compiler inserts 4 bytes of implicit alignment padding between the
-// explicit __u32 pad field and __u64 conn_id (which needs 8-byte alignment).
-// Actual wire layout (verified with offsetof):
+// Values of cipherEvent.Kind (enum cipher_event_kind in ssl_trace.c).
+const (
+	eventHandshake     uint32 = iota + 1 // ConnID = fd, Value = bytes of Data
+	eventCurrentCipher                   // ConnID = SSL*, Cipher = SSL_CIPHER*
+	eventCipherName                      // Cipher = SSL_CIPHER*, Data = suite name
+	eventCipherBits                      // Cipher = SSL_CIPHER*, Value = secret bits
+	eventVersion                         // ConnID = SSL*, Data = version string
+)
+
+const maxCipherData = 128
+
+// cipherEvent mirrors the BPF-side struct cipher_event (ssl_trace.c):
 //
 //	offset  0: PID     uint32
-//	offset  4: Source  uint32
-//	offset  8: Pad     uint32  (explicit C field)
-//	offset 12: [4 bytes implicit alignment padding]
-//	offset 16: ConnID  uint64
-//	offset 24: Bits    uint32
-//	offset 28: Name    [128]byte
+//	offset  4: Kind    uint32
+//	offset  8: ConnID  uint64
+//	offset 16: Cipher  uint64
+//	offset 24: Value   uint32
+//	offset 28: Data    [128]byte
 //	total: 160 bytes (including trailing alignment padding)
-const maxCipherName = 128
-
-type cipherEventRaw struct {
+type cipherEvent struct {
 	PID    uint32
-	Source uint32
-	Pad    uint32
+	Kind   uint32
 	ConnID uint64
-	Bits   uint32
-	Name   [maxCipherName]byte
+	Cipher uint64
+	Value  uint32
+	Data   [maxCipherData]byte
+}
+
+const cipherEventSize = 160
+
+func decodeCipherEvent(data []byte) *cipherEvent {
+	if len(data) < cipherEventSize {
+		return nil
+	}
+	ev := &cipherEvent{
+		PID:    binary.LittleEndian.Uint32(data[0:4]),
+		Kind:   binary.LittleEndian.Uint32(data[4:8]),
+		ConnID: binary.LittleEndian.Uint64(data[8:16]),
+		Cipher: binary.LittleEndian.Uint64(data[16:24]),
+		Value:  binary.LittleEndian.Uint32(data[24:28]),
+	}
+	copy(ev.Data[:], data[28:])
+	return ev
 }
 
 // readCipherLoop consumes cipher events from the cipher ring buffer.
@@ -1379,258 +921,126 @@ func (t *linuxTracer) readCipherLoop() {
 	}
 }
 
-// handleCipherEvent folds one cipher event into the per-connection and
-// per-process state behind CipherForConnID and OperationsForPID.
-func (t *linuxTracer) handleCipherEvent(ev *cipherEventRaw) {
-	name := strings.TrimRight(string(ev.Name[:]), "\x00")
-
+// handleCipherEvent folds one cipher event into the state behind
+// CipherForConnID and Handshakes. OpenSSL's answers come in the order the
+// program asks, so a connection's version may arrive before or after its suite.
+func (t *linuxTracer) handleCipherEvent(ev *cipherEvent) {
 	t.cipherMu.Lock()
 	defer t.cipherMu.Unlock()
 
-	if ev.Source == 3 { // SOURCE_RAW_HANDSHAKE
-		payload := ev.Name[:]
-		if int(ev.Bits) < len(payload) {
-			payload = ev.Name[:ev.Bits]
-		}
-		if ev.Bits == 0xffff {
-			return // connect(2): nothing has been negotiated yet
-		}
+	text := func() string {
+		s, _, _ := bytes.Cut(ev.Data[:], []byte{0})
+		return string(s)
+	}
+	object := sslCipherKey{ev.PID, ev.Cipher}
+	cipher := t.ciphers[object]
 
-		if len(payload) >= 44 {
-			if payload[0] == 0x16 && payload[1] == 0x03 {
-				hsType := payload[5]
-				if hsType == 0x01 { // ClientHello (SNI check)
-					if host, ok := parseSNI(payload); ok {
-						cr := t.cipherMap[ev.ConnID]
-						cr.ConnID = ev.ConnID
-						cr.PID = ev.PID
-						if cr.Name == "" {
-							cr.Protocol = host // Store SNI hostname in Protocol field temporarily
-						}
-						t.recordCipher(ev.ConnID, ev.PID, cr)
-					}
-				} else if hsType == 0x02 { // ServerHello
-					sessionIDLen := int(payload[43])
-					if 44+sessionIDLen+2 <= len(payload) {
-						cipherID := binary.BigEndian.Uint16(payload[44+sessionIDLen : 46+sessionIDLen])
-						if cname, ok := CipherNameByID(cipherID); ok {
-							cr := t.cipherMap[ev.ConnID]
-							cr.ConnID = ev.ConnID
-							cr.Name = cname
-							cr.PID = ev.PID
-							cr.IANAName = IANACipherName(cname)
-							cr.IANAID = cipherID
-							// TLS 1.3 leaves legacy_version at TLS 1.2, and its
-							// suites (0x13xx) exist in no other version.
-							version := binary.BigEndian.Uint16(payload[9:11])
-							if cipherID>>8 == 0x13 {
-								version = tls.VersionTLS13
-							}
-							cr.Protocol = tlsobserve.VersionName(version)
-							cr.Bits = DecomposeCipherName(cname).EncryptionBits
-
-							t.recordCipher(ev.ConnID, ev.PID, cr)
-						}
-					}
-				}
-			}
-		}
+	switch ev.Kind {
+	case eventHandshake:
+		t.handleServerHello(ev)
+		return
+	case eventVersion:
+		t.setVersion(connKey{ev.PID, ev.ConnID}, text())
+		return
+	case eventCurrentCipher:
+		cipher.conn = ev.ConnID
+	case eventCipherName:
+		cipher.name = text()
+	case eventCipherBits:
+		cipher.bits = int(ev.Value)
+	default:
 		return
 	}
-
-	if ev.Source == 4 { // SOURCE_CRYPTO_OP
-		if t.opCounts[ev.PID] == nil {
-			t.opCounts[ev.PID] = make(map[uint32]int)
-		}
-		t.opCounts[ev.PID][ev.Bits]++
-		return
-	}
-
-	// SSL_get_current_cipher: connID = ssl*, bits field carries cipher*
-	// SSL_CIPHER_get_name: connID lower32 = cipher*, name field carries cipher name
-	// SSL_CIPHER_get_bits: connID lower32 = cipher*, bits field carries secret bits
-	// SSL_get_version: connID = ssl*, name field carries version string
-
-	if ev.Bits > 0 && name == "" && ev.ConnID > 0xFFFFFFFF {
-		// SSL_get_current_cipher: connID = ssl*, bits = lower32(cipher*)
-		// Record cipher* → ssl* so SSL_CIPHER_get_name events can resolve ssl*.
-		cipherPtr := uint32(ev.Bits)
-		t.cipherPtrToConn[cipherPtr] = ev.ConnID
-		// If SSL_CIPHER_get_name already arrived (out-of-order), apply it now.
-		if cipherName, ok := t.cipherNameMap[cipherPtr]; ok {
-			cr := t.cipherMap[ev.ConnID]
-			cr.ConnID = ev.ConnID
-			cr.PID = ev.PID
-			cr.Name = cipherName
-			cr.IANAName = IANACipherName(cipherName)
-			cr.IANAID, _ = knownIANACipher(cipherName)
-			t.recordCipher(ev.ConnID, ev.PID, cr)
-		} else {
-			// Store placeholder — name will be filled when SSL_CIPHER_get_name fires.
-			t.cipherMap[ev.ConnID] = CipherResult{ConnID: ev.ConnID, PID: ev.PID}
-		}
-	} else if ev.Bits > 0 && name == "" && ev.ConnID < 0x100000000 {
-		// SSL_CIPHER_get_bits: connID lower32 = cipher*, bits = secret bits
-		cipherPtr := uint32(ev.ConnID)
-		if sslConn, ok := t.cipherPtrToConn[cipherPtr]; ok {
-			if cr, ok := t.cipherMap[sslConn]; ok {
-				cr.Bits = int(ev.Bits)
-				t.recordCipher(sslConn, ev.PID, cr)
-			}
-		}
-	} else if name != "" && ev.Bits == 0 && ev.ConnID > 0xFFFFFFFF {
-		// SSL_get_version: connID = ssl*, name = version string
-		if existing, ok := t.cipherMap[ev.ConnID]; ok {
-			existing.Protocol = name
-			t.recordCipher(ev.ConnID, ev.PID, existing)
-		}
-	} else if name != "" && ev.ConnID < 0x100000000 {
-		// SSL_CIPHER_get_name: connID lower32 = cipher*, name = cipher suite string
-		cipherPtr := uint32(ev.ConnID)
-		t.cipherNameMap[cipherPtr] = name
-		if sslConn, ok := t.cipherPtrToConn[cipherPtr]; ok {
-			// ssl* is known — update the cipher result directly.
-			cr := t.cipherMap[sslConn]
-			cr.ConnID = sslConn
-			cr.Name = name
-			cr.IANAName = IANACipherName(name)
-			cr.IANAID, _ = knownIANACipher(name)
-			t.recordCipher(sslConn, ev.PID, cr)
-		}
-		// If ssl* not yet known, cipherNameMap entry will be picked up when
-		// SSL_get_current_cipher fires (handled in the first branch above).
+	t.ciphers[object] = cipher
+	if cipher.conn != 0 && cipher.name != "" {
+		t.setCipher(connKey{ev.PID, cipher.conn}, cipher)
 	}
 }
 
-// recordCipher stores what is known about a connection, also as the process's
-// latest suite. A ServerHello names the suite and the TLS version, while the
-// SSL_CIPHER_get_name event of the same connection has the suite alone: the
-// process entry keeps the details such an event lacks. A connection without a
-// suite yet does not replace the process's last one. Callers hold cipherMu.
-func (t *linuxTracer) recordCipher(connID uint64, pid uint32, cr CipherResult) {
-	t.cipherMap[connID] = cr
-	if cr.Name == "" {
+// handleServerHello records the negotiation in a ServerHello record that a
+// process read or wrote.
+func (t *linuxTracer) handleServerHello(ev *cipherEvent) {
+	hello, ok := tlsobserve.ParseServerHello(ev.Data[:min(ev.Value, maxCipherData)])
+	if !ok {
 		return
 	}
-	if last := t.cipherMap[uint64(pid)]; last.Name == cr.Name {
-		if cr.Protocol == "" {
-			cr.Protocol = last.Protocol
-		}
-		if cr.Bits == 0 {
-			cr.Bits = last.Bits
-		}
+	suite := tlsobserve.Suite(hello.CipherSuite)
+	name, known := CipherNameByID(hello.CipherSuite)
+	if !known {
+		name = suite.Name
 	}
-	t.cipherMap[uint64(pid)] = cr
+	cr := CipherResult{
+		ConnID:   ev.ConnID,
+		PID:      ev.PID,
+		Name:     name,
+		IANAName: IANACipherName(name),
+		IANAID:   hello.CipherSuite,
+		Bits:     suite.EncryptionBits,
+		Group:    hello.Group,
+	}
+	if hello.Version != 0 {
+		cr.Protocol = tlsobserve.VersionName(hello.Version)
+	}
+	// A busy process repeats its negotiations without end: each is listed once.
+	distinct := cr
+	distinct.ConnID = 0
+	if !t.listed[distinct] {
+		t.listed[distinct] = true
+		t.history = append(t.history, &negotiation{CipherResult: cr, fromHello: true})
+	}
+	t.hellos[suiteKey{ev.PID, cr.IANAID}] = cr
+	t.latest[ev.PID] = cr
 }
 
-// parseSNI parses Server Name Indication (SNI) hostname from the raw TLS ClientHello payload.
-// Logic details based on RFC 5246 (TLSv1.2) & RFC 8446 (TLSv1.3) Record/Handshake structures:
-// 1. Check TLS Record Header (payload[0:5]):
-//   - payload[0] == 0x16 (Handshake record type)
-//   - payload[1:3] == 0x03 0x01 / 0x03 0x03 (TLS Protocol Version)
-//
-// 2. Check Handshake Header:
-//   - payload[5] == 0x01 (Handshake Type: ClientHello)
-//
-// 3. Skip Client Version (2 bytes) + Random (32 bytes) starting at byte 6 -> sessionID offset is 43.
-// 4. Parse Session ID (payload[43] is length, skip it).
-// 5. Parse Cipher Suites (length is 2 bytes at current offset, skip suite list bytes).
-// 6. Parse Compression Methods (length is 1 byte, skip compress byte).
-// 7. Parse Extensions:
-//   - Read Extensions block length (2 bytes).
-//   - Iterate through extensions: each has Type (2 bytes) + Length (2 bytes) + Value.
-//   - Look for Extension Type 0x0000 (Server Name Indication, RFC 6066 Section 3).
-//   - Extract the Server Name list: read Server Name Type (0x00 for HostName), read HostName length (2 bytes), and return the name string.
-func parseSNI(payload []byte) (string, bool) {
-	if len(payload) < 44 {
-		return "", false
+// setVersion records the answer of SSL_get_version for a connection.
+func (t *linuxTracer) setVersion(key connKey, version string) {
+	if !strings.HasPrefix(version, "TLS") && !strings.HasPrefix(version, "DTLS") {
+		return // "unknown"
 	}
-	if payload[0] != 0x16 || payload[1] != 0x03 {
-		return "", false
+	n := t.conns[key]
+	if n == nil || n.Name != "" && n.Protocol != "" && n.Protocol != version {
+		// A first sight of the connection, or a new one at its address.
+		n = &negotiation{CipherResult: CipherResult{ConnID: key.conn, PID: key.pid}}
+		t.conns[key] = n
 	}
-	if payload[5] != 0x01 {
-		return "", false
+	n.Protocol = version
+	if n.Name != "" {
+		t.latest[key.pid] = n.CipherResult
 	}
-
-	curr := 43
-	if curr >= len(payload) {
-		return "", false
-	}
-	sessionIDLen := int(payload[curr])
-	curr += 1 + sessionIDLen
-
-	if curr+2 > len(payload) {
-		return "", false
-	}
-	cipherSuitesLen := int(binary.BigEndian.Uint16(payload[curr : curr+2]))
-	curr += 2 + cipherSuitesLen
-
-	if curr+1 > len(payload) {
-		return "", false
-	}
-	compressionLen := int(payload[curr])
-	curr += 1 + compressionLen
-
-	if curr+2 > len(payload) {
-		return "", false
-	}
-	extensionsLen := int(binary.BigEndian.Uint16(payload[curr : curr+2]))
-	curr += 2
-
-	end := curr + extensionsLen
-	if end > len(payload) {
-		end = len(payload)
-	}
-
-	for curr+4 <= end {
-		extType := binary.BigEndian.Uint16(payload[curr : curr+2])
-		extLen := int(binary.BigEndian.Uint16(payload[curr+2 : curr+4]))
-		curr += 4
-
-		if curr+extLen > end {
-			break
-		}
-
-		if extType == 0 { // SNI
-			sniData := payload[curr : curr+extLen]
-			if len(sniData) >= 5 {
-				if sniData[2] == 0 { // HostName type
-					nameLen := int(binary.BigEndian.Uint16(sniData[3:5]))
-					if 5+nameLen <= len(sniData) {
-						return string(sniData[5 : 5+nameLen]), true
-					}
-				}
-			}
-		}
-		curr += extLen
-	}
-	return "", false
 }
 
-func decodeCipherEvent(data []byte) *cipherEventRaw {
-	// Offsets match the actual C struct layout including implicit alignment padding.
-	// See cipherEventRaw comment for the full layout.
-	const headerSize = 28 // PID(4)+Source(4)+Pad(4)+[align4]+ConnID(8)+Bits(4) = 28
-	if len(data) < headerSize {
-		return nil
+// setCipher records the suite OpenSSL named for a connection.
+func (t *linuxTracer) setCipher(key connKey, cipher sslCipher) {
+	id, _ := knownIANACipher(cipher.name)
+	tls13 := id>>8 == 0x13
+	n := t.conns[key]
+	if n == nil {
+		n = &negotiation{CipherResult: CipherResult{ConnID: key.conn, PID: key.pid}}
+		t.conns[key] = n
+	} else if n.Name != "" && n.Name != cipher.name {
+		// A new connection at the address of an earlier one. It keeps the
+		// version only if the suite can belong to it.
+		protocol := n.Protocol
+		if (protocol == tlsobserve.VersionName(tls.VersionTLS13)) != tls13 {
+			protocol = ""
+		}
+		n = &negotiation{CipherResult: CipherResult{ConnID: key.conn, PID: key.pid, Protocol: protocol}}
+		t.conns[key] = n
 	}
-
-	ev := &cipherEventRaw{}
-	ev.PID = binary.LittleEndian.Uint32(data[0:4])
-	ev.Source = binary.LittleEndian.Uint32(data[4:8])
-	// data[8:12]  = explicit __u32 pad field (ignored)
-	// data[12:16] = 4 bytes implicit alignment padding (ignored)
-	ev.ConnID = binary.LittleEndian.Uint64(data[16:24])
-	ev.Bits = binary.LittleEndian.Uint32(data[24:28])
-
-	copyStart := headerSize
-	copyLen := len(data) - copyStart
-	if copyLen > maxCipherName {
-		copyLen = maxCipherName
+	if n.Name == "" {
+		t.history = append(t.history, n)
 	}
-	copy(ev.Name[:copyLen], data[copyStart:copyStart+copyLen])
-
-	return ev
+	n.Name = cipher.name
+	n.IANAName = IANACipherName(cipher.name)
+	n.IANAID = id
+	if tls13 {
+		n.Protocol = tlsobserve.VersionName(tls.VersionTLS13)
+	}
+	n.Bits = cmp.Or(cipher.bits, n.Bits)
+	if n.Bits == 0 && id != 0 {
+		n.Bits = tlsobserve.Suite(id).EncryptionBits
+	}
+	t.latest[key.pid] = n.CipherResult
 }
 
 // findGoTLSSymbol searches the binary at exePath for Go's crypto/tls write symbol.

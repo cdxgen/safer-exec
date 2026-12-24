@@ -10,10 +10,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/cilium/ebpf/ringbuf"
 	"golang.org/x/sys/unix"
@@ -75,10 +75,10 @@ func makeSSLEventRaw(pid uint32, payload string) []byte {
 
 func startTestTracer(events, cipherEvents *fakeRing) *linuxTracer {
 	tr := newTestTracer()
-	tr.cryptoEnabled = true
+	tr.cryptoEnabled.Store(true)
 	tr.reader, tr.cipherReader = events, cipherEvents
 	tr.eventsCh = make(chan HTTPEvent, 4)
-	tr.readDone, tr.cipherDone, tr.done = make(chan struct{}), make(chan struct{}), make(chan struct{})
+	tr.cipherDone = make(chan struct{})
 	go tr.readLoop()
 	go tr.readCipherLoop()
 	return tr
@@ -157,7 +157,7 @@ func newKernelTracer(t *testing.T) *linuxTracer {
 		skipWithoutEBPF(t, "eBPF tracing unavailable", err)
 	}
 	t.Cleanup(func() { tracer.Close() })
-	if err := tracer.EnableCryptoTracing(); err != nil {
+	if err := tracer.EnableCryptoTracing(false); err != nil {
 		skipWithoutEBPF(t, "crypto tracing unavailable", err)
 	}
 	return tracer.(*linuxTracer)
@@ -180,7 +180,7 @@ func TestClose_KernelRingBuffer(t *testing.T) {
 	// dd reads one per block. The last one chooses a suite that nothing else on
 	// the host is likely to negotiate meanwhile.
 	hello := serverHello(0x1301)
-	data := append(bytes.Repeat(hello, 500), serverHello(0x1304)...)
+	data := append(bytes.Repeat(hello, 200), serverHello(0x1304)...)
 	in := filepath.Join(t.TempDir(), "hellos")
 	if err := os.WriteFile(in, data, 0o600); err != nil {
 		t.Fatal(err)
@@ -192,15 +192,47 @@ func TestClose_KernelRingBuffer(t *testing.T) {
 	tracer.Close()
 
 	// The events carry PIDs of the initial namespace, which the test may not be in.
-	for _, cr := range tracer.cipherMap {
-		if cr.IANAID == 0x1304 {
-			return
-		}
+	if !hasSuite(tracer, 0x1304) {
+		t.Error("the last ServerHello that dd read is unknown after Close")
 	}
-	t.Error("the last ServerHello that dd read is unknown after Close")
 }
 
-// countingRing counts the raw handshake events of one buffer.
+func hasSuite(tracer *linuxTracer, suite uint16) bool {
+	return slices.ContainsFunc(tracer.Handshakes(), func(cr CipherResult) bool { return cr.IANAID == suite })
+}
+
+// TestLostEvents_Kernel checks that events dropped for a full ring buffer are
+// counted.
+func TestLostEvents_Kernel(t *testing.T) {
+	dd, err := exec.LookPath("dd")
+	if err != nil {
+		t.Skip("needs dd")
+	}
+	tracer := newKernelTracer(t)
+	if err := tracer.SetTraceAll(true); err != nil {
+		t.Fatal(err)
+	}
+	// Nobody reads the ring buffer, so it fills up.
+	_ = tracer.cipherReader.Close()
+	<-tracer.cipherDone
+	tracer.cipherReader, tracer.cipherDone = nil, nil
+
+	hello := serverHello(0x1304)
+	in := filepath.Join(t.TempDir(), "hellos")
+	if err := os.WriteFile(in, bytes.Repeat(hello, 4000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(dd, "if="+in, "of="+os.DevNull, fmt.Sprintf("bs=%d", len(hello)))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("dd: %v\n%s", err, out)
+	}
+	tracer.Close()
+	if tracer.LostEvents() == 0 {
+		t.Error("LostEvents = 0 after 8000 handshakes into a ring buffer nobody read")
+	}
+}
+
+// countingRing counts the handshake events of one descriptor.
 type countingRing struct {
 	ringReader
 	connID uint64
@@ -209,15 +241,14 @@ type countingRing struct {
 
 func (r *countingRing) Read() (ringbuf.Record, error) {
 	rec, err := r.ringReader.Read()
-	if ev := decodeCipherEvent(rec.RawSample); ev != nil && ev.Source == 3 && ev.ConnID == r.connID {
+	if ev := decodeCipherEvent(rec.RawSample); ev != nil && ev.Kind == eventHandshake && ev.ConnID == r.connID {
 		r.seen++
 	}
 	return rec, err
 }
 
-// TestSyscallTracepoints_OtherCPU checks that the syscall tracepoints capture
-// on a CPU other than 0, and record a system call once, not once for every
-// perf event that is open for the tracepoint.
+// TestSyscallTracepoints_OtherCPU checks that the tracepoints capture on a CPU
+// other than 0, and record a system call once.
 func TestSyscallTracepoints_OtherCPU(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -238,15 +269,17 @@ func TestSyscallTracepoints_OtherCPU(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The buffer's address is the connection ID, so it must not move with the
-	// stack: passing it through a package variable keeps it on the heap.
-	heapHello = serverHello(0x1304)
-	connID := uint64(uintptr(unsafe.Pointer(&heapHello[0])))
+	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	connID := uint64(null.Fd())
 
 	// Replace the event loop with one that reads through a counter.
 	_ = tracer.cipherReader.Close()
 	<-tracer.cipherDone
-	reader, err := ringbuf.NewReader(tracer.objs.CipherEvents)
+	reader, err := ringbuf.NewReader(tracer.coll.Maps["cipher_events"])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,39 +287,21 @@ func TestSyscallTracepoints_OtherCPU(t *testing.T) {
 	tracer.cipherReader, tracer.cipherDone = counter, make(chan struct{})
 	go tracer.readCipherLoop()
 
-	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer null.Close()
 	var pinned unix.CPUSet
 	pinned.Set(cpu)
 	if err := unix.SchedSetaffinity(0, &pinned); err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = unix.SchedSetaffinity(0, &allowed) }()
-	if _, err := unix.Write(int(null.Fd()), heapHello); err != nil {
+	if _, err := unix.Write(int(null.Fd()), serverHello(0x1304)); err != nil {
 		t.Fatal(err)
 	}
 	tracer.Close()
 
-	// Close releases the perf events that were held on the other CPUs.
-	fds, err := os.ReadDir("/proc/self/fd")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, fd := range fds {
-		if target, _ := os.Readlink("/proc/self/fd/" + fd.Name()); target == "anon_inode:[perf_event]" {
-			t.Errorf("perf event descriptor %s is still open after Close", fd.Name())
-		}
-	}
-
-	if cr, ok := tracer.cipherMap[connID]; !ok || cr.IANAID != 0x1304 {
-		t.Errorf("cipher of the buffer written on CPU %d = %+v, %v; want suite 0x1304", cpu, cr, ok)
+	if !hasSuite(tracer, 0x1304) {
+		t.Errorf("the ServerHello written on CPU %d is unknown", cpu)
 	}
 	if counter.seen != 1 {
 		t.Errorf("the write on CPU %d was recorded %d times, want once", cpu, counter.seen)
 	}
 }
-
-var heapHello []byte

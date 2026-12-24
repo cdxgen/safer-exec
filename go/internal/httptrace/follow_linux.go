@@ -51,7 +51,7 @@ func (t *linuxTracer) TraceDescendants() (err error) {
 	// The attached links keep their programs loaded after the collection is
 	// closed.
 	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{
-		MapReplacements: map[string]*ebpf.Map{"pid_filter": t.objs.PidFilter},
+		MapReplacements: map[string]*ebpf.Map{"pid_filter": t.coll.Maps["pid_filter"]},
 	})
 	if err != nil {
 		return fmt.Errorf("load fork tracing programs: %w", err)
@@ -108,5 +108,5 @@ func (t *linuxTracer) registerSelf(prog *ebpf.Program) error {
 	if ns, nsErr := os.Readlink("/proc/self/ns/pid"); nsErr != nil || ns != initPIDNamespace {
 		return fmt.Errorf("find the PID in the initial PID namespace: %w", err)
 	}
-	return t.objs.PidFilter.Put(uint32(os.Getpid()), pidFollowOnly)
+	return t.coll.Maps["pid_filter"].Put(uint32(os.Getpid()), pidFollowOnly)
 }

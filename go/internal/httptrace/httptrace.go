@@ -6,8 +6,8 @@
 //
 // HTTP/2 support:
 // HTTP/2 uses HPACK-compressed binary framing (RFC 7540/7541). The tracer
-// maintains a per-connection hpack.Decoder (keyed by the SSL* pointer) so
-// that the dynamic compression table stays consistent across multiple writes
+// maintains a per-connection hpack.Decoder (keyed by the process and the SSL*
+// pointer) so that the dynamic compression table stays consistent across multiple writes
 // on the same TLS connection.
 //
 // Platform support:
@@ -105,18 +105,30 @@ type Tracer interface {
 	// AttachStaticOpenSSL attaches the OpenSSL SSL_write uprobe directly to the target executable.
 	AttachStaticOpenSSL(exePath string) error
 	// EnableCryptoTracing attaches eBPF uretprobes to cipher negotiation functions
-	// (SSL_get_current_cipher, SSL_CIPHER_get_name, gnutls_cipher_suite_get_name)
-	// to capture negotiated cipher suites per connection. Cipher info is attached
-	// to HTTPEvents via per-connection lookup by ConnID.
-	EnableCryptoTracing() error
+	// (SSL_get_current_cipher, SSL_CIPHER_get_name) and raw tracepoints to the
+	// system calls that carry a ServerHello. Cipher info is attached to HTTPEvents via per-connection lookup by ConnID. With operations, the
+	// digest and cipher primitives each process calls are counted as well.
+	EnableCryptoTracing(operations bool) error
 	// DetectedLibraries returns the list of crypto libraries detected during probing.
 	DetectedLibraries() []CryptoLibraryInfo
 	// CipherForConnID returns the cipher suite negotiated on a connection, or
 	// else the last one negotiated by the process. Before Close, a handshake
 	// that is still being processed may be missing.
 	CipherForConnID(connID uint64, pid uint32) (CipherResult, bool)
+	// Handshakes returns every distinct TLS negotiation observed, whether or not
+	// an HTTP request was recorded on the connection, ordered by first
+	// appearance. Two entries differ in PID, suite, protocol version or group.
+	// Call it after Close.
+	Handshakes() []CipherResult
+	// OperationPIDs returns the processes OperationsForPID has results for, in
+	// ascending order.
+	OperationPIDs() []uint32
 	// OperationsForPID returns the cryptographic primitives a process called.
 	OperationsForPID(pid uint32) []CryptoOperation
+	// LostEvents returns how many events the kernel dropped because a ring
+	// buffer was full. A report with lost events may be incomplete. Call it
+	// after Close.
+	LostEvents() uint64
 	// Close detaches all probes, delivers the events already recorded to
 	// Events() and releases eBPF resources. Keep reading Events() until it is
 	// closed.
@@ -155,6 +167,9 @@ type CipherResult struct {
 	Protocol string
 	// Bits is the secret bits count.
 	Bits int
+	// Group is the TLS 1.3 key-exchange group from the ServerHello's key_share
+	// extension, zero when unknown. TLS 1.2 does not send it there.
+	Group uint16
 	// PID is the host PID of the process that negotiated this cipher.
 	PID uint32
 }

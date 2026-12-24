@@ -1,4 +1,4 @@
-import { describe, it, before } from 'node:test';
+import { describe, it, before, after } from 'node:test';
 import strict from 'node:assert/strict';
 import { writeFileSync, unlinkSync, copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { execFileSync, spawn } from 'node:child_process';
@@ -1622,5 +1622,194 @@ for (let i = 0; i < Number(count); i++) {
       server?.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('TLS details of every handshake', { skip: !isLinux || !isRoot }, () => {
+  // Local servers only, one per protocol version, each with a single suite.
+  const versions = {
+    'TLSv1.3': { suite: 'TLS_AES_256_GCM_SHA384', iana: 'TLS_AES_256_GCM_SHA384' },
+    'TLSv1.2': { suite: 'ECDHE-RSA-AES128-GCM-SHA256', iana: 'TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256' },
+  };
+  const seen = new Set();
+  let dir;
+  let unavailable = false;
+
+  const installed = (command) => {
+    try {
+      execFileSync(command, ['--version'], { stdio: 'ignore' });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  before(async () => {
+    if (!isLinux || !isRoot) return;
+    dir = mkdtempSync('/tmp/sx-tls-');
+    try {
+      execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+        '-subj', '/CN=localhost', '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem')], { stdio: 'ignore' });
+    } catch {
+      unavailable = true;
+      return;
+    }
+    const credentials = { key: readFileSync(join(dir, 'key.pem')), cert: readFileSync(join(dir, 'cert.pem')) };
+    for (const [version, expected] of Object.entries(versions)) {
+      expected.server = createServer(
+        { ...credentials, minVersion: version, maxVersion: version, ciphers: expected.suite },
+        (req, res) => { seen.add(req.url); res.end('ok'); },
+      );
+      await new Promise((resolve) => expected.server.listen(0, '127.0.0.1', resolve));
+      expected.port = expected.server.address().port;
+    }
+  });
+
+  after(() => {
+    for (const { server } of Object.values(versions)) {
+      server?.closeAllConnections();
+      server?.close();
+    }
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** Skips the test when the certificate or the client is missing. */
+  const lacks = (t, command) => {
+    if (unavailable) t.skip('openssl is not installed');
+    else if (!installed(command)) t.skip(`${command} is not installed`);
+    else return false;
+    return true;
+  };
+
+  /** Runs a client in the sandbox with crypto tracing and a CBOM. */
+  async function trace(command, args) {
+    const cbom = join(dir, 'cbom.json');
+    rmSync(cbom, { force: true });
+    const ports = Object.values(versions).map((v) => v.port);
+    const exec = new SaferExec()
+      .binaryPath('/usr/local/bin/safer-exec-rt')
+      .readPaths(dir)
+      .allowHosts('localhost')
+      .allowPorts(...ports)
+      .traceCrypto()
+      .cbom(cbom)
+      .enableAudit()
+      .timeout(15000);
+    const { events } = collectAudit(exec);
+    const result = await exec.run(command, args);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    strict.equal(result.exitCode, 0, `exit code: ${result.exitCode}\nstderr: ${result.stderr}`);
+    const components = JSON.parse(readFileSync(cbom, 'utf8')).components;
+    return { result, events, components };
+  }
+
+  /** The run reports the version's suite, its protocol, and both in the CBOM. */
+  function assertNegotiated({ result, components }, version) {
+    const { suite, iana } = versions[version];
+    const ciphers = result.crypto?.ciphers ?? [];
+    strict.ok(
+      ciphers.some((c) => c.name === suite && c.protocol === version),
+      `no ${suite} over ${version} in ${JSON.stringify(ciphers)}\nstderr: ${result.stderr}`,
+    );
+    const protocol = components.find(
+      (c) => c.cryptoProperties?.assetType === 'protocol' && c.name === version,
+    );
+    strict.ok(protocol, `the CBOM has no ${version} protocol component`);
+    strict.equal(protocol.cryptoProperties.protocolProperties.type, 'tls');
+    const suites = protocol.cryptoProperties.protocolProperties.cipherSuites.map((s) => s.name);
+    strict.ok(suites.includes(iana), `${version} suites: ${suites}`);
+  }
+
+  /** A Python client script, with a TLS connection helper. */
+  const python = (body) => {
+    const path = join(dir, 'client.py');
+    writeFileSync(path, `
+import mmap, socket, ssl
+ctx = ssl._create_unverified_context()
+def connect(port):
+    raw = socket.create_connection(('127.0.0.1', port), timeout=5)
+    return ctx.wrap_socket(raw, server_hostname='localhost')
+${body}
+`);
+    return path;
+  };
+
+  const request = (port, path) =>
+    `b'GET ${path} HTTP/1.1\\r\\nHost: localhost:${port}\\r\\nConnection: close\\r\\n\\r\\n'`;
+
+  for (const version of Object.keys(versions)) {
+    it(`[Curl] reports suite and protocol of a ${version} request`, { timeout: 30000 }, async (t) => {
+      if (lacks(t, 'curl')) return;
+      const url = `https://localhost:${versions[version].port}/curl`;
+      const run = await trace('curl', ['-sk', '--noproxy', '*', '--ipv4', '--max-time', '5', url]);
+      assertNegotiated(run, version);
+      const event = run.events.find((e) => e.path === '/curl');
+      strict.ok(event, 'should record the request');
+      strict.equal(event.tlsVersion, version);
+    });
+
+    it(`[Python] reports suite and protocol of a ${version} request`, { timeout: 30000 }, async (t) => {
+      if (lacks(t, 'python3')) return;
+      const { port } = versions[version];
+      const script = python(`
+s = connect(${port})
+s.sendall(${request(port, '/python')})
+s.recv(4096)
+s.close()
+`);
+      const run = await trace('python3', [script]);
+      assertNegotiated(run, version);
+      strict.ok(run.events.some((e) => e.path === '/python'), 'should record the request');
+    });
+  }
+
+  it('[Python] reports a TLS connection that carries no HTTP', { timeout: 30000 }, async (t) => {
+    if (lacks(t, 'python3')) return;
+    const script = python(`
+s = connect(${versions['TLSv1.3'].port})
+s.sendall(b'EHLO localhost\\r\\n\\r\\n')
+s.recv(4096)
+s.close()
+`);
+    const run = await trace('python3', [script]);
+    strict.deepEqual(run.events, [], 'no HTTP request was made');
+    assertNegotiated(run, 'TLSv1.3');
+  });
+
+  it('[Python] reports both suites of a process with two connections', { timeout: 30000 }, async (t) => {
+    if (lacks(t, 'python3')) return;
+    const script = python(`
+for port in (${versions['TLSv1.3'].port}, ${versions['TLSv1.2'].port}):
+    s = connect(port)
+    s.sendall(('GET /both HTTP/1.1\\r\\nHost: localhost:%d\\r\\nConnection: close\\r\\n\\r\\n' % port).encode())
+    s.recv(4096)
+    s.close()
+`);
+    const run = await trace('python3', [script]);
+    assertNegotiated(run, 'TLSv1.3');
+    assertNegotiated(run, 'TLSv1.2');
+  });
+
+  it('[Python] records a request that ends where its mapping ends', { timeout: 30000 }, async (t) => {
+    if (lacks(t, 'python3')) return;
+    const { port } = versions['TLSv1.3'];
+    // Shrinking the mapping to one page unmaps the page after the request.
+    const script = python(`
+data = ${request(port, '/boundary')}
+page = mmap.PAGESIZE
+buffer = mmap.mmap(-1, 2 * page)
+buffer.resize(page)
+buffer[page - len(data):page] = data
+s = connect(${port})
+s.write(memoryview(buffer)[page - len(data):])
+s.recv(4096)
+s.close()
+`);
+    const run = await trace('python3', [script]);
+    strict.ok(seen.has('/boundary'), 'the server should have received the request');
+    strict.ok(
+      run.events.some((e) => e.path === '/boundary'),
+      `request not recorded: ${JSON.stringify(run.events)}`,
+    );
   });
 });
