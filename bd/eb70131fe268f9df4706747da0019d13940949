@@ -1,0 +1,32 @@
+go/cmd/safer-exec/engine_openbsd_test.go
+  s_e57430427250b3::t_d993fa4b2b83a5 6-7,9-11,17-21,23,25-29,32-35,37,39-44,47-53,81-83,87-98,100-116,120-122,124-134,216,224,234
+  s_e57430427250b3::t_d0df631d63796c 135,213-215,217,222-223,225,229-233,235
+go/cmd/safer-exec/engine_openbsd.go
+  s_3e1709ebd3e8c3::t_6aa29fa2f5f38b 107-108
+  s_e57430427250b3::t_d993fa4b2b83a5 11,24,29,37-38,40-41,54-58,61-62,64-68,71-73,81-83,103-106
+  s_e57430427250b3::t_6b3b5352c8ac11 109-110
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "bdeb70131fe268f9df4706747da0019d13940949",
+  "prompts": {},
+  "sessions": {
+    "s_3e1709ebd3e8c3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "cadd2321-f22e-4a81-9937-549bc027ffca",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    },
+    "s_e57430427250b3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8d626ea4-9234-4598-9e4b-fc3b7202f359",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": null
+    }
+  }
+}
