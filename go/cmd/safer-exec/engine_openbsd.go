@@ -40,6 +40,31 @@ var systemReadPaths = []string{"/usr/lib", "/usr/libexec", "/usr/share", "/usr/l
 // systemWritePaths can be written in every run.
 var systemWritePaths = []string{"/tmp"}
 
+// systemLinks is empty: OpenBSD ships no link that a grant has to name.
+var systemLinks map[string]bool
+
+// checkGrants returns the real paths of the read and write paths of cfg, and
+// warns about those that a link, which an earlier run may have planted, leads
+// out of the grants. unveil follows every link in a path, so no other path may
+// reach it.
+func checkGrants(cfg config.ExecConfig) (read, write []string) {
+	cfg.WorkingDir = "" // not a grant on OpenBSD
+	links := newLinkFollower(cfg)
+	check := func(kind string, paths, allowed []string) []string {
+		var out []string
+		for _, p := range paths {
+			if p == "" {
+				continue
+			}
+			if real, ok := links.check(kind, p, allowed); ok {
+				out = append(out, real)
+			}
+		}
+		return out
+	}
+	return check("read path", cfg.ReadPaths, links.readable), check("write path", cfg.WritePaths, links.writable)
+}
+
 // run applies unveil(2) and pledge(2) sandboxing, then executes the target command.
 func run(cfg config.ExecConfig) error {
 	if cfg.EnableLearn {
@@ -51,6 +76,8 @@ func run(cfg config.ExecConfig) error {
 		return fmt.Errorf("setting resource limits: %w", err)
 	}
 
+	readPaths, writePaths := checkGrants(cfg)
+
 	// A later unveil of the same path replaces the permissions of an earlier
 	// one, so the write paths come last.
 	for _, path := range systemReadPaths {
@@ -58,10 +85,10 @@ func run(cfg config.ExecConfig) error {
 			unveil(path, "rx")
 		}
 	}
-	for _, path := range cfg.ReadPaths {
+	for _, path := range readPaths {
 		unveil(path, "rx")
 	}
-	for _, path := range slices.Concat(systemWritePaths, cfg.WritePaths) {
+	for _, path := range slices.Concat(systemWritePaths, writePaths) {
 		unveil(path, "rwcx")
 	}
 	if err := unix.UnveilBlock(); err != nil {
