@@ -1,0 +1,29 @@
+THREAT-MODEL.md
+  s_99149a04ea4a5d::t_ec608c71478227 325-326,522
+docs/platform-linux.md
+  s_99149a04ea4a5d::t_c0dcb6a03dba29 67
+go/cmd/safer-exec/allowexec_linux.go
+  s_99149a04ea4a5d::t_dabb1488dd4a34 118-120,122,124,128
+go/cmd/safer-exec/engine_linux.go
+  s_99149a04ea4a5d::t_d4fd84fb0370ff 1631-1632,2531-2535,2917-2918,3078,3107-3149,3159-3161,3167,3186-3188,3190,3238,3242,3266-3268,3270-3271,3432-3436,3747,3760-3792
+go/cmd/safer-exec/seccomp_hardening_test.go
+  s_99149a04ea4a5d::t_374dade0ebccec 121,123,129-158
+go/cmd/safer-exec/toolchain_linux_test.go
+  s_99149a04ea4a5d::t_d40271eb1b0d0f 1-108
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a9512596b9f56088be9da4fee28cadebd0cbcc04",
+  "prompts": {},
+  "sessions": {
+    "s_99149a04ea4a5d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bfd92bf7-6870-4f5d-9af3-4a95fa8b58c7",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
