@@ -37,7 +37,16 @@ HTTP reconstruction handles both protocol generations: request-line parsing for 
 
 ### Programs that contain their TLS library
 
-The command's executable is searched for the TLS functions before it starts. For the programs it starts, a raw tracepoint on `sched_process_exec` tells the engine about each one, and the engine attaches the probes to an executable it has not seen before. It does so while the program already runs, which takes a few milliseconds the first time and nothing after that, because the probes belong to the file. An executable that is written again counts as a new one. A program that sends its only request within those first milliseconds of its first run can be missed. Node.js, which takes longer to start, is not affected in practice. The handshake is recorded in any case, as it does not depend on these probes.
+The command's executable is searched for the TLS functions before it starts. A program that the command starts is held while the engine does the same: a seccomp user-notification filter in the sandbox reports each `execve` and `execveat`, the engine resolves the path inside the sandbox (following `#!` lines), attaches the probes to an executable it has not seen before, and only then lets the call continue. The first request of a program is therefore recorded, including its first run. The process waits inside the system call and is not stopped, so shells see no job-control event. Searching and attaching takes a few milliseconds the first time and nothing after that, because the probes belong to the file. An executable that is written again counts as a new one. The engine fails no call, and one that has waited five seconds continues with a warning. The handshake does not depend on these probes.
+
+The engine also learns of each new program from a raw tracepoint on `sched_process_exec` and attaches to whatever the hold did not cover, but the program is already running by then, so a request it sends within the first milliseconds of its first run can be missed. That remains the case in these situations:
+
+- reduced isolation and learning mode, where programs are not held;
+- hosts where an outer seccomp filter already has the one listener a process can have (the engine warns);
+- a program that is run through a path the engine cannot resolve, such as `ld.so /path/to/program`, or one whose file is replaced between the check and the call;
+- a TLS library that the program loads from a file of its own with `dlopen`, other than the system's `libssl` and `libgnutls`, which are probed before the command starts.
+
+While the engine is stopped (by a debugger or `SIGSTOP`), programs in the sandbox wait to start. If the engine dies, waiting and later `execve` calls in a sandbox that outlives it fail with `ENOSYS`. Before Linux 5.19, a signal that reaches a waiting process whose handler for it was installed without `SA_RESTART` makes its `execve` fail with `EINTR`; shells and process libraries reset their handlers before they call it.
 
 The functions are found in the symbol tables of the executable. Go programs keep a function table of their own when they are stripped (`-ldflags="-s -w"`), and it is used instead, provided that the program was linked by the Go linker alone. Other stripped programs with a TLS library inside have no name to find: their handshakes are reported and their requests are not.
 

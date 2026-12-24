@@ -420,7 +420,7 @@ func run(cfg config.ExecConfig) (err error) {
 	libPipe := newLibLoadPipe(cfg)
 	libPipe.attach(cmd)
 	defer libPipe.finish()
-	cgWatch, egress := attachDetections(cfg, cmd, proxy)
+	cgWatch, egress := attachDetections(cfg, cmd, proxy, holdExecs(httpTracer, followed)...)
 	attachReportToInner(cmd)
 	startPipe.attach(cmd)
 	life.attach(cmd)
@@ -3655,10 +3655,11 @@ func applySeccomp(cfg config.ExecConfig) error {
 	// Ensure no_new_privs is set (idempotent; also set earlier before Landlock).
 	setNoNewPrivs()
 
-	// The egress watch's notify filter goes first: its listener must be the
-	// only one in the chain, and the sandbox's filter, installed next, still
-	// wins wherever it denies (ERRNO and KILL outrank USER_NOTIF).
-	installEgressNotify()
+	// The notify filter of the egress watch and the exec hold goes first: its
+	// listener must be the only one in the chain, and the sandbox's filter,
+	// installed next, still wins wherever it denies (ERRNO and KILL outrank
+	// USER_NOTIF).
+	installNotify()
 
 	insts := buildSeccompProgram(cfg)
 

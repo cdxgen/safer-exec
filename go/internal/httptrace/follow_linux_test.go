@@ -259,3 +259,62 @@ func TestChildPrograms_KernelProbes(t *testing.T) {
 		t.Errorf("requests = %v, want %v", got, want)
 	}
 }
+
+// Whoever asks for the probes of a file waits until they are attached, also
+// when another caller is attaching them.
+func TestPrepareProgramWaitsForTheFirstCaller(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "program")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepare := func(tracer *linuxTracer) <-chan struct{} {
+		t.Helper()
+		exe, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tracer.PrepareProgram(exe, path)
+	}
+	isClosed := func(c <-chan struct{}) bool {
+		select {
+		case <-c:
+			return true
+		default:
+			return false
+		}
+	}
+
+	tracer := newLinuxTracer()
+	file, _ := tracer.claimProgram(info)
+	if file == nil {
+		t.Fatal("the first caller got nothing to attach")
+	}
+	second := prepare(tracer)
+	if isClosed(second) {
+		t.Fatal("ready before the first caller attached the probes")
+	}
+	tracer.attaching.Done()
+	close(file.done)
+	if !isClosed(second) || !isClosed(prepare(tracer)) {
+		t.Fatal("not ready after the probes were attached")
+	}
+
+	// A file that is not a program has nothing to attach.
+	tracer = newLinuxTracer()
+	select {
+	case <-prepare(tracer):
+	case <-time.After(10 * time.Second):
+		t.Fatal("never ready")
+	}
+
+	// After Close nothing is attached and nothing is waited for.
+	tracer = newLinuxTracer()
+	tracer.closing = true
+	if !isClosed(prepare(tracer)) {
+		t.Fatal("waiting for a closed tracer")
+	}
+}

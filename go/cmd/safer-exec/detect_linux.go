@@ -6,12 +6,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,6 +43,8 @@ var (
 	// notifyFd is the egress-watch socket from the outer engine, -1 without
 	// one. It is close-on-exec, so the target never inherits it.
 	notifyFd = -1
+	// notifyEgress and notifyExec say what to have notified on that socket.
+	notifyEgress, notifyExec bool
 )
 
 // adoptDetectionEnv reads and removes the detection variables in an inner
@@ -57,6 +61,10 @@ func adoptDetectionEnv() {
 		notifyFd = fd
 	}
 	os.Unsetenv(envNotifyFd)
+	notifyEgress = os.Getenv(envNotifyEgress) == "1"
+	notifyExec = os.Getenv(envNotifyExec) == "1"
+	os.Unsetenv(envNotifyEgress)
+	os.Unsetenv(envNotifyExec)
 }
 
 // newCgroupName returns a cgroup name unique to this engine run.
@@ -242,38 +250,54 @@ func egressNotifyProgram() []unix.SockFilter {
 	}
 }
 
-// installEgressNotify runs in the inner process before the sandbox's own
-// seccomp filter. It installs egressNotifyProgram with a listener and passes
-// the listener to the outer engine over the socket in SAFER_EXEC_NOTIFY_FD
-// with SCM_RIGHTS, which needs no permission the engine could be denied (as
-// pidfd_getfd does under Docker's default profile). Once the engine holds the
-// listener, this process closes its own copy. If the handoff fails the
-// watched calls would fail with ENOSYS for lack of a supervisor, so that is
-// reported loudly; it only happens when the engine is already gone.
-func installEgressNotify() {
+// installNotify runs in the inner process before the sandbox's own seccomp
+// filter. It installs notifyProgram with a listener and passes the listener to
+// the outer engine over the socket in SAFER_EXEC_NOTIFY_FD with SCM_RIGHTS,
+// which needs no permission the engine could be denied (as pidfd_getfd does
+// under Docker's default profile). Once the engine holds the listener, this
+// process closes its own copy. If the handoff fails the notified calls would
+// fail with ENOSYS for lack of a supervisor, so that is reported loudly; it
+// only happens when the engine is already gone.
+func installNotify() {
 	sock := notifyFd
 	if sock < 0 {
 		return
 	}
 	notifyFd = -1
 	defer unix.Close(sock)
-	insts := egressNotifyProgram()
+	insts := notifyProgram(notifyEgress, notifyExec)
 	prog := unix.SockFprog{Len: uint16(len(insts)), Filter: &insts[0]}
-	listener, _, errno := unix.RawSyscall(sysSeccomp, 1, seccompFilterFlagNewListener, uintptr(unsafe.Pointer(&prog)))
+	flags := uintptr(seccompFilterFlagNewListener)
+	if notifyExec {
+		flags |= seccompFilterFlagWaitKillableRecv
+	}
+	listener, _, errno := unix.RawSyscall(sysSeccomp, 1, flags, uintptr(unsafe.Pointer(&prog)))
+	if errno == unix.EINVAL && notifyExec {
+		listener, _, errno = unix.RawSyscall(sysSeccomp, 1, seccompFilterFlagNewListener, uintptr(unsafe.Pointer(&prog)))
+	}
 	if errno != 0 {
-		warnf("egress watch: seccomp listener: %v", errno)
+		// EBUSY: an outer filter, of a container runtime for example, already
+		// has the one listener a process can have.
+		if notifyEgress {
+			warnf("egress watch: seccomp listener: %v", errno)
+		}
+		if notifyExec {
+			warnf("http-trace: cannot hold new programs until their probes are attached (seccomp listener: %v); requests a program sends at once may be missed", errno)
+		}
 		return
 	}
 	defer unix.Close(int(listener))
 	if err := unix.Sendmsg(sock, []byte{1}, unix.UnixRights(int(listener)), nil, 0); err != nil {
-		warnf("egress watch: passing the listener failed (%v); watched network calls will fail", err)
+		warnf("passing the seccomp listener failed (%v); notified system calls will fail", err)
 	}
 }
 
 // egressWatch is the outer engine's side: it receives the listener, records
 // what each notified syscall was about to do, and lets every call continue.
+// It also serves the exec hold, because a sandbox can have only one listener.
 type egressWatch struct {
-	proxyPort int
+	proxyPort int       // 0 when egress is not watched
+	execs     *execHold // nil when programs are not held
 	parent    *os.File
 	child     *os.File
 	done      chan struct{}
@@ -303,6 +327,11 @@ func prepareEgressWatch(cfg config.ExecConfig, proxyPort int) *egressWatch {
 	if proxyPort == 0 || !cfg.EnableAudit || cfg.DisableNetwork || !egressNotifySupported() {
 		return nil
 	}
+	return newEgressWatch(proxyPort)
+}
+
+// newEgressWatch returns a watch with its socket pair, or nil.
+func newEgressWatch(proxyPort int) *egressWatch {
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil
@@ -331,6 +360,12 @@ func (w *egressWatch) attach(extra []*os.File, env []string) ([]*os.File, []stri
 		extra = append(extra, nil)
 	}
 	extra = append(extra[:notifyFdIndex], w.child)
+	if w.proxyPort != 0 {
+		env = append(env, envNotifyEgress+"=1")
+	}
+	if w.execs != nil {
+		env = append(env, envNotifyExec+"=1")
+	}
 	return extra, append(env, fmt.Sprintf("%s=%d", envNotifyFd, 3+notifyFdIndex))
 }
 
@@ -391,6 +426,9 @@ func (w *egressWatch) serve() {
 	// (reduced isolation has no PID namespace) gets ENOSYS afterwards rather
 	// than waiting forever for an answer.
 	defer unix.Close(listener)
+	// Held calls are answered before the listener is closed.
+	var held sync.WaitGroup
+	defer held.Wait()
 	notif := make([]byte, seccompNotifSize)
 	resp := make([]byte, seccompNotifRespSize)
 	for {
@@ -422,6 +460,18 @@ func (w *egressWatch) serve() {
 			if errno != unix.EINTR && errno != unix.ENOENT {
 				time.Sleep(10 * time.Millisecond)
 			}
+			continue
+		}
+		if nr := int32(binary.LittleEndian.Uint32(notif[16:])); w.execs != nil && (nr == unix.SYS_EXECVE || nr == unix.SYS_EXECVEAT) {
+			call := bytes.Clone(notif)
+			held.Add(1)
+			go func() {
+				defer held.Done()
+				w.execs.serve(listener, call, w.stop)
+			}()
+			// Run the answer on this thread now. The loop would otherwise block
+			// in poll with it queued behind, until another thread is woken.
+			runtime.Gosched()
 			continue
 		}
 		id := binary.LittleEndian.Uint64(notif[0:])
@@ -699,14 +749,23 @@ func (w *egressWatch) finish() []config.AuditEntry {
 }
 
 // attachDetections prepares the cgroup watch and, for audited proxy-egress
-// runs, the egress watch, adding their variables and descriptor to cmd.
-func attachDetections(cfg config.ExecConfig, cmd *exec.Cmd, proxy *egressProxy) (*cgroupWatch, *egressWatch) {
+// runs, the egress watch, adding their variables and descriptor to cmd. With an
+// exec hold (see holdExecs) the latter serves that too.
+func attachDetections(cfg config.ExecConfig, cmd *exec.Cmd, proxy *egressProxy, holds ...*execHold) (*cgroupWatch, *egressWatch) {
 	cg, env := prepareCgroupWatch(cfg, cmd.Env)
 	port := 0
 	if proxy != nil {
 		port = proxy.port
 	}
 	egress := prepareEgressWatch(cfg, port)
+	if len(holds) > 0 {
+		if egress == nil {
+			egress = newEgressWatch(0)
+		}
+		if egress != nil {
+			egress.execs = holds[0]
+		}
+	}
 	cmd.ExtraFiles, env = egress.attach(cmd.ExtraFiles, env)
 	cmd.Env = env
 	return cg, egress

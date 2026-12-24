@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"slices"
-	"sync"
 	"syscall"
 	"time"
 
@@ -120,7 +119,9 @@ func (t *linuxTracer) TraceDescendants() (err error) {
 	// The engine starts itself again inside the sandbox and makes no requests
 	// there.
 	if self, err := os.Stat("/proc/self/exe"); err == nil {
-		t.claim(self)
+		if file := t.claim(self); file != nil {
+			close(file.done)
+		}
 	}
 	t.execReader = execs
 	t.execDone = make(chan struct{})
@@ -133,14 +134,13 @@ func (t *linuxTracer) TraceDescendants() (err error) {
 const maxAttaching = 4
 
 // followExecs attaches the probes to the TLS library linked into each program
-// the followed processes start. The program is running by then: a request it
-// sends within the few milliseconds the search takes is missed, but only by the
-// first process that runs it, because probes belong to the file.
+// the followed processes start. The program is running by then, so this alone
+// misses what it sends while the probes are being attached. A caller that can
+// hold a process before it starts a program calls PrepareProgram first, and
+// then nothing is left to do here.
 func (t *linuxTracer) followExecs() {
 	defer close(t.execDone)
-	var attaching sync.WaitGroup
-	defer attaching.Wait()
-	slots := make(chan struct{}, maxAttaching)
+	defer t.attaching.Wait()
 	for {
 		record, err := t.execReader.Read()
 		if err != nil {
@@ -161,29 +161,68 @@ func (t *linuxTracer) followExecs() {
 		if err != nil {
 			continue // the process has ended
 		}
-		info, err := exe.Stat()
-		if err != nil {
-			exe.Close()
-			continue
-		}
-		file := t.claim(info)
-		if file == nil {
-			exe.Close()
-			continue
-		}
 		name, err := os.Readlink(path)
 		if err != nil {
 			name = path
 		}
-		slots <- struct{}{}
-		attaching.Add(1)
-		go func() {
-			defer attaching.Done()
-			defer func() { <-slots }()
-			defer exe.Close()
-			t.attachProgram(exe, name, file)
-		}()
+		t.PrepareProgram(exe, name)
 	}
+}
+
+// PrepareProgram attaches the probes to the TLS library linked into exe, which
+// messages call name, and closes exe when it is done with it. The returned
+// channel is closed once the probes are in place, also when another call is
+// attaching them or has attached them: a program started after that has every
+// request recorded. It blocks while maxAttaching executables are being
+// searched.
+func (t *linuxTracer) PrepareProgram(exe *os.File, name string) <-chan struct{} {
+	info, err := exe.Stat()
+	if err != nil {
+		exe.Close()
+		return closedChannel
+	}
+	file, ready := t.claimProgram(info)
+	if file == nil {
+		exe.Close()
+		return ready
+	}
+	t.slots <- struct{}{}
+	go func() {
+		defer t.attaching.Done()
+		defer func() { <-t.slots }()
+		defer exe.Close()
+		t.attachProgram(exe, name, file)
+	}()
+	return ready
+}
+
+// closedChannel is what PrepareProgram returns when there is nothing to wait
+// for.
+var closedChannel = func() <-chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}()
+
+// claimProgram is claim for PrepareProgram. It returns the entry when the
+// caller is the one to attach probes to the file, with t.attaching counting it,
+// and the channel that tells when the probes of the file are in place.
+func (t *linuxTracer) claimProgram(info os.FileInfo) (*probedFile, <-chan struct{}) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closing {
+		return nil, closedChannel
+	}
+	if file := t.claimLocked(info); file != nil {
+		t.attaching.Add(1)
+		return file, file.done
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		if file := t.probed[fileID{uint64(st.Dev), st.Ino}]; file != nil {
+			return nil, file.done
+		}
+	}
+	return nil, closedChannel
 }
 
 // fileID identifies a file whatever path leads to it.
@@ -196,6 +235,7 @@ type probedFile struct {
 	changed  syscall.Timespec
 	replaced bool
 	links    []link.Link
+	done     chan struct{} // closed once the probes are attached
 }
 
 // claim returns a new entry when the caller is the first to ask for the file,
@@ -203,14 +243,19 @@ type probedFile struct {
 // request twice. A file that was overwritten is a new one. Its old probes are
 // removed, because they are at offsets of the previous content.
 func (t *linuxTracer) claim(info os.FileInfo) *probedFile {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.claimLocked(info)
+}
+
+// claimLocked is claim with t.mu held.
+func (t *linuxTracer) claimLocked(info os.FileInfo) *probedFile {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return nil
 	}
 	id := fileID{uint64(st.Dev), st.Ino}
-	file := &probedFile{size: st.Size, changed: st.Ctim}
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	file := &probedFile{size: st.Size, changed: st.Ctim, done: make(chan struct{})}
 	if old := t.probed[id]; old != nil {
 		if old.size == file.size && old.changed == file.changed {
 			return nil
