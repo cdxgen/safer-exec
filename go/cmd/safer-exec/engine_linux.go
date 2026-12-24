@@ -186,7 +186,18 @@ func isUnshareFlagSupported(flag string) bool {
 
 // run forks the Go binary using the system 'unshare' to bypass Go's multi-threading EINVAL issues.
 // If user namespaces are unavailable it falls back to reduced isolation (seccomp + landlock only).
-func run(cfg config.ExecConfig) error {
+func run(cfg config.ExecConfig) (err error) {
+	life, err := newLifetime(cfg)
+	if err != nil {
+		return err
+	}
+	// Deferred first, so that it runs after the cleanup.
+	defer func() {
+		if stopped := life.err(); stopped != nil {
+			err = stopped
+		}
+		life.close()
+	}()
 	reg := registerRun(cfg)
 	defer reg.close()
 	if cfg.EnableAudit {
@@ -194,7 +205,7 @@ func run(cfg config.ExecConfig) error {
 		defer func() { emitDetections(reg.check()) }()
 	}
 	if cfg.EnableLearn {
-		return runLearn(cfg)
+		return runLearn(cfg, life)
 	}
 	if err := prepareLimits(cfg); err != nil {
 		return err
@@ -204,7 +215,7 @@ func run(cfg config.ExecConfig) error {
 	}
 	// Handle dry-run mode
 	if cfg.EnableDryRun {
-		return runDryRun(cfg)
+		return runDryRun(cfg, life)
 	}
 	// Take pre-execution snapshot for filesystem diffing
 	var beforeSnap fsdiff.Snapshot
@@ -314,7 +325,7 @@ func run(cfg config.ExecConfig) error {
 	}
 	// reduced runs the command in reduced isolation and reports its results.
 	reduced := func() error {
-		err := runReduced(cfg, cfgJSON, selfPath, proxy, httpTracer, followed, &httpEvents, &httpEventsDone, &stopPIDRefresh)
+		err := runReduced(cfg, life, cfgJSON, selfPath, proxy, httpTracer, followed, &httpEvents, &httpEventsDone, &stopPIDRefresh)
 		if err == nil || killedBySignal(err) {
 			emitDiff()
 		}
@@ -412,11 +423,19 @@ func run(cfg config.ExecConfig) error {
 	cgWatch, egress := attachDetections(cfg, cmd, proxy)
 	attachReportToInner(cmd)
 	startPipe.attach(cmd)
+	life.attach(cmd)
 
 	if cfg.WorkingDir != "" {
 		cmd.Dir = cfg.WorkingDir
 	}
 
+	if life.stopped() != 0 {
+		if httpTracer != nil {
+			httpTracer.Close()
+		}
+		egress.abandon()
+		return life.err()
+	}
 	if err := cmd.Start(); err != nil {
 		if cfg.EnableAudit && auditR != nil {
 			auditR.Close()
@@ -491,7 +510,7 @@ func run(cfg config.ExecConfig) error {
 				collectAuditLog(auditR)
 			}
 			code := exitCodeOf(exitErr.ProcessState)
-			if (code == 126 || code == 127) && !startPipe.started() {
+			if (code == 126 || code == 127) && !startPipe.started() && life.stopped() == 0 {
 				// unshare could not execute the engine (126) or did not find it (127).
 				// This can happen on systems where user+mount namespaces block exec
 				// (e.g. OrbStack VMs, certain container runtimes). Fall back to
@@ -517,8 +536,8 @@ func run(cfg config.ExecConfig) error {
 				emitDiff()
 			}
 			reportTrace()
-			if exitErr.ExitCode() == -1 {
-				infof("process killed by signal: %v", exitErr.ProcessState.String())
+			if life.stopped() == 0 {
+				noteSignalExit(code)
 			}
 			return err
 		}
@@ -882,8 +901,12 @@ func warnTraceGaps(tracer httptrace.Tracer, crypto bool, httpEvents []config.HTT
 }
 
 // runLearn executes the command in learning mode using strace to observe behavior.
-func runLearn(cfg config.ExecConfig) error {
+func runLearn(cfg config.ExecConfig, life *lifetime) error {
 	l := learner.New()
+	if life != nil {
+		l.Prepare = life.supervise
+		l.Stopped = func() bool { return life.stopped() != 0 }
+	}
 
 	proxy, err := startLearningProxy(cfg)
 	if err != nil {
@@ -933,6 +956,9 @@ func runLearn(cfg config.ExecConfig) error {
 		<-httpEntriesDone
 	}
 
+	if life.stopped() != 0 {
+		return life.err()
+	}
 	if err != nil {
 		return fmt.Errorf("learning mode: %w", err)
 	}
@@ -978,7 +1004,7 @@ func runLearn(cfg config.ExecConfig) error {
 // attempted file/network/exec operation is captured into the DRYRUN report —
 // Landlock denials are silent (plain EACCES), so without the tracer there is
 // nothing to observe.
-func runDryRun(cfg config.ExecConfig) error {
+func runDryRun(cfg config.ExecConfig, life *lifetime) error {
 	cfgJSON, err := json.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("marshaling config: %w", err)
@@ -1039,6 +1065,11 @@ func runDryRun(cfg config.ExecConfig) error {
 	// its messages take the legacy stderr form.
 	if stracePath == "" {
 		attachReportToInner(cmd)
+	}
+
+	life.supervise(cmd)
+	if life.stopped() != 0 {
+		return life.err()
 	}
 
 	if err := cmd.Start(); err == nil {
@@ -1245,7 +1276,7 @@ func deduplicateHTTPAccess(entries []config.HTTPAccessEntry) []config.HTTPAccess
 // runReduced executes the target command with reduced isolation when user namespaces
 // are unavailable. It spawns self with --init-reduced, which applies seccomp-bpf and
 // Landlock network confinement without any namespace or filesystem isolation.
-func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *egressProxy, httpTracer httptrace.Tracer, followed bool, httpEvents *[]config.HTTPAccessEntry, httpEventsDone *<-chan struct{}, stopPIDRefresh *chan struct{}) error {
+func runReduced(cfg config.ExecConfig, life *lifetime, cfgJSON []byte, selfPath string, proxy *egressProxy, httpTracer httptrace.Tracer, followed bool, httpEvents *[]config.HTTPAccessEntry, httpEventsDone *<-chan struct{}, stopPIDRefresh *chan struct{}) error {
 	// Filesystem diffing requires OverlayFS (mount namespace). Skip and warn.
 	if cfg.EnableDiff {
 		warnf("--diff requires mount namespace isolation; skipped in reduced isolation mode")
@@ -1283,7 +1314,14 @@ func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *e
 	} else {
 		envVar = fmt.Sprintf("SAFER_EXEC_CONFIG=%s", string(cfgJSON))
 	}
-	cmd := exec.Command(selfPath, "--init-reduced")
+	// The supervisor kills the command if the engine's process group is killed
+	// and the command has left it, as with newSession.
+	cmd := exec.Command(selfPath, spawnInitArg, selfPath, "--init-reduced")
+	// There is no PID namespace that would end with the supervisor, so with
+	// dieWithParent it has to outlive that kill to find the command's other
+	// processes. With a controlling terminal and without newSession it stays:
+	// the command would be in the background and stop when it reads.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: cfg.DieWithParent && (cfg.NewSession || !hasTerminal())}
 	cmd.Env = append(config.FilteredEnviron(), envVar)
 	if cfg.EnableAudit {
 		cmd.Env = append(cmd.Env, "SAFER_EXEC_AUDIT_FD=3")
@@ -1296,11 +1334,19 @@ func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *e
 	defer libPipe.finish()
 	cgWatch, egress := attachDetections(cfg, cmd, proxy)
 	attachReportToInner(cmd)
+	life.attach(cmd)
 
 	if cfg.WorkingDir != "" {
 		cmd.Dir = cfg.WorkingDir
 	}
 
+	if life.stopped() != 0 {
+		if httpTracer != nil {
+			httpTracer.Close()
+		}
+		egress.abandon()
+		return life.err()
+	}
 	if err := cmd.Start(); err != nil {
 		if auditR != nil {
 			auditR.Close()
@@ -1373,10 +1419,11 @@ func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *e
 			if auditR != nil {
 				collectAuditLog(auditR)
 			}
-			if exitErr.ExitCode() == -1 {
-				infof("process killed by signal: %v", exitErr.ProcessState.String())
+			code := exitCodeOf(exitErr.ProcessState)
+			if life.stopped() == 0 {
+				noteSignalExit(code)
 			}
-			return &ExitError{Code: exitCodeOf(exitErr.ProcessState)}
+			return &ExitError{Code: code}
 		}
 		return fmt.Errorf("reduced sandbox: %w", waitErr)
 	}
@@ -1784,9 +1831,9 @@ func runWithReaper(cfg config.ExecConfig) int {
 		if workingDir != "" {
 			syscall.Chdir(workingDir)
 		}
-		if cfg.DieWithParent {
-			syscall.Syscall6(uintptr(syscall.SYS_PRCTL), uintptr(syscall.PR_SET_PDEATHSIG), uintptr(syscall.SIGKILL), 0, 0, 0, 0)
-		}
+		// The reaper only ends early when it is killed, as at a timeout, and
+		// without a PID namespace the command would outlive it.
+		syscall.Syscall6(uintptr(syscall.SYS_PRCTL), uintptr(syscall.PR_SET_PDEATHSIG), uintptr(syscall.SIGKILL), 0, 0, 0, 0)
 		if cfg.NewSession {
 			syscall.RawSyscall(syscall.SYS_SETSID, 0, 0, 0)
 		}
@@ -4099,8 +4146,8 @@ func isMusl() bool {
 	return false
 }
 
-// monitorMaps periodically scans /proc/<pid>/maps for newly loaded libraries
-// under musl (which does not support LD_AUDIT). The function receives a channel
+// monitorMaps periodically scans /proc/<pid>/maps of a process and its
+// descendants for newly loaded libraries under musl (which does not support LD_AUDIT). The function receives a channel
 // to signal clean shutdown.
 func monitorMaps(parentPid int, stopChan chan struct{}) {
 	ticker := time.NewTicker(50 * time.Millisecond)
@@ -4108,11 +4155,13 @@ func monitorMaps(parentPid int, stopChan chan struct{}) {
 
 	seen := make(map[string]bool)
 	scan := func() {
-		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", parentPid))
-		if err != nil {
-			return
+		var lines []string
+		for pid := range httptrace.PidDescendants(uint32(parentPid)) {
+			data, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid))
+			if err == nil {
+				lines = append(lines, strings.Split(string(data), "\n")...)
+			}
 		}
-		lines := strings.Split(string(data), "\n")
 		for _, line := range lines {
 			line = strings.TrimSpace(line)
 			if line == "" {
