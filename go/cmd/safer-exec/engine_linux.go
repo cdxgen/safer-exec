@@ -4296,7 +4296,7 @@ func runDiagnostics() config.DiagnosticsResult {
 		}
 		// Verify if we have actually load privilege or if root/sudo is needed
 		if os.Getuid() != 0 {
-			detail += " - WARNING: running as non-root user (UID != 0). eBPF tracing requires sudo or CAP_BPF+CAP_PERFMON+CAP_SYS_RESOURCE capabilities."
+			detail += " - WARNING: running as non-root user (UID != 0). eBPF tracing requires sudo or CAP_BPF+CAP_PERFMON+CAP_SYS_ADMIN+CAP_SYS_RESOURCE capabilities."
 		}
 		result.Capabilities["ebpf"] = config.CapabilityInfo{Available: true, Detail: detail}
 	} else {

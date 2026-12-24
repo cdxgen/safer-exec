@@ -12,7 +12,7 @@
 //
 // Platform support:
 //   - Linux (amd64, arm64): full eBPF implementation; requires kernel >= 5.8,
-//     CAP_BPF + CAP_PERFMON in the init user namespace.
+//     CAP_BPF, CAP_PERFMON and CAP_SYS_ADMIN in the init user namespace.
 //   - All other platforms: no-op stub — New() returns ErrUnsupported.
 package httptrace
 

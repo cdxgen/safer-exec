@@ -357,7 +357,7 @@ if (result.auditLog) {
 | **Linux only**   | eBPF uprobes are a Linux kernel feature. macOS and other platforms gracefully skip this feature.                                              |
 | **Kernel ≥ 5.8** | BPF ring buffer (`BPF_MAP_TYPE_RINGBUF`) was introduced in 5.8.                                                                               |
 | **Architecture** | `amd64` and `arm64` only. Other architectures fall back gracefully.                                                                           |
-| **Privileges**   | `CAP_BPF` + `CAP_PERFMON` in the init user namespace, or `root`. On most systems this means running with `sudo`.                              |
+| **Privileges**   | `CAP_BPF`, `CAP_PERFMON` and `CAP_SYS_ADMIN` in the init user namespace, or `root`. On most systems this means running with `sudo`.                              |
 | **TLS library**  | OpenSSL / BoringSSL (`libssl.so`, or linked into the command), GnuTLS (`libgnutls.so`), or a Go binary with its symbol table.                   |
 | **HTTP version** | HTTP/1.x and HTTP/2.                                                                                                                          |
 
@@ -517,4 +517,5 @@ const result = await new SaferExec()
 | Empty `auditLog` despite HTTP activity        | The program contains a TLS library without symbols                   | The TLS version and suite are still reported with `--trace-crypto`; use `--proxy-egress` to record hosts  |
 | `pivot_root failed, falling back to chroot`   | `readPaths` includes `/` (entire root bind-mounted over tmpfs)       | Use specific paths via a policy preset instead of `readPaths: ["/"]`                                      |
 | `crypto-trace: ... without TLS details`       | The handshake was read through io_uring or another untraced call     | Add `--proxy-egress`, which reads the handshake itself                                                    |
-| Non-TLS crypto operations trace missing       | Target binary is statically linked without resolving openssl symbols | For static OpenSSL binaries, ensure symbols like `SHA256_Init` are exported or use dynamic libraries.     |
+| `http-trace: the kernel refused the probes`   | The engine lacks `CAP_SYS_ADMIN`                                     | Run with `sudo`, or grant it with the `setcap` command in the README                                      |
+| Crypto operations missing                     | The program contains its own crypto library                          | Only calls to the system's `libcrypto` are counted, with `--crypto-probe-mode=operations`                 |

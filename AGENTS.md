@@ -460,7 +460,10 @@ timeout, and root resolution of observed chains runs in that post-run step
 2. Attach it under `EnableCryptoTracing()` or `AttachStaticOpenSSL()`.
 3. Give a new event its own `kind` in `struct cipher_event` and handle it in `handleCipherEvent()`. Both ring buffers are small and shared: do not send an event per call of a function that programs call in a loop; count in a map instead.
 4. Return early from entry programs for untraced processes: the probes fire for every process on the host.
-5. Rebuild BPF objects: run `cd go/internal/httptrace/bpf && bash compile.sh` to compile BPF bytecode targeting multiple architectures inside Docker containers. Because the Docker mount points to the host directory, make sure you compile BPF changes locally without container virtualization directory translation issues, and stage the updated `.o` binary objects (`ssl_trace_linux_amd64.o` and `ssl_trace_linux_arm64.o`) into git.
+5. Use raw tracepoints, not `link.Tracepoint`: the latter needs tracefs, which most containers do not mount, and a program that bypasses libc, such as a Go binary, is then missed.
+6. Check the change with the kernels, privileges and programs that users have, not only as root on the newest kernel. Verifiers as old as 5.15's reject bounds that newer ones accept (see `cap_size`). Run `SAFER_EXEC_TEST_EBPF=1` with the capabilities CI sets with `setcap`, in a container without tracefs, and trace a Go, a Java and a GnuTLS client as well as an OpenSSL one: each reads its handshake differently.
+7. Never let a probe fail in silence. If a report can lack something, the engine has to warn about it.
+8. Rebuild BPF objects: run `cd go/internal/httptrace/bpf && bash compile.sh` to compile BPF bytecode targeting multiple architectures inside Docker containers. Because the Docker mount points to the host directory, make sure you compile BPF changes locally without container virtualization directory translation issues, and stage the updated `.o` binary objects (`ssl_trace_linux_amd64.o` and `ssl_trace_linux_arm64.o`) into git.
 
 ### Debugging Sandbox Issues
 

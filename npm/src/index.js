@@ -2006,7 +2006,7 @@ export class SaferExec extends EventEmitter {
    * encryption. Observed requests are emitted as "http-request" audit entries and
    * included in the learned policy when combined with enableLearn().
    *
-   * Requirements: Linux kernel >= 5.8, CAP_BPF + CAP_PERFMON (effectively root).
+   * Requirements: Linux kernel >= 5.8, CAP_BPF, CAP_PERFMON and CAP_SYS_ADMIN (effectively root).
    * Gracefully falls back with a warning on unsupported platforms/kernels.
    *
    * @returns {SaferExec} This instance for chaining
@@ -2031,7 +2031,7 @@ export class SaferExec extends EventEmitter {
    * Cipher info is attached to HTTP access entries and included in audit logs,
    * learned policies, and CBOM output.
    *
-   * Requirements: Linux kernel >= 5.8, CAP_BPF + CAP_PERFMON.
+   * Requirements: Linux kernel >= 5.8, CAP_BPF, CAP_PERFMON and CAP_SYS_ADMIN.
    *
    * @returns {SaferExec} This instance for chaining
    */

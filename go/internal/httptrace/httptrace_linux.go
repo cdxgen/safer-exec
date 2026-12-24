@@ -117,6 +117,7 @@ type linuxTracer struct {
 	readDone  chan struct{} // closed when readLoop has returned
 	done      chan struct{} // closed to abandon a drain nobody is reading
 	closeOnce sync.Once
+	denied    sync.Once // warns that uprobes are not permitted
 
 	// h2 is used by readLoop alone.
 	h2 map[connKey]*HTTP2Decoder
@@ -163,7 +164,8 @@ func newLinuxTracer() *linuxTracer {
 //
 // Returns ErrUnsupported when:
 //   - the kernel does not support BPF ring buffers (< 5.8)
-//   - the process lacks CAP_BPF + CAP_PERFMON
+//   - the process lacks CAP_BPF or CAP_PERFMON (uprobes also need
+//     CAP_SYS_ADMIN; without it a warning is printed)
 func New() (Tracer, error) {
 	// Remove memlock limit for BPF map creation
 	if err := rlimit.RemoveMemlock(); err != nil {
@@ -268,6 +270,12 @@ func (t *linuxTracer) attach(ex *link.Executable, path string, p probe) bool {
 	}
 	l, err := uprobe(p.symbol, prog, nil)
 	if err != nil {
+		// Any other error means that the file lacks the function.
+		if errors.Is(err, os.ErrPermission) {
+			t.denied.Do(func() {
+				fmt.Fprintln(os.Stderr, "safer-exec: warning: http-trace: the kernel refused the probes on TLS libraries, which need CAP_SYS_ADMIN; HTTPS requests will not be recorded")
+			})
+		}
 		return false
 	}
 	fmt.Fprintf(os.Stderr, "safer-exec: httptrace: attached to %s symbol %s (return=%v)\n", path, p.symbol, p.ret)
