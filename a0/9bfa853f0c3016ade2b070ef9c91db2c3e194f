@@ -1,0 +1,31 @@
+go/internal/httptrace/cipher.go
+  s_9788a004718a02::t_07e47b2a683889 2,8-9,12-14,20,26-36,40-49,51-52,278-280,282-283,288,290-306,308-505
+go/internal/httptrace/cipher_fallback_test.go
+  s_9788a004718a02::t_3e01697c2d183f 3
+go/internal/httptrace/cipher_test.go
+  s_9788a004718a02::t_9595364feedefa 4-5,8-9,95,117-118,243,256,287,291-293,304-309,348,512-640
+go/internal/httptrace/testdata/openssl_suites.txt
+  s_9788a004718a02::t_46cc7bb32c5358 1-198
+go/internal/tlsobserve/names.go
+  s_9788a004718a02::t_7c9577db14a19d 181-198,200-202,204-206,208-212,214,216-239,242-301,303,305-345,348-361,364-369,371-374,396,398,400-402,404-406,412,421,439,445-462
+go/internal/tlsobserve/serverhello_test.go
+  s_9788a004718a02::t_b26292bb1247dc 1-94
+go/internal/tlsobserve/tlsobserve.go
+  s_9788a004718a02::t_c1c50f93e9bf4b 645-677,691-708
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a09bfa853f0c3016ade2b070ef9c91db2c3e194f",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
