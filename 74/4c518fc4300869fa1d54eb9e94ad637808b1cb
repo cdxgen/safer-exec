@@ -1,0 +1,31 @@
+AGENTS.md
+  s_9788a004718a02::t_a4bc0531029c08 47
+README.md
+  s_9788a004718a02::t_6901b78eaec4c4 391,488
+docs/platform-macos.md
+  s_9788a004718a02::t_85ee12d9bf5256 60-67
+go/cmd/safer-exec/engine_darwin.go
+  s_9788a004718a02::t_927894f21b2561 53-55,69,74,212-217,219,221-226,228-232,235-238,249,361,424-431,470-472,483,520-522,525-528,531,540-542
+go/cmd/safer-exec/main.go
+  s_9788a004718a02::t_99d98304effa1a 67-73
+go/cmd/safer-exec/supervise_darwin.go
+  s_9788a004718a02::t_9cd07d7dd82b47 1-222
+go/cmd/safer-exec/supervise_darwin_test.go
+  s_9788a004718a02::t_c9344ed4fee3fd 1-451
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "744c518fc4300869fa1d54eb9e94ad637808b1cb",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
