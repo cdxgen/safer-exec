@@ -116,6 +116,7 @@ Options:
   --block-fork               Prevent the command from forking new processes
   --block-interpreters       Deny Apple-signed scripting engines / sampling tools that can load in-memory shellcode (macOS)
   --deny-persistence-writes  Deny writes to LaunchAgents, plugin loaders, /usr/local/bin and other persistence locations
+  --no-default-tmp           No default access to /tmp and $TMPDIR; the command gets a private TMPDIR (macOS), OpenBSD: /tmp is not unveiled
   --allow-writable-dylib-load Permit loading .dylib from writable/temp dirs under --block-interpreters (macOS)
   --allow-security-services Permit mach-lookup to securityd + the user database (macOS; widens the sandbox to reach the keychain — .NET needs it, TLS validation does not)
   --block-jit                Block W^X / JIT syscalls (mprotect PROT_EXEC, memfd_create, MAP_JIT); breaks V8/JVM (Linux)
@@ -343,6 +344,9 @@ function parseCliArgs() {
         type: 'boolean',
       },
       'block-interpreters': {
+        type: 'boolean',
+      },
+      'no-default-tmp': {
         type: 'boolean',
       },
       'deny-persistence-writes': {
@@ -655,6 +659,9 @@ function buildExec(values, cmd, args) {
   }
   if (values['block-interpreters']) {
     exec.blockInterpreters();
+  }
+  if (values['no-default-tmp']) {
+    exec.noDefaultTmp();
   }
   if (values['deny-persistence-writes']) {
     exec.denyPersistenceWrites();

@@ -127,7 +127,8 @@ func run(cfg config.ExecConfig) error {
 	// one, so the write paths come last.
 	// The first unveil already hides other paths from the engine, so whether
 	// a system path exists is found out before it.
-	system := slices.DeleteFunc(slices.Clone(systemReadPaths), func(path string) bool {
+	systemRead, systemWrite := systemGrants(cfg)
+	system := slices.DeleteFunc(slices.Clone(systemRead), func(path string) bool {
 		_, err := os.Stat(path)
 		return err != nil
 	})
@@ -137,7 +138,7 @@ func run(cfg config.ExecConfig) error {
 	for _, path := range readPaths {
 		unveil(path, "rx")
 	}
-	for _, path := range slices.Concat(systemWritePaths, writePaths) {
+	for _, path := range slices.Concat(systemWrite, writePaths) {
 		unveil(path, "rwcx")
 	}
 	if err := unix.UnveilBlock(); err != nil {
@@ -293,7 +294,7 @@ func unenforced(cfg config.ExecConfig, read, write []string) []string {
 	add(cfg.StrictFIPS, "strictFIPS (OpenBSD has no FIPS mode)")
 	add(len(cfg.LockFiles) > 0, "lockFiles (no lock is taken)")
 
-	// /tmp is the host's and writable in every run.
+	// /tmp is the host's, and writable in a run without noDefaultTmp.
 	add(cfg.PrivateTmp, "privateTmp (/tmp is shared with the host)")
 	home, _ := os.UserHomeDir()
 	if home != "" {

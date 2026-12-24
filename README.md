@@ -404,6 +404,7 @@ Every configuration method returns `this` for chaining. The `.run()` method retu
 | `blockFork`              | `boolean`  | `false`         | Prevent forking new processes                                                                                                                                                                                                                                                 |
 | `blockInterpreters`      | `boolean`  | `false`         | Deny Apple-signed scripting engines / sampling tools that can load in-memory shellcode or unsigned dylibs (macOS only)                                                                                                                                                        |
 | `denyPersistenceWrites`  | `boolean`  | `false`         | Deny writes to LaunchAgents, plugin loaders, `/usr/local/bin`, preference stores and other persistence locations (enforced on macOS)                                                                                                                                          |
+| `noDefaultTmp`           | `boolean`  | `false`         | No default access to the temporary directories (macOS and OpenBSD). See [temporary directories](#temporary-directories).                                                                                                      |
 | `allowWritableDylibLoad` | `boolean`  | `false`         | Permit loading `.dylib` from writable/temp dirs under `blockInterpreters` — for native-addon builds (macOS only)                                                                                                                                                              |
 | `allowSecurityServices`  | `boolean`  | `false`         | Permit `mach-lookup` to securityd and the user database (macOS only). Widens the sandbox to reach the keychain — TLS validation does **not** need it; .NET does                                                                                                               |
 | `blockJIT`               | `boolean`  | `false`         | Block W^X / JIT syscalls (mprotect PROT_EXEC, mmap W+X, memfd_create). Breaks V8/JVM/LuaJIT; opt-in (Linux only)                                                                                                                                                              |
@@ -463,6 +464,7 @@ All methods return `this` for chaining except `.run()`, `.runPipe()` and the rea
 | `.blockFork()`                      | Prevent the command from forking new processes                                                                                                                                                                            |
 | `.blockInterpreters()`              | Deny Apple-signed scripting engines / sampling tools that can load in-memory shellcode or unsigned dylibs (macOS)                                                                                                         |
 | `.denyPersistenceWrites()`          | Deny writes to LaunchAgents, plugin loaders, `/usr/local/bin` and other persistence locations (enforced on macOS)                                                                                                         |
+| `.noDefaultTmp()`                   | No default read or write access to the temporary directories (macOS, OpenBSD). See [temporary directories](#temporary-directories). |
 | `.allowWritableDylibLoad()`         | Permit loading `.dylib` from writable/temp dirs under `.blockInterpreters()` — for native-addon builds (macOS)                                                                                                            |
 | `.allowSecurityServices()`          | Permit `mach-lookup` to securityd + the user database (macOS). Only for runtimes that need it (.NET); cert validation goes through trustd, always allowed                                                                 |
 | `.blockJIT()`                       | Block W^X / JIT syscalls (mprotect PROT_EXEC, mmap W+X, memfd_create). Breaks V8/JVM/LuaJIT; opt-in (Linux)                                                                                                               |
@@ -618,6 +620,18 @@ Use `.runPipe()` for a program that answers while it runs: it passes the output 
 With `'inherit'` the command gets the descriptor itself. If that is a terminal, the command can read from it, write to it and change its settings, whatever its output streams are redirected to; if it is a file, the command can read it although no read path covers it. Do not read `process.stdin` in the calling process before the run, or the command misses what Node.js has already buffered.
 
 The config then reaches the engine on a descriptor of its own, so none of the command's input passes through the engine or its report channel. An engine older than this option would read the input as its config, so the wrapper asks the engine first (`safer-exec-rt --features`) and refuses the run when it cannot do it. Standard input is not a policy setting and cannot be turned on by a policy file. On Windows the engine hands the stream to the MXC executor; whether the container receives it has not been tested.
+
+### Temporary directories
+
+On macOS and OpenBSD every run can read and write the host's `/tmp` without asking. A project below `/tmp` that you pass as a read path only is therefore writable all the same. `.noDefaultTmp()` (`--no-default-tmp`, `"noDefaultTmp": true` in a policy file) drops that grant:
+
+```bash
+safer-exec --no-default-tmp --read-path=/tmp/checkout -- ./analyze /tmp/checkout
+```
+
+On macOS the command then gets `TMPDIR` pointing to a new directory of its own, which only this run is granted and which is removed when the run ends, after a timeout or a signal too. A `TMPDIR` that you set with `env` and that lies in a write path stays. A program that ignores `TMPDIR` has nowhere temporary to write: Java takes `java.io.tmpdir` from elsewhere, so pass `-Djava.io.tmpdir="$TMPDIR"`, and write paths you list yourself keep working. Reading under `/private/var`, where macOS keeps per-user temporary files, is part of the system read paths and stays. OpenBSD creates no directory, so set `TMPDIR` to a write path there.
+
+Linux has no default grant: the command sees the temporary directories only through your read and write paths, and `privateTmp` gives it fresh ones. Windows containers get a temporary directory of their own. The option changes nothing on either.
 
 ### Filesystem visibility
 

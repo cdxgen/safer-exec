@@ -252,6 +252,7 @@ export class SaferExec extends EventEmitter {
    * @param {number[]} [options.allowPorts] - TCP ports to allow (default: [80, 443])
    * @param {boolean} [options.enableDiff] - Enable filesystem mutation diffing
    * @param {boolean} [options.enableLearn] - Enable behavioral auto-profiling (learning mode)
+   * @param {boolean} [options.noDefaultTmp] - No default access to the temporary directories (see {@link noDefaultTmp})
    * @param {'ignore'|'inherit'|'pipe'} [options.stdin='ignore'] - What the command reads (see {@link stdin})
    * @param {boolean} [options.resolveSymlinks] - Resolve target command symlink in PATH
    * @param {string[]} [options.allowEnvs] - Host environment variables allowed to pass through
@@ -369,6 +370,7 @@ export class SaferExec extends EventEmitter {
 
     /** @type {boolean} Deny writes to auto-execution / persistence locations */
     this._denyPersistenceWrites = options.denyPersistenceWrites || false;
+    this._noDefaultTmp = options.noDefaultTmp || false;
 
     /** @type {boolean} Permit loading .dylib from writable/temp dirs under blockInterpreters (macOS) */
     this._allowWritableDylibLoad = options.allowWritableDylibLoad || false;
@@ -587,6 +589,9 @@ export class SaferExec extends EventEmitter {
     if (policy.denyPersistenceWrites) {
       this._denyPersistenceWrites = true;
     }
+    if (policy.noDefaultTmp) {
+      this._noDefaultTmp = true;
+    }
     if (policy.blockInterpreters) {
       this._blockInterpreters = true;
     }
@@ -785,6 +790,9 @@ export class SaferExec extends EventEmitter {
     }
     if (raw.denyPersistenceWrites) {
       this.denyPersistenceWrites();
+    }
+    if (raw.noDefaultTmp) {
+      this.noDefaultTmp();
     }
     if (raw.allowWritableDylibLoad) {
       this.allowWritableDylibLoad();
@@ -1444,6 +1452,22 @@ export class SaferExec extends EventEmitter {
    */
   blockInterpreters() {
     this._blockInterpreters = true;
+    return this;
+  }
+
+  /**
+   * Drops the read and write access that every run has to the temporary
+   * directories on macOS (`/tmp`, and what the profile names for `$TMPDIR`) and OpenBSD
+   * (`/tmp`), so that a project below `/tmp` which is only a read path stays
+   * read-only. On macOS the command gets a private `TMPDIR` that is removed
+   * after the run, unless `env('TMPDIR', ...)` names a directory in a write
+   * path. Linux and Windows have no default grant, and nothing changes there.
+   *
+   * @param {boolean} [enable=true] - Pass false to keep the default grant
+   * @returns {SaferExec} This instance for chaining
+   */
+  noDefaultTmp(enable = true) {
+    this._noDefaultTmp = enable;
     return this;
   }
 
@@ -2204,6 +2228,7 @@ export class SaferExec extends EventEmitter {
       cwd: process.cwd(),
       home: process.env.HOME || '',
       tmpDir: process.env.TMPDIR || '/tmp',
+      noDefaultTmp: this._noDefaultTmp,
       uid: typeof process.getuid === 'function' ? process.getuid() : -1,
       systemRoot: process.env.SystemRoot || process.env.SYSTEMROOT || '',
       allowHidden: this._allowHidden,
@@ -2638,6 +2663,7 @@ export class SaferExec extends EventEmitter {
       allowEnvs: this._allowEnvs,
       blockInterpreters: this._blockInterpreters,
       denyPersistenceWrites: this._denyPersistenceWrites,
+      noDefaultTmp: this._noDefaultTmp,
       allowWritableDylibLoad: this._allowWritableDylibLoad,
       allowSecurityServices: this._allowSecurityServices,
       blockJIT: this._blockJIT,

@@ -140,6 +140,21 @@ func run(cfg config.ExecConfig) error {
 		}
 	}
 
+	// The profile may grant one directory more than the config: the private
+	// TMPDIR, which is no part of the diff or of a learned policy.
+	granted := cfg
+	if cfg.NoDefaultTmp {
+		dir, err := privateTmpDir(&cfg)
+		if err != nil {
+			return fmt.Errorf("noDefaultTmp: %w", err)
+		}
+		if dir != "" {
+			defer os.RemoveAll(dir)
+			granted = cfg
+			granted.WritePaths = append(slices.Clone(cfg.WritePaths), dir)
+		}
+	}
+
 	// Set environment securely using filtered environment (includes any proxy
 	// variables injected above)
 	env := config.BuildEnv(cfg.Env)
@@ -169,7 +184,7 @@ func run(cfg config.ExecConfig) error {
 	}
 
 	// Build the Seatbelt profile (after potentially adding the dylib path to ReadPaths)
-	profile := buildSeatbeltProfile(cfg, proxyPort)
+	profile := buildSeatbeltProfile(granted, proxyPort)
 
 	// Write profile to a temporary file
 	tmpFile, err := os.CreateTemp("", "safer-exec-profile-*.sb")
@@ -435,6 +450,34 @@ func runValidateProfile(cfg config.ExecConfig) error {
 		return fmt.Errorf("seatbelt profile validation failed: %s", stderrStr)
 	}
 	return nil
+}
+
+// privateTmpDir points the command's TMPDIR into a granted directory. A
+// TMPDIR that the caller set inside a write path stays, and the result is
+// empty. Otherwise it is a new directory of the run's own, which the caller of
+// this function grants and removes.
+func privateTmpDir(cfg *config.ExecConfig) (string, error) {
+	if own := cfg.Env["TMPDIR"]; own != "" {
+		writable := make([]string, 0, len(cfg.WritePaths))
+		for _, p := range cfg.WritePaths {
+			writable = append(writable, resolvePath(p))
+		}
+		if withinAny(resolvePath(own), writable) {
+			return "", nil
+		}
+	}
+	dir, err := os.MkdirTemp("", "safer-exec-tmp-*")
+	if err != nil {
+		return "", err
+	}
+	dir = resolvePath(dir)
+	env := maps.Clone(cfg.Env)
+	if env == nil {
+		env = map[string]string{}
+	}
+	env["TMPDIR"] = dir
+	cfg.Env = env
+	return dir, nil
 }
 
 // runLearn runs the command in learning mode with Seatbelt trace rules.
@@ -1367,6 +1410,9 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 
 	// Always allow read/write to temp directories
 	tempDirs := []string{"/private/tmp", "/tmp", os.TempDir()}
+	if cfg.NoDefaultTmp {
+		tempDirs = nil
+	}
 	for _, p := range tempDirs {
 		if p != "" {
 			sb.WriteString(fmt.Sprintf("(allow file-read* (subpath %q))\n", p))

@@ -35,7 +35,7 @@ The package-tool policies keep the caller's registry variables and configuration
 
 ## Policy files
 
-A policy file is JSON with the same fields the fluent API accepts. `extends` names a built-in policy as the base; your fields are merged over it with set-union for lists, object merge for environment variables, and positive-boolean OR for flags, so an explicit user choice wins over the preset. Paths expand `~`, `$HOME`, `$PWD`, `$CWD`, `$TMPDIR` and `$TEMP` before use.
+A policy file is JSON with the same fields the fluent API accepts. `extends` names a built-in policy as the base; your fields are merged over it with set-union for lists, object merge for environment variables, and positive-boolean OR for flags, so an explicit user choice wins over the preset. A flag such as `noDefaultTmp` (no default access to `/tmp` on macOS and OpenBSD) is therefore on when either the file or the preset sets it. Paths expand `~`, `$HOME`, `$PWD`, `$CWD`, `$TMPDIR` and `$TEMP` before use.
 
 ```json
 {

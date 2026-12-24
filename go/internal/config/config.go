@@ -369,6 +369,12 @@ type ExecConfig struct {
 	// flag is informational there.
 	DenyPersistenceWrites bool `json:"denyPersistenceWrites,omitempty"`
 
+	// NoDefaultTmp drops the read and write grant that every run has for the
+	// temporary directories on macOS and OpenBSD. On macOS the command gets a
+	// private TMPDIR instead, unless its TMPDIR lies in a write path. Linux
+	// and Windows have no such grant.
+	NoDefaultTmp bool `json:"noDefaultTmp,omitempty"`
+
 	// AllowWritableDylibLoad, when true, disables the (otherwise default
 	// under BlockInterpreters) deny on reading .dylib files from writable or
 	// temporary directories. Enable it for native-addon builds that compile
@@ -923,6 +929,7 @@ type PolicyFile struct {
 	// Hardening controls (mirror of the ExecConfig fields)
 	BlockInterpreters      bool `json:"blockInterpreters,omitempty"`
 	DenyPersistenceWrites  bool `json:"denyPersistenceWrites,omitempty"`
+	NoDefaultTmp           bool `json:"noDefaultTmp,omitempty"`
 	AllowWritableDylibLoad bool `json:"allowWritableDylibLoad,omitempty"`
 	AllowSecurityServices  bool `json:"allowSecurityServices,omitempty"`
 	BlockJIT               bool `json:"blockJIT,omitempty"`

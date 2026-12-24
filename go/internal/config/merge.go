@@ -130,6 +130,7 @@ func MergePolicies(base, observed *PolicyFile) *PolicyFile {
 	// holds when both layers permit it.
 	merged.BlockInterpreters = base.BlockInterpreters || observed.BlockInterpreters
 	merged.DenyPersistenceWrites = base.DenyPersistenceWrites || observed.DenyPersistenceWrites
+	merged.NoDefaultTmp = base.NoDefaultTmp || observed.NoDefaultTmp
 	merged.BlockJIT = base.BlockJIT || observed.BlockJIT
 	merged.AllowWritableDylibLoad = base.AllowWritableDylibLoad && observed.AllowWritableDylibLoad
 	// AllowSecurityServices exposes securityd/opendirectoryd, so it is a
@@ -211,6 +212,9 @@ func OverlayExecConfigToPolicy(cfg ExecConfig, policy *PolicyFile) *PolicyFile {
 	}
 	if cfg.DenyPersistenceWrites {
 		policy.DenyPersistenceWrites = true
+	}
+	if cfg.NoDefaultTmp {
+		policy.NoDefaultTmp = true
 	}
 	if cfg.BlockJIT {
 		policy.BlockJIT = true

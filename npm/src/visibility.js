@@ -383,12 +383,15 @@ function darwinView(input, fs) {
     return view;
   }
 
-  const tempDirs = ['/private/tmp', '/tmp', input.tmpDir];
+  const allTempDirs = ['/private/tmp', '/tmp', input.tmpDir];
+  // noDefaultTmp drops their grant. The private TMPDIR of such a run is not
+  // part of the view, since its name is not known here.
+  const tempDirs = input.noDefaultTmp ? [] : allTempDirs;
   const follow = linkFollower(fs, input, {
     platform,
     links: DARWIN_SYSTEM_LINKS,
     readable: DARWIN_SYSTEM_READ_PATHS,
-    writable: ['/private/tmp'],
+    writable: input.noDefaultTmp ? [] : ['/private/tmp'],
   });
   // The profile holds each grant as given and, where it is followed, resolved.
   const grantRoots = (grants, options) => uniq(grants.map(norm).flatMap((p) => (p ? [p, follow(p, options)] : [])));
@@ -429,7 +432,7 @@ function darwinView(input, fs) {
   if (input.blockInterpreters) {
     denies.push(...DARWIN_INTERPRETER_READ_DENIES);
     if (!input.allowWritableDylibLoad) {
-      const trees = [...tempDirs, ...writeGrants].map(norm).filter(Boolean);
+      const trees = [...allTempDirs, ...writeGrants].map(norm).filter(Boolean);
       view.deniedDylibTrees = uniq(trees.flatMap((t) => [t, norm(tryRealpath(fs, t))]));
     }
   }
