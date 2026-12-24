@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -307,5 +308,26 @@ func TestSubmountEnforce(t *testing.T) {
 		if readOnly(filepath.Join(dir, "work")) {
 			t.Error("the write path is read-only")
 		}
+	}
+}
+
+// TestProcIsMounted checks that the sandbox has a /proc with its own processes.
+func TestProcIsMounted(t *testing.T) {
+	stdout, stderr, err := runSandbox(t, config.ExecConfig{
+		Cmd: "/bin/sh", Args: []string{"-c", "readlink /proc/self && ls -d /proc/[0-9]* | wc -l"},
+		ReadPaths: append(baseReadPaths(), "/proc"),
+	})
+	if strings.Contains(stderr, "reduced isolation") {
+		t.Skip("needs a mount namespace")
+	}
+	if strings.Contains(stderr, "/proc is empty") {
+		t.Skip("the kernel refuses to mount /proc here, as in a container that hides parts of it")
+	}
+	lines := strings.Fields(stdout)
+	if err != nil || len(lines) != 2 {
+		t.Fatalf("%v, %q", err, stdout)
+	}
+	if n, _ := strconv.Atoi(lines[1]); n < 1 || n > 5 {
+		t.Errorf("%d processes are visible", n)
 	}
 }

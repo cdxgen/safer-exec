@@ -2793,6 +2793,18 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 
 	_ = os.Chdir("/")
 
+	// Mount a fresh proc filesystem that shows only the processes of the
+	// sandbox. In a user namespace many kernels allow this only while another
+	// proc mount is visible, so it has to come before the old root goes away.
+	_ = syscall.Unmount("/proc", syscall.MNT_DETACH)
+	_ = os.MkdirAll("/proc", 0o555)
+	const procFlags = syscall.MS_NOSUID | syscall.MS_NOEXEC | syscall.MS_NODEV
+	if err := syscall.Mount("proc", "/proc", "proc", procFlags, "hidepid=2,subset=pid"); err != nil {
+		if err = syscall.Mount("proc", "/proc", "proc", procFlags, ""); err != nil {
+			warnf("/proc is empty in the sandbox, because it could not be mounted: %v", err)
+		}
+	}
+
 	// Make old root private to break mount propagation before unmounting.
 	syscall.Mount("", "/.oldroot", "", syscall.MS_PRIVATE|syscall.MS_REC, "")
 	_ = syscall.Unmount("/.oldroot", syscall.MNT_DETACH)
@@ -2816,17 +2828,6 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 			_ = syscall.Unmount(home, syscall.MNT_DETACH)
 			_ = syscall.Mount("tmpfs", home, "tmpfs", syscall.MS_NODEV|syscall.MS_NOEXEC|syscall.MS_NOSUID, "size=16m")
 		}
-	}
-
-	// Mount a fresh proc filesystem with hidepid=2 to prevent
-	// leaking host process information through /proc.
-	// subset=pid restricts the view to PID-related entries only.
-	if _, err := os.Stat("/proc"); err == nil {
-		_ = syscall.Unmount("/proc", syscall.MNT_DETACH)
-	}
-	_ = os.MkdirAll("/proc", 0o555)
-	if err := syscall.Mount("proc", "/proc", "proc", syscall.MS_NOSUID|syscall.MS_NOEXEC|syscall.MS_NODEV, "hidepid=2,subset=pid"); err != nil {
-		_ = syscall.Mount("proc", "/proc", "proc", syscall.MS_NOSUID|syscall.MS_NOEXEC|syscall.MS_NODEV, "")
 	}
 
 	// Harden /proc: cover dangerous writable entries with read-only bind mounts.
