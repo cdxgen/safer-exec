@@ -23,7 +23,7 @@ The Go engine binary is named **`safer-exec-rt`** (runtime). The name `safer-exe
 
 **Windows**: Probes the host (`wxc-exec --probe`) → starts the egress proxy if needed → translates the config into an MXC 1.0.0 request (`internal/mxc`) → starts an ETW session for `traceLibraries` (`internal/dlltrace`) → starts `wxc-exec.exe` suspended inside a job object carrying the resource limits (`internal/winjob`) → resumes it → filters MXC's stderr protocol → emits audit/learn/dry-run/diff, `lib-load` and crypto output (DLLs from ETW, TLS parameters from the proxy)
 
-**Linux**: Forks self with `--init` → unshares namespaces → sets MS_SLAVE on root → mounts tmpfs → creates cgroup v2 → bind-mounts paths (fd-based with TOCTTOU check) → enforces submount read-only flags → double pivot_root → sets up /proc (hidepid=2 + dangerous entry hardening) → sets up minimal /dev → applies Landlock network rules → applies Landlock filesystem rules → applies seccomp-bpf (base + stackable filters) → acquires file locks → seals the report channel and audit pipe in the reaper → forks PID 1 reaper → child closes leaked fds → child sets PR_SET_PDEATHSIG / setsid → child execves target
+**Linux**: Moves to a delegated systemd scope if a limit needs one (`cgroup_linux.go`) → runs itself through `unshare` with `--spawn-init`, which starts `--init` as PID 1 of a new PID namespace and passes on its exit code (`pidns_linux.go`) → sets MS_SLAVE on root → mounts tmpfs → creates cgroup v2 → bind-mounts paths (fd-based with TOCTTOU check) → enforces submount read-only flags → double pivot_root → sets up /proc (hidepid=2 + dangerous entry hardening) → sets up minimal /dev → applies Landlock network rules → applies Landlock filesystem rules → applies seccomp-bpf (base + stackable filters) → acquires file locks → seals the report channel and audit pipe in the reaper → forks PID 1 reaper → child closes leaked fds → child sets PR_SET_PDEATHSIG / setsid → child execves target
 
 ---
 
@@ -42,10 +42,21 @@ go/                           — Go engine (platform-specific sandboxing)
     detect_linux.go           — Linux detection wiring: cgroup CPU/IO sampler and the seccomp user-notification
                                 egress watch (UDP / direct TCP outside the proxy; always continues the call)
     crypto_report.go, cbom.go — Crypto results, crypto audit entries and the CycloneDX CBOM (all platforms)
+    exechold_linux.go         (Linux) holds execve of traced programs until their TLS probes are attached
+    links.go                  — Links in path grants, shared by macOS, Linux and OpenBSD (linkFollower)
     engine_darwin.go          — macOS: Seatbelt + RLIMIT engine
+    supervise_darwin.go       — macOS: timeout, signals and killing the command's process tree
     engine_linux.go           — Linux: namespaces + seccomp + Landlock (net + fs) + cgroup
+    cgroup_linux.go           (Linux) delegated systemd scope for resource limits, report of limits that were hit
+    pidns_linux.go            (Linux) --spawn-init, the supervisor of the command (PID namespace, exit code, killing descendants)
+    lifetime_linux.go         (Linux) dieWithParent: stops a run on signals and when the engine or its parent dies
     engine_openbsd.go         — OpenBSD: unveil(2) + pledge(2) engine
+    supervise_openbsd.go      — OpenBSD: timeout, dieWithParent and stream relay in a parent process
     engine_windows.go         — Windows: MXC ProcessContainer (wxc-exec.exe) + job objects
+    allowexec_unix.go         — allowExec: names, paths and #! interpreters to program files (Linux, macOS);
+                                allowexec_linux.go holds the Landlock ruleset, allowexec_darwin.go the
+                                macOS program directories
+    blockexec_linux.go        — blockExec names: noexec mounts over the blocked programs
     nnp_nonlinux.go           — no-op no_new_privs stub for non-Linux builds
     engine_linux_amd64.go     — x86_64 syscall numbers
     engine_linux_arm64.go     — arm64 syscall numbers
@@ -268,7 +279,7 @@ The following features were added as hardening measures. Some are now enabled by
 | Cross-ns FD Binding  | `bindFds`              | Bind-mount pre-opened file descriptors into the sandbox. Enables privileged parent → sandbox FD handoff.                      |
 | Exclusive File Locks | `lockFiles` (enhanced) | LockFileSpec now supports `exclusive: true` for `LOCK_EX` semantics. `lockFilesExclusive()` convenience method added.         |
 | setUpDev             | `setUpDev`             | Minimal `/dev` setup inside sandbox (null, zero, random, urandom, tty). Enabled by default.                                   |
-| dieWithParent        | `dieWithParent`        | Kill sandboxed process when parent exits (PR_SET_PDEATHSIG). Enabled by default.                                              |
+| dieWithParent        | `dieWithParent`        | Stop the sandbox when the engine or its parent ends. Enabled by default.                                              |
 | newSession           | `newSession`           | Disconnect from controlling terminal (setsid). Enabled by default.                                                            |
 | bindUseFd            | `bindUseFd`            | FD-based bind mounts with TOCTTOU safety checks. Opt-in.                                                                      |
 
@@ -374,6 +385,7 @@ If nothing is found, `run()` fails with an error naming the missing package.
 - Integration and security tests live in `tests/`
 - Go tests live alongside engine files (`engine_*_test.go`)
 - Tests should verify actual sandbox behavior, not just config serialization
+- Limit tests skip themselves where no cgroup with the controllers is available. `SAFER_EXEC_TEST_LIMITS=1` makes them fail instead; it needs a systemd user manager (`loginctl enable-linger`)
 - Exhaustion tests should use `.timeout()` to prevent hanging
 - **NEVER use `sudo` to run tests or execute command verification.** If a test requires special capabilities, configure appropriate setcap or file permissions instead of using superuser privileges.
 
@@ -457,13 +469,27 @@ timeout, and root resolution of observed chains runs in that post-run step
 1. Modify/add probes in `go/internal/httptrace/bpf/ssl_trace.c`. When capturing parameters, avoid reading registers directly in exit `uretprobe` return handlers (which is blocked by the verifier on stripped/older runner kernels). Instead, implement a dual hook:
    - Save function parameters in a BPF hash map keyed by `tgid_tid` (`bpf_get_current_pid_tgid()`) during the entry `uprobe`.
    - Retrieve the arguments from the map and read the return value (`PT_REGS_RC(ctx)`) during the exit `uretprobe`.
-2. Attach it under `EnableCryptoTracing()` or `AttachStaticOpenSSL()`.
+   - Add the stack pointer to the key when calls can be nested in a thread, as the writes of TLS inside TLS are (`write_enter`).
+   - Record what a call did, not that it was made: a write on a non-blocking connection is repeated until it succeeds. Never put a `uretprobe` on a Go function, as it breaks Go's movable stacks.
+2. Add it to the probe lists in `httptrace_linux.go`: `attachLibraryProbes()` and `EnableCryptoTracing()` attach them to the libraries, and `attachProgram()` to a program that contains its TLS library. The programs that the command starts are found by `followExecs()`; what it does has to be quick, because the program is already running.
 3. Give a new event its own `kind` in `struct cipher_event` and handle it in `handleCipherEvent()`. Both ring buffers are small and shared: do not send an event per call of a function that programs call in a loop; count in a map instead.
 4. Return early from entry programs for untraced processes: the probes fire for every process on the host.
 5. Use raw tracepoints, not `link.Tracepoint`: the latter needs tracefs, which most containers do not mount, and a program that bypasses libc, such as a Go binary, is then missed.
-6. Check the change with the kernels, privileges and programs that users have, not only as root on the newest kernel. Verifiers as old as 5.15's reject bounds that newer ones accept (see `cap_size`). Run `SAFER_EXEC_TEST_EBPF=1` with the capabilities CI sets with `setcap`, in a container without tracefs, and trace a Go, a Java and a GnuTLS client as well as an OpenSSL one: each reads its handshake differently.
-7. Never let a probe fail in silence. If a report can lack something, the engine has to warn about it.
-8. Rebuild BPF objects: run `cd go/internal/httptrace/bpf && bash compile.sh` to compile BPF bytecode targeting multiple architectures inside Docker containers. Because the Docker mount points to the host directory, make sure you compile BPF changes locally without container virtualization directory translation issues, and stage the updated `.o` binary objects (`ssl_trace_linux_amd64.o` and `ssl_trace_linux_arm64.o`) into git.
+6. Check the change with the kernels, privileges and programs that users have, not only as root on the newest kernel. Verifiers as old as 5.15's reject bounds that newer ones accept (see `cap_size`). Run `SAFER_EXEC_TEST_EBPF=1` with the capabilities CI sets with `setcap`, in a container without tracefs, and trace a Go, a Java and a GnuTLS client as well as an OpenSSL one, both as the command and started by a shell: each reads its handshake differently. Compare the number of requests with what the client sent. `go test` strips the programs it runs, so a test client built by it has no symbol table.
+7. The engine reads the executables that the command starts, and the command decides what is in them. Read them only through `newProgramSymbols()`, which limits every size; `debug/elf`, `debug/gosym` and `link.OpenExecutable` do not (see `openExecutable()`). Run `FuzzProgramSymbols` after a change to the parser.
+8. Never let a probe fail in silence. If a report can lack something, the engine has to warn about it.
+9. Rebuild BPF objects: run `cd go/internal/httptrace/bpf && bash compile.sh` to compile BPF bytecode targeting multiple architectures inside Docker containers. Because the Docker mount points to the host directory, make sure you compile BPF changes locally without container virtualization directory translation issues, and stage the updated `.o` binary objects (`ssl_trace_linux_amd64.o` and `ssl_trace_linux_arm64.o`) into git.
+
+**Lessons from the platforms:**
+
+- Seatbelt compares rules with the real path of a file and never resolves links in a rule. Pass every path in a rule that denies through `resolvePath`/`withResolved`, and every path in a rule that allows through `linkFollower` in `links.go`: an earlier run can plant a link in any directory it may write to, also in the middle of a path. `linkFollower` in `npm/src/visibility.js` mirrors it and has to change with it.
+- Landlock, `mount` and unveil follow the links in the path they are given, so on Linux and OpenBSD too no grant may reach them before `checkGrants`. An `Lstat` of the path only sees a link in its last component.
+- On OpenBSD, a program that asks about a socket it holds is killed without the `inet` or `unix` promise, and Node.js callers pass sockets as standard streams. Do not add `unix`: the parent engine relays the streams through pipes instead.
+- On OpenBSD, `execve` drops pledge and unveil unless execpromises are set. Test a restriction from inside the command, in a process of its own (`runEngine` in `engine_openbsd_test.go`): a call that succeeds in the engine proves nothing about the command.
+- MXC's denial report merges entries of all processes and adds the write check of every program start. Decide with the counts in the verbose report (`ReadWriteChecks`), not with the file name alone.
+- A learning run must not learn the engine's own footprint: `learner.UseProxy` leaves out the egress proxy's port and variables.
+- Take limit numbers and namespace flags from `golang.org/x/sys/unix` or the manual of the platform, and test that a limit stops a command: a wrong `RLIMIT_*` number or `unshare` flag fails without a visible sign. `RLIMIT_NPROC` counts all processes of the user, not those of the command.
+- In cgroupfs, writing a file that does not exist fails with "permission denied", not "not found". A cgroup limit needs its controller enabled in the parent, and `memory.max` does not cover swap. Check that a limit stops a command, not that it was written.
 
 ### Debugging Sandbox Issues
 

@@ -72,7 +72,7 @@ func TestEgressWatchRecordsBypassAttempts(t *testing.T) {
 	}
 	bash := bashPath(t)
 	script := `p=${HTTPS_PROXY##*:}; p=${p%/}; (exec 3<>/dev/tcp/127.0.0.1/$p && echo proxy-ok); ` +
-		`echo x > /dev/udp/192.0.2.1/53; (echo > /dev/tcp/192.0.2.1/443) 2>/dev/null; echo done`
+		`echo x > /dev/udp/192.0.2.1/53; timeout 2 bash -c 'echo > /dev/tcp/192.0.2.1/443' 2>/dev/null; echo done`
 	cfg := config.ExecConfig{
 		Cmd:         bash,
 		Args:        []string{"-c", script},
@@ -143,7 +143,8 @@ func TestCgroupWatchReportsKeyedCPU(t *testing.T) {
 		t.Skip("takes about 15 s")
 	}
 	parent := ownCgroupDir()
-	if parent == "" || unix.Access(parent, unix.W_OK) != nil {
+	// A process can only move to a cgroup below when it may write to cgroup.procs.
+	if parent == "" || unix.Access(parent, unix.W_OK) != nil || unix.Access(filepath.Join(parent, "cgroup.procs"), unix.W_OK) != nil {
 		t.Skip("no writable cgroup v2 directory")
 	}
 	bash := bashPath(t)

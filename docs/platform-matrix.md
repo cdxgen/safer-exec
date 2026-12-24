@@ -55,12 +55,12 @@ The macOS line is the one analysts most often get wrong: Seatbelt has no destina
 
 | Capability | macOS | Linux | Windows |
 | --- | --- | --- | --- |
-| Memory limit | `RLIMIT_AS` | cgroup `memory.max` | Job committed-memory limit, workload killed with exit 137 on breach |
-| CPU limit | `RLIMIT_CPU` | cgroup `cpu.max` | Job CPU rate hard cap |
+| Memory limit | `RLIMIT_AS`, refused by Apple silicon (warning, error under strict mode) | cgroup `memory.max`, command killed (exit 137) on breach | Job committed-memory limit, workload killed with exit 137 on breach |
+| CPU limit | `RLIMIT_CPU` per process, from cores and timeout | cgroup `cpu.max` | Job CPU rate hard cap |
 | Process count | `RLIMIT_NPROC` | cgroup `pids.max` | Job active-process limit |
 | I/O rate limits | no | cgroup `io.max` on the real backing devices | no |
 | Fork blocking | Seatbelt process rules | seccomp | job limit; not enforced for `.bat`/`.cmd`, whose two interpreter slots any child can use |
-| Exec allow/block | Seatbelt | seccomp | enforced when the binary is unreachable inside the container or via fork block; otherwise reported as not enforced |
+| Exec allow/block | Seatbelt | Landlock for `allowExec`, `noexec` mounts for `blockExec` names (full isolation only), seccomp for `blockExec: ["*"]` | enforced when the binary is unreachable inside the container or via fork block; otherwise reported as not enforced |
 | Die with parent | no | `PR_SET_PDEATHSIG` | job teardown on close |
 | Orphan reaping | no | PID 1 reaper in the PID namespace | job object |
 
@@ -88,3 +88,21 @@ The macOS line is the one analysts most often get wrong: Seatbelt has no destina
 | GPU device allow, TPM block, anti-VM spoofing | no | bind-mount decisions on device nodes | no |
 | Kafel and custom seccomp stacking | no | yes | no |
 | FIPS mode detection | yes | yes | yes |
+
+## OpenBSD
+
+The OpenBSD engine confines a command and observes nothing. An option it cannot enforce gives a warning and fails a strict run; [Sandboxing on OpenBSD](platform-openbsd.md) lists them.
+
+| Capability | OpenBSD |
+| --- | --- |
+| Read and write restriction | `unveil(2)`; `/tmp` is always writable |
+| Disable all network | no `inet` or `dns` pledge promise |
+| Host and port allowlists, listen control, proxy egress | no |
+| Memory limit | `RLIMIT_DATA` for each process |
+| Process count | `RLIMIT_NPROC`, over all processes of the user; not applied to root |
+| CPU and I/O limits | no |
+| Fork blocking | no `proc` pledge promise for the command |
+| Exec allow/block | `blockExec: ["*"]` only |
+| Timeout | the engine kills the command and exits with 124 |
+| End with the caller (`dieWithParent`) | the engine watches its parent and stops on SIGTERM, SIGINT, SIGHUP and SIGQUIT |
+| Audit, diff, tracing, learning, dry run | no; a dry run fails without running the command |

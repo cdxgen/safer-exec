@@ -181,15 +181,17 @@ type ExecConfig struct {
 	// overridden to 0. When set, EnableAudit is implicitly enabled.
 	EnableDryRun bool `json:"enableDryRun"`
 
-	// AllowExec lists executable names the sandboxed process is allowed
-	// to exec. Empty means any executable. On macOS this becomes
-	// (allow process-exec (file ...)) rules. On Linux this is enforced
-	// via seccomp-bpf execve tracing.
+	// AllowExec lists the executables (names, paths or directories) the
+	// sandboxed process is allowed to exec besides Cmd. Empty, or "*", means
+	// any executable. On macOS this becomes (allow process-exec) rules. On
+	// Linux it is enforced with Landlock. Elsewhere, and on kernels without
+	// Landlock, the engine reports it as not enforced.
 	AllowExec []string `json:"allowExec"`
 
 	// BlockExec lists executable names to prevent execution. Takes
 	// precedence over AllowExec. On macOS this becomes (deny process-exec)
-	// rules. On Linux this is enforced via seccomp-bpf.
+	// rules. On Linux the programs are mounted noexec, which needs user
+	// namespaces; "*" is enforced via seccomp-bpf.
 	BlockExec []string `json:"blockExec"`
 
 	// BlockFork, when true, prevents the sandboxed process from forking
@@ -425,9 +427,11 @@ type ExecConfig struct {
 	// the MS_REC loophole. Linux-only.
 	SubmountEnforce bool `json:"submountEnforce,omitempty"`
 
-	// DieWithParent, when true, ensures the sandboxed process receives SIGKILL
-	// when its parent process dies (PR_SET_PDEATHSIG). Prevents orphaned sandbox
-	// processes in CI/CD environments. Linux-only.
+	// DieWithParent, when true, kills the sandbox when the engine dies, and has
+	// the engine stop it and clean up on SIGTERM, SIGINT, SIGHUP and the death
+	// of its own parent. Prevents orphaned sandbox processes in CI/CD
+	// environments. On macOS and OpenBSD nothing remains to kill the sandbox when
+	// the engine itself is killed with SIGKILL. Linux, macOS and OpenBSD.
 	DieWithParent bool `json:"dieWithParent,omitempty"`
 
 	// NewSession, when true, calls setsid() to disconnect the sandboxed process
@@ -1032,6 +1036,8 @@ type DryRunEvent struct {
 	Path   string `json:"path,omitempty"`
 	Target string `json:"target,omitempty"`
 	Port   int    `json:"port,omitempty"`
+	// Detail says why the operation may not be the command's own.
+	Detail string `json:"detail,omitempty"`
 }
 
 // DryRunSummary provides counts by event type.

@@ -27,7 +27,7 @@ All platforms enforce memory, CPU and process-count quotas; Linux adds I/O rate 
 
 **Environment as an attack surface is closed by default.** The child environment is built, not inherited. Loader-control variables (`DYLD_*`, `LD_*`, `NODE_OPTIONS`, `BASH_ENV`, `PYTHONSTARTUP`, `RUBYOPT`, `CLASSPATH`, `GIT_SSH` and peers, matched case-insensitively) are stripped unless they are explicitly named in `allowEnvs`. The Go engine repeats the same filtering as a backstop, and `RUNNING_IN_SAFER_EXEC_SANDBOX=true` is injected so a process can tell where it runs.
 
-**Self-blocking.** The resolved engine binary path plus any `safer-exec-rt` found on PATH is added to the block list, so a sandboxed command cannot spawn a second engine and hand it a wider configuration.
+**Self-blocking.** The resolved engine binary path plus any `safer-exec-rt` found on PATH is added to the block list, so a sandboxed command cannot spawn a second engine and hand it a wider configuration. Linux enforces this in full isolation, except for a copy in a writable path. A nested engine that does start inherits the restrictions of the first and cannot lift them.
 
 ## What is not guaranteed
 

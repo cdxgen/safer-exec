@@ -58,14 +58,16 @@ function assertExhaustionResult(result, context = '') {
   // 0: completed without hitting limit (valid if fallback is used)
   // 1: Python MemoryError / general error
   // 2: Perl out of memory / generic sh failure
+  // 12: Perl out of memory on OpenBSD (ENOMEM)
   // 124: timeout command killed it
   // 127: command not found (e.g. perl/python missing)
   // 134: SIGABRT (process aborted due to alloc failure)
   // 137: SIGKILL (OOM Killer or strict sandbox kill)
   // 139: SIGSEGV (Memory exhaustion sometimes triggers segfaults)
   // 143: SIGTERM
+  // 152: SIGXCPU (the CPU time limit on macOS)
   // 255: Wrapper error / fallback failure
-  const validCodes = [0, 1, 2, 124, 127, 134, 137, 139, 143, 255];
+  const validCodes = [0, 1, 2, 12, 124, 127, 134, 137, 139, 143, 152, 255];
   const isValid = validCodes.includes(result.exitCode) || result.timedOut;
 
   strict.ok(
@@ -94,6 +96,26 @@ describe('Resource Exhaustion Tests', () => {
         `]);
 
       assertExhaustionResult(result, 'Memory limit 5MB');
+    });
+
+    // Strict mode never runs the command without its limit, so the outcome is
+    // either a kill at the limit or a refusal.
+    it('should report the kill at the memory limit in strict mode', { skip: process.platform !== 'linux' }, async (t) => {
+      const result = await createExec()
+          .maxMemory(64)
+          .strict()
+          .timeout(10000)
+          .run('python3', ['-c', 'a = [bytearray(b"x") * 1000000 for _ in range(300)]; print("survived")']);
+
+      const messages = (result.messages || []).map((m) => m.text).join('\n');
+      strict.ok(!result.stdout.includes('survived'), 'the command ran past its limit');
+      strict.notEqual(result.exitCode, 0);
+      if (process.env.SAFER_EXEC_TEST_LIMITS !== '1' && result.exitCode === 1) {
+        t.skip(`refused: ${messages}`);
+        return;
+      }
+      strict.equal(result.exitCode, 137, messages);
+      strict.match(messages, /memory limit of 64 MB reached/);
     });
 
     it('should kill process with continuous memory allocation loop', async () => {

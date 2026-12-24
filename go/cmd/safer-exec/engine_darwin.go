@@ -7,10 +7,7 @@
 // Seatbelt is the macOS sandboxing mechanism used by system processes.
 // We generate a profile file, pass it to sandbox-exec, and stream output.
 //
-// Resource quotas are enforced via unix.Setrlimit:
-//   - RLIMIT_AS: maximum virtual memory (address space)
-//   - RLIMIT_CPU: max CPU time (seconds)
-//   - RLIMIT_NPROC: maximum child processes (anti-fork bomb)
+// Resource quotas are enforced via unix.Setrlimit, see setResourceLimits.
 //
 // Shadow Directory pattern for filesystem diffing
 // Seatbelt (trace ...) rules for behavioral auto-profiling
@@ -20,29 +17,27 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
 	"github.com/cdxgen/safer-exec/go/internal/fsdiff"
 	"github.com/cdxgen/safer-exec/go/internal/learnermac"
-)
-
-// RLIMIT constants for macOS/Darwin.
-const (
-	rlimitAS    = 2 // RLIMIT_AS: max virtual memory (bytes)
-	rlimitCPU   = 5 // RLIMIT_CPU: max CPU time (seconds)
-	rlimitNPROC = 6 // RLIMIT_NPROC: max child processes
 )
 
 // run generates a Seatbelt profile from the config, applies RLIMIT quotas,
@@ -55,6 +50,9 @@ func run(cfg config.ExecConfig) error {
 		return nil
 	}
 
+	signals := watchSignals()
+	defer signals.stop()
+
 	reg := registerRun(cfg)
 	defer reg.close()
 	if cfg.EnableAudit {
@@ -66,14 +64,8 @@ func run(cfg config.ExecConfig) error {
 		return runValidateProfile(cfg)
 	}
 
-	// Handle learning mode separately
-	if cfg.EnableLearn {
-		return runLearn(cfg)
-	}
-
-	// Handle dry-run mode
-	if cfg.EnableDryRun {
-		return runDryRun(cfg)
+	if err := checkUnsupported(cfg); err != nil {
+		return err
 	}
 
 	// Apply resource limits via RLIMIT before spawning
@@ -107,6 +99,20 @@ func run(cfg config.ExecConfig) error {
 		}
 	}
 
+	// Handle learning mode separately
+	if cfg.EnableLearn {
+		return runLearn(cfg, signals)
+	}
+
+	// Handle dry-run mode
+	if cfg.EnableDryRun {
+		return runDryRun(cfg, signals)
+	}
+
+	if err := checkEnforceable(cfg); err != nil {
+		return err
+	}
+
 	// Egress proxy: enforce the hostname allowlist at CONNECT time and confine
 	// all outbound traffic to the loopback proxy port. This is the only way to
 	// get hostname-level egress control on macOS (Seatbelt is port-only).
@@ -114,8 +120,14 @@ func run(cfg config.ExecConfig) error {
 	// the sandboxed process.
 	var proxy *egressProxy
 	proxyPort := 0
-	if cfg.ProxyEgress {
+	if cfg.ProxyEgress && cfg.DisableNetwork {
+		// The proxy would reach the hosts on the command's behalf.
+		warnf("proxy egress has no effect with the network disabled; the proxy is not started")
+	} else if cfg.ProxyEgress {
 		if p, err := startEgressProxy(cfg); err != nil {
+			if cfg.Strict {
+				return fmt.Errorf("egress proxy unavailable: %w", err)
+			}
 			warnf("egress proxy unavailable (%v); falling back to port-only egress confinement", err)
 		} else {
 			proxy = p
@@ -211,80 +223,33 @@ func run(cfg config.ExecConfig) error {
 	cmd.Stderr = os.Stderr
 
 	auditStartedAt := time.Now()
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("running command: %w", err)
+	end, err := signals.supervise(cmd, cfg)
+	if err != nil {
+		return err
 	}
+	if end.pid == 0 {
+		return end.err()
+	}
+
 	// The sandboxed target keeps the sandbox-exec PID (the profile is applied
-	// and the command exec'd in place), used later for audit attribution.
-	rootPID := cmd.Process.Pid
-
-	waitDone := func() error { return cmd.Wait() }
-
-	// os.Exit skips deferred cleanup, so proxy teardown and audit flushes are
-	// funneled through here on every exit path.
-	finish := func() {
-		if proxy != nil {
-			proxy.flushViolations()
-			if cfg.TraceCrypto || cfg.CBOMOutputPath != "" {
-				proxy.fetchMissingChains(cfg)
-				emitCryptoResult(cfg, withProxyCiphers(nil, "darwin", proxy))
-			}
-			proxy.Close()
-			proxy = nil
+	// and the command exec'd in place), used here for audit attribution.
+	if proxy != nil {
+		proxy.flushViolations()
+		if cfg.TraceCrypto || cfg.CBOMOutputPath != "" {
+			proxy.fetchMissingChains(cfg)
+			emitCryptoResult(cfg, withProxyCiphers(nil, "darwin", proxy))
 		}
-		reportDarwinAudit(cfg, auditStartedAt, rootPID)
-		if cfg.EnableAudit {
-			emitDetections(reg.check())
-		}
-		// Deferred calls do not run on the os.Exit paths.
-		reg.close()
+		proxy.Close()
+	}
+	reportDarwinAudit(cfg, auditStartedAt, end.pid)
+	if cfg.EnableAudit {
+		emitDetections(reg.check())
 	}
 
-	// Set a hard timeout using a goroutine if timeoutMs is set
-	if cfg.TimeoutMs > 0 {
-		done := make(chan error, 1)
-		go func() {
-			done <- waitDone()
-		}()
-
-		select {
-		case err := <-done:
-			if err != nil {
-				if exitErr, ok := err.(*exec.ExitError); ok {
-					code := exitErr.ExitCode()
-					finish()
-					if code == 132 || code == 137 || code == 153 {
-						os.Exit(0)
-					}
-					os.Exit(code)
-				}
-				finish()
-				return fmt.Errorf("running command: %w", err)
-			}
-		case <-time.After(time.Duration(cfg.TimeoutMs) * time.Millisecond):
-			cmd.Process.Kill()
-			<-done
-			finish()
-			os.Exit(124) // Standard timeout exit code
-		}
-	} else {
-		if err := waitDone(); err != nil {
-			if exitErr, ok := err.(*exec.ExitError); ok {
-				code := exitErr.ExitCode()
-				finish()
-				if code == 132 || code == 137 || code == 153 {
-					os.Exit(0)
-				}
-				os.Exit(code)
-			}
-			finish()
-			return fmt.Errorf("running command: %w", err)
-		}
-	}
-	finish()
-
-	// Handle diff mode: snapshot after execution and output diff
-	if snapper != nil {
+	// As on Linux, the diff is written for a command that succeeded and for one
+	// that a signal or the timeout stopped.
+	runErr := end.err()
+	if beforeSnap != nil && !end.running && (runErr == nil || end.timedOut || killedBySignal(runErr)) {
 		afterSnap, err := snapper.Snapshot()
 		if err != nil {
 			warnf("post-snapshot: %v", err)
@@ -295,6 +260,71 @@ func run(cfg config.ExecConfig) error {
 		}
 	}
 
+	return runErr
+}
+
+// checkUnsupported reports the settings of cfg that the macOS engine cannot
+// apply. A strict run is refused when one of them would have restricted the
+// command.
+func checkUnsupported(cfg config.ExecConfig) error {
+	set := func(mode string) bool { return mode != "" && mode != "off" }
+	var restrictions, others []string
+	note := func(list *[]string, name string, present bool) {
+		if present {
+			*list = append(*list, name)
+		}
+	}
+	note(&restrictions, "maxReadIOPS", cfg.MaxReadIOPS > 0)
+	note(&restrictions, "maxWriteIOPS", cfg.MaxWriteIOPS > 0)
+	note(&restrictions, "maxReadBps", cfg.MaxReadBps > 0)
+	note(&restrictions, "maxWriteBps", cfg.MaxWriteBps > 0)
+	note(&restrictions, "blockJIT", cfg.BlockJIT)
+	note(&restrictions, "seccompFilters", len(cfg.SeccompFilters) > 0)
+	note(&restrictions, "protectSystem", set(cfg.ProtectSystem))
+	note(&restrictions, "protectHome", set(cfg.ProtectHome))
+	note(&restrictions, "privateTmp", cfg.PrivateTmp)
+	note(&restrictions, "procHardening", cfg.ProcHardening)
+	note(&restrictions, "submountEnforce", cfg.SubmountEnforce)
+	note(&restrictions, "tmpOverlayPaths", len(cfg.TmpOverlayPaths) > 0)
+	note(&restrictions, "lockFiles", len(cfg.LockFiles) > 0)
+	note(&restrictions, "bindFds", len(cfg.BindFds) > 0)
+	note(&others, "useReaper", cfg.UseReaper)
+	note(&others, "spoofAntiVM", cfg.SpoofAntiVM)
+	note(&others, "mapToTargetUid", cfg.MapToTargetUid)
+	note(&others, "allowUserns", cfg.AllowUserns)
+	note(&others, "allowChrootFallback", cfg.AllowChrootFallback)
+	note(&others, "jsonStatusFd", cfg.JsonStatusFd > 0)
+
+	// allowURLRules has a warning of its own.
+	if cfg.Strict {
+		refused := restrictions
+		note(&refused, "allowURLRules", len(cfg.AllowURLRules) > 0)
+		if len(refused) > 0 {
+			return fmt.Errorf("strict mode: macOS cannot apply %s", strings.Join(refused, ", "))
+		}
+	}
+	if ignored := append(restrictions, others...); len(ignored) > 0 {
+		warnf("not supported on macOS and ignored: %s", strings.Join(ignored, ", "))
+	}
+	return nil
+}
+
+// checkEnforceable refuses a strict run whose profile would be weaker than cfg
+// asks for.
+func checkEnforceable(cfg config.ExecConfig) error {
+	if !cfg.Strict {
+		return nil
+	}
+	for _, entry := range cfg.AllowListen {
+		if _, exact := seatbeltListenAddress(entry); !exact {
+			return fmt.Errorf("strict mode: macOS cannot limit listening to the address in %q, only to localhost", entry)
+		}
+	}
+	if !hasWildcard(cfg.BlockExec) {
+		if _, shared := blockExecPrograms(cfg); len(shared) > 0 {
+			return fmt.Errorf("strict mode: blockExec cannot be enforced, these share their file with other commands: %s", strings.Join(shared, ", "))
+		}
+	}
 	return nil
 }
 
@@ -336,8 +366,9 @@ func reportDarwinAudit(cfg config.ExecConfig, startedAt time.Time, rootPID int) 
 	}
 }
 
-// runValidateProfile validates the generated Seatbelt profile using sandbox-exec -n.
-// This syntax-checks the profile without executing the command, reporting any errors.
+// runValidateProfile has sandbox-exec compile the generated Seatbelt profile and
+// reports any errors. It applies the profile to /usr/bin/true, not to the
+// command of cfg.
 func runValidateProfile(cfg config.ExecConfig) error {
 	profile := buildSeatbeltProfile(cfg, 0)
 
@@ -366,8 +397,7 @@ func runValidateProfile(cfg config.ExecConfig) error {
 	}
 	tmpFile.Close()
 
-	// Run sandbox-exec -n to syntax-check the profile without executing
-	cmd := exec.Command(sandboxPath, "-n", "-f", tmpFile.Name(), "/bin/true")
+	cmd := exec.Command(sandboxPath, "-f", tmpFile.Name(), "/usr/bin/true")
 	var stderrBuf strings.Builder
 	cmd.Stderr = &stderrBuf
 
@@ -376,6 +406,14 @@ func runValidateProfile(cfg config.ExecConfig) error {
 
 	result := config.ProfileValidationResult{
 		Profile: profile,
+	}
+
+	// sandbox-exec exits with 65 (EX_DATAERR) for a profile it cannot compile.
+	// Other failures come after that, such as a profile that does not allow
+	// /usr/bin/true to start.
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) && exitErr.ExitCode() != 65 {
+		runErr = nil
 	}
 
 	if runErr != nil {
@@ -399,7 +437,19 @@ func runValidateProfile(cfg config.ExecConfig) error {
 }
 
 // runLearn runs the command in learning mode with Seatbelt trace rules.
-func runLearn(cfg config.ExecConfig) error {
+func runLearn(cfg config.ExecConfig, signals signalWatch) error {
+	proxy, err := startLearningProxy(cfg)
+	if err != nil {
+		return err
+	}
+	env := maps.Clone(cfg.Env)
+	if proxy != nil {
+		defer proxy.Close()
+		withProxy := config.ExecConfig{Env: env}
+		proxy.injectEnv(&withProxy)
+		env = withProxy.Env
+	}
+
 	// Create a trace log file
 	traceFile, err := os.CreateTemp("", "safer-exec-trace-*.log")
 	if err != nil {
@@ -441,7 +491,7 @@ func runLearn(cfg config.ExecConfig) error {
 	cmd := exec.Command("sandbox-exec", fullArgs...)
 
 	// Set environment securely using filtered environment
-	cmd.Env = config.BuildEnv(cfg.Env)
+	cmd.Env = config.BuildEnv(env)
 
 	if cfg.WorkingDir != "" {
 		cmd.Dir = cfg.WorkingDir
@@ -450,7 +500,14 @@ func runLearn(cfg config.ExecConfig) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	_ = cmd.Run()
+	// The exit code of a learning run does not depend on the command's.
+	end, err := signals.supervise(cmd, cfg)
+	if err != nil {
+		return err
+	}
+	if end.signal != 0 {
+		return end.err()
+	}
 
 	// Parse the trace log
 	parser := learnermac.NewTraceParser()
@@ -463,6 +520,13 @@ func runLearn(cfg config.ExecConfig) error {
 	// Preserve the hardening/isolation flags this run was configured with so
 	// the learned policy can be re-applied without silently dropping them.
 	policy = config.OverlayExecConfigToPolicy(cfg, policy)
+	if proxy != nil {
+		proxy.flushViolations()
+		config.AddProxyTargets(policy, proxy.connectedTargets(), true)
+		if cfg.TraceCrypto || cfg.CBOMOutputPath != "" {
+			emitCryptoResult(cfg, withProxyCiphers(nil, "darwin", proxy))
+		}
+	}
 
 	// If --policy-file was also given, merge with existing file and write back
 	if cfg.PolicyFilePath != "" {
@@ -482,6 +546,9 @@ func runLearn(cfg config.ExecConfig) error {
 	}
 	writeStructured(cfg, "LEARNED:", data)
 
+	if end.timedOut {
+		return end.err()
+	}
 	return nil
 }
 
@@ -492,7 +559,7 @@ func runLearn(cfg config.ExecConfig) error {
 // which we collect via /usr/bin/log show after the run and turn into the
 // DRYRUN report. The sandboxed process tree keeps the sandbox-exec PID and
 // its descendants use higher PIDs, so attribution is "event pid >= root pid".
-func runDryRun(cfg config.ExecConfig) error {
+func runDryRun(cfg config.ExecConfig, signals signalWatch) error {
 	// Resolve the command path and its real path (for symlinks)
 	cmdPath, err := exec.LookPath(cfg.Cmd)
 	if err != nil {
@@ -529,15 +596,18 @@ func runDryRun(cfg config.ExecConfig) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	if err := cmd.Start(); err != nil {
+	// The command's exit code is ignored.
+	end, err := signals.supervise(cmd, cfg)
+	if err != nil {
 		return fmt.Errorf("starting dry-run: %w", err)
 	}
+	if end.signal != 0 {
+		return end.err()
+	}
+
 	// sandbox-exec applies the profile and execs the target in-place, so the
 	// target keeps this PID; every descendant gets a higher PID.
-	rootPID := cmd.Process.Pid
-	_ = cmd.Wait() // ignore real exit code
-
-	events := collectSandboxViolations(startedAt, rootPID)
+	events := collectSandboxViolations(startedAt, end.pid)
 	result := buildDryRunResult(events, cfg.Cmd, cfg.Args)
 
 	data, err := json.Marshal(result)
@@ -546,6 +616,9 @@ func runDryRun(cfg config.ExecConfig) error {
 	}
 	writeStructured(cfg, "DRYRUN:", data)
 
+	if end.timedOut {
+		return end.err()
+	}
 	return nil
 }
 
@@ -774,63 +847,64 @@ func buildLearnProfile(cfg config.ExecConfig, tracePath string) string {
 	return sb.String()
 }
 
-// setResourceLimits applies RLIMIT quotas for memory, CPU, and process count.
+// setResourceLimits applies the configured limits to the engine's own process,
+// from which the command inherits them. A limit that cannot be applied is
+// reported, and refused in strict mode.
 func setResourceLimits(cfg config.ExecConfig) error {
-	// RLIMIT_AS: Memory limit (address space).
+	var failures []error
+	fail := func(limit string, err error) {
+		failures = append(failures, fmt.Errorf("could not apply %s: %w", limit, err))
+	}
+
 	if cfg.MaxMemoryMB > 0 {
-		const rlimInfinity = ^uint64(0)
-		want := uint64(cfg.MaxMemoryMB) * 1024 * 1024
-		// Clamp the requested cap DOWN to the inherited hard limit when that
-		// hard limit is finite and lower — an unprivileged process cannot raise
-		// it. We must never raise `want` up to the (typically unlimited) current
-		// limit, which would silently disable the cap entirely.
-		var current syscall.Rlimit
-		if err := syscall.Getrlimit(rlimitAS, &current); err == nil {
-			if current.Max != rlimInfinity && uint64(current.Max) != 0 && want > uint64(current.Max) {
-				want = uint64(current.Max)
-			}
-		}
-		limit := syscall.Rlimit{Cur: want, Max: want}
-		if err := syscall.Setrlimit(rlimitAS, &limit); err != nil {
-			// macOS does not reliably enforce RLIMIT_AS and may reject the call
-			// with EINVAL. Treat this as best-effort: warn that the cap could not
-			// be applied rather than silently leaving memory unbounded (the prior
-			// behavior raised the request up to the unlimited soft limit, which
-			// disabled the cap without any indication).
-			warnf("could not apply memory limit (RLIMIT_AS): %v — memory will not be capped on this host", err)
+		// The kernel refuses a limit below the address space already in use,
+		// which on Apple silicon is hundreds of gigabytes for every process.
+		if err := lowerLimit(unix.RLIMIT_AS, uint64(cfg.MaxMemoryMB)<<20); err != nil {
+			fail("memory limit (RLIMIT_AS)", fmt.Errorf("%w, memory will not be capped on this host", err))
 		}
 	}
 
-	// RLIMIT_CPU: CPU time limit in seconds
-	var cpuSeconds uint64
 	if cfg.MaxCPUCores > 0 {
+		// There is no limit on the share of the CPU. A process that stays within
+		// its share uses at most this much time before the timeout.
 		if cfg.TimeoutMs > 0 {
-			wallSeconds := uint64(cfg.TimeoutMs / 1000)
-			cpuSeconds = wallSeconds * 2
-		} else {
-			cpuSeconds = 60
-		}
-	} else if cfg.TimeoutMs > 0 {
-		cpuSeconds = uint64(cfg.TimeoutMs/1000) * 2
-	}
-	if cpuSeconds > 0 {
-		var currentCPU syscall.Rlimit
-		if err := syscall.Getrlimit(rlimitCPU, &currentCPU); err == nil && currentCPU.Cur > 0 {
-			if cpuSeconds < currentCPU.Cur {
-				limit := syscall.Rlimit{Cur: cpuSeconds, Max: cpuSeconds}
-				_ = syscall.Setrlimit(rlimitCPU, &limit)
+			seconds := math.Ceil(cfg.MaxCPUCores * float64(cfg.TimeoutMs) / 1000)
+			if err := lowerLimit(unix.RLIMIT_CPU, uint64(seconds)); err != nil {
+				fail("CPU limit (RLIMIT_CPU)", err)
 			}
+		} else {
+			fail("CPU limit (RLIMIT_CPU)", errors.New("it needs a timeout on macOS"))
 		}
 	}
 
-	// RLIMIT_NPROC: Max child processes
 	if cfg.MaxProcesses > 0 {
-		nproc := uint64(cfg.MaxProcesses + 10)
-		limit := syscall.Rlimit{Cur: nproc, Max: nproc}
-		_ = syscall.Setrlimit(rlimitNPROC, &limit)
+		// The kernel compares the limit with all processes of the user.
+		if own, err := unix.SysctlKinfoProcSlice("kern.proc.uid", os.Getuid()); err != nil {
+			fail("process limit (RLIMIT_NPROC)", err)
+		} else if err := lowerLimit(unix.RLIMIT_NPROC, uint64(len(own)+cfg.MaxProcesses+10)); err != nil {
+			fail("process limit (RLIMIT_NPROC)", err)
+		} else if os.Getuid() == 0 {
+			fail("process limit (RLIMIT_NPROC)", errors.New("macOS does not apply it to root"))
+		}
 	}
 
+	if cfg.Strict {
+		return errors.Join(failures...)
+	}
+	for _, err := range failures {
+		warnf("%v", err)
+	}
 	return nil
+}
+
+// lowerLimit sets a resource limit for good, unless a lower one is in place.
+func lowerLimit(resource int, value uint64) error {
+	var current unix.Rlimit
+	if err := unix.Getrlimit(resource, &current); err != nil {
+		return err
+	}
+	value = min(value, current.Max)
+	return unix.Setrlimit(resource, &unix.Rlimit{Cur: value, Max: value})
 }
 
 // interpreterExecLiteralDenies lists the absolute paths of preinstalled
@@ -975,6 +1049,136 @@ func persistenceWriteDenies() []string {
 	return paths
 }
 
+// writeExecRule writes an exec rule for the program at path. Seatbelt compares
+// it with the resolved path of the program, so a link gets a rule for its
+// target too.
+func writeExecRule(sb *strings.Builder, verb, path string) {
+	for _, p := range withResolved([]string{path}) {
+		sb.WriteString(fmt.Sprintf("(%s process-exec (literal %q))\n", verb, p))
+	}
+}
+
+// writeExecDeny blocks the program at path, or the programs below it when it is
+// a directory. When path is a link to the very
+// program the run is for, only the link is named, so that the command itself
+// can still start.
+func writeExecDeny(sb *strings.Builder, path, resolvedCmd string) {
+	target := resolvePath(path)
+	if target != filepath.Clean(path) && target == resolvePath(resolvedCmd) {
+		warnf("blocked executable %q is a link to the command %q, which stays allowed", path, target)
+		sb.WriteString(fmt.Sprintf("(deny process-exec (literal %q))\n", path))
+		return
+	}
+	writeExecRule(sb, "deny", path)
+	for _, p := range withResolved([]string{path}) {
+		sb.WriteString(fmt.Sprintf("(deny process-exec (subpath %q))\n", p))
+	}
+}
+
+// blockExecPrograms returns the paths that the blockExec entries of cfg stand
+// for, and apart from them those that cannot be blocked: links to a multi-call
+// program, which Seatbelt sees only as the program itself.
+func blockExecPrograms(cfg config.ExecConfig) (programs, shared []string) {
+	resolver := newProgramResolver(cfg, nil)
+	for _, entry := range cfg.BlockExec {
+		if entry == "" {
+			continue
+		}
+		for _, path := range resolver.lookupBlocked(entry) {
+			real := resolvePath(path)
+			if real != path && slices.Contains(multiCallPrograms, filepath.Base(real)) {
+				shared = append(shared, path)
+			} else {
+				programs = append(programs, path)
+			}
+		}
+	}
+	return programs, shared
+}
+
+// writeBlockExec blocks the programs that the blockExec entries of cfg stand for.
+func writeBlockExec(sb *strings.Builder, cfg config.ExecConfig, resolvedCmd string) {
+	programs, shared := blockExecPrograms(cfg)
+	for _, path := range shared {
+		warnf("blockExec: %s shares its file with other commands and can still be started", path)
+	}
+	for _, path := range programs {
+		writeExecDeny(sb, path, resolvedCmd)
+	}
+}
+
+// withResolved returns every path and, after it, its resolved form where that
+// differs.
+func withResolved(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		out = append(out, p)
+		if p == "" {
+			continue
+		}
+		if real := resolvePath(p); real != filepath.Clean(p) {
+			out = append(out, real)
+		}
+	}
+	return dedupeStrings(out)
+}
+
+// pathGrants are the path grants of a run, as given and resolved.
+type pathGrants struct {
+	workingDir, read, write, settings []string
+}
+
+// systemReadPaths can be read in every run.
+var systemReadPaths = []string{
+	"/System", "/usr/lib", "/usr/share", "/bin", "/sbin",
+	"/usr/bin", "/usr/sbin", "/private/etc", "/private/var",
+	"/dev", "/Library", "/opt/homebrew/", "/usr/local/Cellar/",
+}
+
+// systemLinks are links that macOS itself ships.
+var systemLinks = map[string]bool{"/tmp": true, "/var": true, "/etc": true}
+
+// systemWritePaths can be written in every run.
+var systemWritePaths = []string{"/private/tmp"}
+
+// resolveGrants adds the resolved form of each path grant of cfg. Links are
+// followed, except for one that is a grant itself or lies in a writable grant:
+// it has to lead into another grant, and for a writable grant into a writable
+// one. An earlier run may have planted it.
+func resolveGrants(cfg config.ExecConfig) pathGrants {
+	f := newLinkFollower(cfg)
+	return pathGrants{
+		workingDir: f.resolve("working directory", []string{cfg.WorkingDir}, f.readable),
+		read:       f.resolve("read path", cfg.ReadPaths, f.readable),
+		write:      f.resolve("write path", cfg.WritePaths, f.writable),
+		settings:   f.resolve("settings path", cfg.SettingsPaths, f.readable),
+	}
+}
+
+// seatbeltListenAddress translates an allowListen entry. Seatbelt knows only the
+// hosts "localhost" and "*", so any other address stands for all of them, and
+// exact is false.
+func seatbeltListenAddress(entry string) (address string, exact bool) {
+	host, port := entry, "*"
+	if h, p, err := net.SplitHostPort(entry); err == nil {
+		host, port = h, p
+	} else if _, err := strconv.Atoi(entry); err == nil {
+		host, port = "*", entry
+	}
+	if port == "" || port == "0" {
+		port = "*"
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	switch {
+	case host == "localhost" || ip != nil && ip.IsLoopback():
+		return "localhost:" + port, true
+	case host == "*" || host == "" || ip != nil && ip.IsUnspecified():
+		return "*:" + port, true
+	}
+	return "*:" + port, false
+}
+
 // buildSeatbeltProfile generates a macOS Seatbelt profile from the config.
 // proxyPort is the loopback port of the egress proxy when ProxyEgress is
 // active, 0 otherwise.
@@ -1027,11 +1231,11 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 		resolvedCmd = cfg.Cmd
 	}
 
-	if len(cfg.BlockExec) > 0 {
+	if len(cfg.BlockExec) > 0 && (hasWildcard(cfg.BlockExec) || !allowExecActive(cfg)) {
 		if hasWildcard(cfg.BlockExec) {
 			// Wildcard blocks all subprocess execs, so we only allow the target command itself and common shell variants if it is a shell
 			if resolvedCmd != "" {
-				sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", resolvedCmd))
+				writeExecRule(&sb, "allow", resolvedCmd)
 				if strings.HasSuffix(resolvedCmd, "/sh") || strings.HasSuffix(resolvedCmd, "/bash") || strings.HasSuffix(resolvedCmd, "/zsh") || strings.HasSuffix(resolvedCmd, "/fish") {
 					sb.WriteString("(allow process-exec (literal \"/bin/bash\"))\n")
 					sb.WriteString("(allow process-exec (literal \"/bin/zsh\"))\n")
@@ -1042,46 +1246,19 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 			}
 		} else {
 			sb.WriteString("(allow process-exec)\n")
-			for _, item := range cfg.BlockExec {
-				if filepath.IsAbs(item) {
-					sb.WriteString(fmt.Sprintf("(deny process-exec (literal %q))\n", item))
-					sb.WriteString(fmt.Sprintf("(deny process-exec (subpath %q))\n", item))
-				} else {
-					sb.WriteString(fmt.Sprintf("(deny process-exec (literal %q))\n", "/bin/"+item))
-					sb.WriteString(fmt.Sprintf("(deny process-exec (literal %q))\n", "/usr/bin/"+item))
-					sb.WriteString(fmt.Sprintf("(deny process-exec (literal %q))\n", "/usr/local/bin/"+item))
-				}
-			}
+			writeBlockExec(&sb, cfg, resolvedCmd)
 		}
-	} else if len(cfg.AllowExec) > 0 {
-		// Only allow specified paths/names and the target command itself
-		if resolvedCmd != "" {
-			sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", resolvedCmd))
-			if strings.HasSuffix(resolvedCmd, "/sh") || strings.HasSuffix(resolvedCmd, "/bash") || strings.HasSuffix(resolvedCmd, "/zsh") || strings.HasSuffix(resolvedCmd, "/fish") {
-				sb.WriteString("(allow process-exec (literal \"/bin/bash\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/bin/zsh\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/bin/sh\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/usr/local/bin/fish\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/opt/homebrew/bin/fish\"))\n")
-			}
+	} else if allowExecActive(cfg) {
+		// Only the command, the programs allowExec names and the interpreters
+		// they need may start.
+		allowed := resolveAllowExec(cfg, newLinkFollower(cfg))
+		for _, p := range allowed.files {
+			sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", p))
 		}
-		for _, item := range cfg.AllowExec {
-			if filepath.IsAbs(item) {
-				sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", item))
-				sb.WriteString(fmt.Sprintf("(allow process-exec (subpath %q))\n", item))
-			} else {
-				sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", "/bin/"+item))
-				sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", "/usr/bin/"+item))
-				sb.WriteString(fmt.Sprintf("(allow process-exec (literal %q))\n", "/usr/local/bin/"+item))
-			}
-			if item == "sh" || item == "bash" || item == "zsh" || item == "fish" {
-				sb.WriteString("(allow process-exec (literal \"/bin/bash\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/bin/zsh\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/bin/sh\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/usr/local/bin/fish\"))\n")
-				sb.WriteString("(allow process-exec (literal \"/opt/homebrew/bin/fish\"))\n")
-			}
+		for _, p := range allowed.dirs {
+			sb.WriteString(fmt.Sprintf("(allow process-exec (subpath %q))\n", p))
 		}
+		writeBlockExec(&sb, cfg, resolvedCmd)
 	} else {
 		sb.WriteString("(allow process-exec)\n")
 	}
@@ -1101,14 +1278,13 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 		sb.WriteString("(trace process-exec)\n")
 	}
 
+	// Seatbelt compares a rule with the resolved path of a file, so a grant
+	// that leads through a link also gets a rule for where it leads.
+	grants := resolveGrants(cfg)
+
 	// File read/write rules — use per-path subpath rules.
 	// We no longer fall back to blanket allows. If no paths are specified,
 	// we allow standard system paths, the working directory, and temp directories.
-	systemReadPaths := []string{
-		"/System", "/usr/lib", "/usr/share", "/bin", "/sbin",
-		"/usr/bin", "/usr/sbin", "/private/etc", "/private/var",
-		"/dev", "/Library", "/opt/homebrew/", "/usr/local/Cellar/",
-	}
 	for _, p := range systemReadPaths {
 		// If BlockCryptoEntropy is true, restrict /dev/random and /dev/urandom
 		if cfg.BlockCryptoEntropy && p == "/dev" {
@@ -1162,7 +1338,9 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 
 	// Always allow reading the working directory if specified
 	if cfg.WorkingDir != "" {
-		sb.WriteString(fmt.Sprintf("(allow file-read* (subpath %q))\n", cfg.WorkingDir))
+		for _, p := range grants.workingDir {
+			sb.WriteString(fmt.Sprintf("(allow file-read* (subpath %q))\n", p))
+		}
 		dir := cfg.WorkingDir
 		for {
 			parent := filepath.Dir(dir)
@@ -1192,10 +1370,10 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 		}
 	}
 
-	for _, path := range cfg.ReadPaths {
+	for _, path := range grants.read {
 		sb.WriteString(fmt.Sprintf("(allow file-read* (subpath %q))\n", path))
 	}
-	for _, path := range cfg.WritePaths {
+	for _, path := range grants.write {
 		sb.WriteString(fmt.Sprintf("(allow file-read* (subpath %q))\n", path))
 		sb.WriteString(fmt.Sprintf("(allow file-write* (subpath %q))\n", path))
 	}
@@ -1211,7 +1389,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 	// Registry configuration files are usually hidden, so these allows come
 	// after the hidden-path denies. The write denies keep them read-only even
 	// inside a write grant. The sensitive-location denies below still win.
-	writeSettingsRules(&sb, cfg.SettingsPaths)
+	writeSettingsRules(&sb, grants.settings)
 
 	// The default system read paths above (/Library, /private/var, /private/etc)
 	// are broad so that ordinary tooling can resolve DNS, load frameworks, and
@@ -1237,7 +1415,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 			filepath.Join(home, "Library/Application Support/Firefox"),
 		)
 	}
-	for _, p := range sensitiveReadDenies {
+	for _, p := range withResolved(sensitiveReadDenies) {
 		sb.WriteString(fmt.Sprintf("(deny file-read* (subpath %q))\n", p))
 		sb.WriteString(fmt.Sprintf("(deny file-write* (subpath %q))\n", p))
 	}
@@ -1250,11 +1428,11 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 	// allows so the denies win; a path the caller explicitly granted via
 	// WritePaths is exempt.
 	if cfg.DenyPersistenceWrites {
-		writePathSet := make(map[string]bool, len(cfg.WritePaths))
-		for _, w := range cfg.WritePaths {
+		writePathSet := make(map[string]bool, len(grants.write))
+		for _, w := range grants.write {
 			writePathSet[filepath.Clean(w)] = true
 		}
-		for _, p := range persistenceWriteDenies() {
+		for _, p := range withResolved(persistenceWriteDenies()) {
 			if writePathSet[filepath.Clean(p)] {
 				continue
 			}
@@ -1276,7 +1454,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 	// libhostfxr, Homebrew libraries, ...). Each deny therefore uses a single
 	// regex anchored to ^<tree>/ … \.dylib$.
 	if cfg.BlockInterpreters && !cfg.AllowWritableDylibLoad {
-		dylibDenyPaths := append([]string{"/private/tmp", "/tmp", os.TempDir()}, cfg.WritePaths...)
+		dylibDenyPaths := withResolved(append([]string{"/private/tmp", "/tmp", os.TempDir()}, grants.write...))
 		seen := make(map[string]bool)
 		for _, p := range dylibDenyPaths {
 			if p == "" {
@@ -1306,9 +1484,9 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 
 	// Network binding / listening rules (blocked by default, even on loopback)
 	for _, listenStr := range cfg.AllowListen {
-		target := listenStr
-		if !strings.Contains(listenStr, ":") {
-			target = listenStr + ":*"
+		target, exact := seatbeltListenAddress(listenStr)
+		if !exact {
+			warnf("macOS cannot limit listening to the address in %q; the command can listen on all addresses", listenStr)
 		}
 		sb.WriteString(fmt.Sprintf("(allow network-bind (local ip %q))\n", target))
 		sb.WriteString(fmt.Sprintf("(allow network-inbound (local ip %q))\n", target))
@@ -1349,7 +1527,8 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 	// through to an unrestricted allow, and (b) emit a clear warning so the
 	// operator knows host pinning is not enforced on this platform. Pin egress by
 	// host on Linux (Landlock/eBPF) or run with disableNetwork on macOS.
-	hostPinningRequested := len(resolvedIPs) > 0
+	// Hosts that do not resolve count too: they must not widen the grant.
+	hostPinningRequested := pinsHosts(cfg)
 	if hostPinningRequested {
 		warnf("macOS Seatbelt cannot restrict egress to specific IPs/hosts; egress is confined to the allowed ports only. Any host is reachable on those ports. Use disableNetwork for stricter isolation on macOS.")
 	}
@@ -1416,33 +1595,6 @@ func writeSettingsRules(sb *strings.Builder, paths []string) {
 			sb.WriteString(fmt.Sprintf("(allow file-read-metadata (literal %q))\n", dir))
 		}
 	}
-}
-
-// dedupeStrings returns the input with duplicate entries removed, preserving
-// first-seen order.
-func dedupeStrings(in []string) []string {
-	if len(in) == 0 {
-		return in
-	}
-	seen := make(map[string]bool, len(in))
-	out := make([]string, 0, len(in))
-	for _, s := range in {
-		if !seen[s] {
-			seen[s] = true
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-// hasWildcard checks if a slice contains the "*" wildcard.
-func hasWildcard(items []string) bool {
-	for _, item := range items {
-		if item == "*" {
-			return true
-		}
-	}
-	return false
 }
 
 // resolveIPs resolves hostnames to IP addresses.
@@ -1525,30 +1677,36 @@ func runDiagnostics() config.DiagnosticsResult {
 		result.Capabilities["seatbelt_profile"] = config.CapabilityInfo{Available: false, Detail: "sandbox-exec not found"}
 	}
 
-	// RLIMIT_AS
-	var rlim syscall.Rlimit
-	if err := syscall.Getrlimit(rlimitAS, &rlim); err == nil {
+	// RLIMIT_AS is available when the kernel accepts a limit of ordinary size.
+	var rlim unix.Rlimit
+	err := unix.Getrlimit(unix.RLIMIT_AS, &rlim)
+	if err == nil {
+		if err = unix.Setrlimit(unix.RLIMIT_AS, &unix.Rlimit{Cur: min(1<<30, rlim.Max), Max: rlim.Max}); err == nil {
+			_ = unix.Setrlimit(unix.RLIMIT_AS, &rlim)
+		}
+	}
+	if err == nil {
 		result.Capabilities["rlimit_as"] = config.CapabilityInfo{Available: true, Detail: fmt.Sprintf("max address space: %d bytes", rlim.Max)}
 	} else {
-		result.Capabilities["rlimit_as"] = config.CapabilityInfo{Available: false, Detail: err.Error()}
+		result.Capabilities["rlimit_as"] = config.CapabilityInfo{Available: false, Detail: "the kernel refuses a memory limit: " + err.Error()}
 	}
 
 	// RLIMIT_CPU
-	if err := syscall.Getrlimit(rlimitCPU, &rlim); err == nil {
+	if err := unix.Getrlimit(unix.RLIMIT_CPU, &rlim); err == nil {
 		result.Capabilities["rlimit_cpu"] = config.CapabilityInfo{Available: true, Detail: fmt.Sprintf("max CPU time: %d seconds", rlim.Max)}
 	} else {
 		result.Capabilities["rlimit_cpu"] = config.CapabilityInfo{Available: false, Detail: err.Error()}
 	}
 
 	// RLIMIT_NPROC
-	if err := syscall.Getrlimit(rlimitNPROC, &rlim); err == nil {
+	if err := unix.Getrlimit(unix.RLIMIT_NPROC, &rlim); err == nil {
 		result.Capabilities["rlimit_nproc"] = config.CapabilityInfo{Available: true, Detail: fmt.Sprintf("max processes: %d", rlim.Max)}
 	} else {
 		result.Capabilities["rlimit_nproc"] = config.CapabilityInfo{Available: false, Detail: err.Error()}
 	}
 
 	// FIPS detection
-	_, err := exec.Command("/usr/bin/defaults", "read", "/Library/Preferences/com.apple.security", "FIPSMode").Output()
+	_, err = exec.Command("/usr/bin/defaults", "read", "/Library/Preferences/com.apple.security", "FIPSMode").Output()
 	detail := "defaults read available"
 	if err == nil {
 		detail = "FIPSMode plist key found"

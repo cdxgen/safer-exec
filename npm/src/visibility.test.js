@@ -51,12 +51,12 @@ function fakeFs(entries) {
   };
   return {
     realpath,
-    lstat: (p) => {
+    readlink: (p) => {
       const k = kind(p);
-      if (k === undefined) {
-        throw new Error(`ENOENT ${p}`);
+      if (!k?.startsWith('->')) {
+        throw new Error(`EINVAL ${p}`);
       }
-      return { isSymbolicLink: () => k.startsWith('->') };
+      return k.slice(2);
     },
     exists: (p) => {
       try {
@@ -172,6 +172,46 @@ describe('buildFilesystemView: linux', () => {
     strict.equal(linuxView({ enableLearn: true }).visible('/etc/shadow'), '/etc/shadow');
   });
 
+  it('follows links to a grant as the engine does', () => {
+    const tree = {
+      '/w/proj/build': '->../victim',
+      '/w/proj/lib': '->/w/ro',
+      '/w/proj/src/a': 'file',
+      '/w/victim/cache/v': 'file',
+      '/w/ro/cache/r': 'file',
+      '/w/data': '->/mnt/data',
+      '/mnt/data/cache/d': 'file',
+      '/etc/resolv.conf': '->/run/resolver/resolv.conf',
+      '/run/resolver/resolv.conf': 'file',
+      '/usr/bin/sh': 'file',
+      '/bin': '->usr/bin',
+    };
+    const roots = (readPaths, writePaths, more = {}) => {
+      const { view } = linuxView({ readPaths, writePaths, workingDir: '/srv', cwd: '/srv', ...more }, tree);
+      return { read: [...view.readRoots], write: [...view.writeRoots] };
+    };
+
+    // A link in a writable grant, relative or absolute, may have been planted.
+    strict.deepEqual(roots([], ['/w/proj', '/w/proj/build/cache']), { read: ['/w/proj'], write: ['/w/proj'] });
+    strict.deepEqual(roots([], ['/w/proj', '/w/proj/lib/cache']), { read: ['/w/proj'], write: ['/w/proj'] });
+    // The order of the grants does not matter, nor does a grant that is the link.
+    strict.deepEqual(roots([], ['/w/proj/build/cache', '/w/proj', '/w/proj/build']), { read: ['/w/proj'], write: ['/w/proj'] });
+    // A link does not make a read-only grant writable.
+    strict.deepEqual(roots(['/w/ro'], ['/w/proj', '/w/proj/lib/cache']), { read: ['/w/proj', '/w/ro'], write: ['/w/proj'] });
+    // It is followed into a writable grant.
+    strict.deepEqual(
+      roots([], ['/w/proj', '/w/victim', '/w/proj/build/cache']),
+      { read: ['/w/proj', '/w/victim'], write: ['/w/proj', '/w/victim'] },
+    );
+    // Reads follow the same rule, also in the working directory.
+    strict.deepEqual(roots(['/w/proj/build/cache'], ['/w/proj']), { read: ['/w/proj'], write: ['/w/proj'] });
+    strict.deepEqual(roots(['/w/proj/build/cache'], [], { cwd: '/w/proj', workingDir: '' }), { read: [], write: [] });
+    // Links elsewhere in the parent directories are followed.
+    strict.deepEqual(roots([], ['/w/data/cache']), { read: ['/mnt/data/cache'], write: ['/mnt/data/cache'] });
+    // So are the links that distributions ship.
+    strict.deepEqual(roots(['/bin', '/etc/resolv.conf'], []), { read: ['/run/resolver/resolv.conf', '/usr/bin'], write: [] });
+  });
+
   it('collapses nested roots and freezes the view', () => {
     const { view } = linuxView();
     strict.ok(view.readRoots.includes('/usr'));
@@ -232,6 +272,28 @@ describe('buildFilesystemView: darwin', () => {
   it('rejects a link in the project that points at a hidden file', () => {
     strict.equal(darwinView().visible('/tmp/proj/link'), null);
     strict.equal(darwinView({ allowHidden: true }).visible('/tmp/proj/link'), null);
+  });
+
+  it('follows links to a grant as the engine does', () => {
+    const file = '/Users/u/work/app/data.txt';
+    const tree = { ...darwinTree, '/Users/u/w': '->/Users/u/work', '/Users/u/work/planted': '->/Users/u/elsewhere' };
+    const fs = fakeFs(tree);
+    const roots = (overrides) => {
+      const view = buildFilesystemView({ platform: 'darwin', home: '/Users/u', tmpDir: '/tmp', ...overrides }, fs);
+      return { ...view, visible: (p) => resolveVisiblePathInView(view, p, fs) };
+    };
+    // A link in the parent directories.
+    strict.equal(roots({ readPaths: ['/Users/u/w/app'] }).visible(file), file);
+    strict.ok(roots({ writePaths: ['/Users/u/w/app'] }).writeRoots.includes('/Users/u/work/app'));
+    // A grant that is a link itself.
+    strict.equal(roots({ readPaths: ['/Users/u/work/planted'] }).visible('/Users/u/elsewhere/z'), null);
+    const both = roots({ readPaths: ['/Users/u/elsewhere'], writePaths: ['/Users/u/work/planted'] });
+    strict.equal(both.visible('/Users/u/elsewhere/z'), '/Users/u/elsewhere/z');
+    strict.ok(!both.writeRoots.includes('/Users/u/elsewhere'));
+    // A link in a writable grant that a grant leads through.
+    const below = roots({ writePaths: ['/Users/u/work', '/Users/u/work/planted/z'] });
+    strict.ok(!below.writeRoots.includes('/Users/u/elsewhere/z'));
+    strict.equal(below.visible('/Users/u/elsewhere/z'), null);
   });
 
   it('applies the credential-store and registry denies under granted roots', () => {

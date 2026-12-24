@@ -21,6 +21,9 @@ const __dirname = dirname(__filename);
 // Test fixture directory
 const FIXTURE_DIR = join(__dirname, 'fixtures');
 const FIXTURE_OUTPUT = join(FIXTURE_DIR, 'output');
+// A checkout below a hidden directory, such as a git worktree, is out of reach
+// of the sandbox by default.
+const IN_HIDDEN_DIR = /[\\/]\.[^\\/]/.test(FIXTURE_DIR);
 
 /**
  * Set up test fixtures: create directories and files needed for tests.
@@ -124,7 +127,7 @@ describe('Integration Tests', () => {
     it('should allow writing and redirecting to /dev/null', async () => {
       const result = await new SaferExec()
         .disableNetwork()
-        .run('/bin/sh', ['-c', 'echo x > /dev/null && echo y >> /dev/null && echo z 2>/dev/null && head -c 4 /dev/zero | wc -c']);
+        .run('/bin/sh', ['-c', 'echo x > /dev/null && echo y >> /dev/null && echo z 2>/dev/null && dd if=/dev/zero bs=4 count=1 2>/dev/null | wc -c']);
       strict.equal(result.exitCode, 0, `stderr: ${result.stderr}`);
       strict.ok(result.stdout.includes('z'), `stdout: ${result.stdout}`);
       strict.ok(result.stdout.trim().endsWith('4'), `expected 4 bytes from /dev/zero, got: ${result.stdout}`);
@@ -232,6 +235,7 @@ describe('Integration Tests', () => {
 
       const result = await new SaferExec()
         .writePaths(FIXTURE_OUTPUT)
+        .allowHidden(IN_HIDDEN_DIR)
         .run('sh', ['-c', `echo "written content" > ${outputPath}`]);
 
       strict.equal(result.exitCode, 0, 'should exit with code 0');
@@ -248,6 +252,7 @@ describe('Integration Tests', () => {
 
       const result = await new SaferExec()
         .readPaths(FIXTURE_DIR)
+        .allowHidden(IN_HIDDEN_DIR)
         .run('sh', ['-c', `cat ${inputPath}`]);
 
       strict.equal(result.exitCode, 0, 'should exit with code 0');
@@ -303,7 +308,8 @@ describe('Integration Tests', () => {
       );
     });
 
-    it('should report the trace-libraries diagnostic as an engine message', async () => {
+    const untraced = process.platform === 'openbsd' && 'the OpenBSD engine traces nothing';
+    it('should report the trace-libraries diagnostic as an engine message', { skip: untraced }, async () => {
       const result = await new SaferExec()
         .traceLibraries()
         .run('sh', ['-c', 'echo trace-diag-check']);
@@ -327,6 +333,7 @@ describe('Integration Tests', () => {
         .enableAudit()
         .workingDir(FIXTURE_DIR)
         .readPaths([FIXTURE_DIR])
+        .allowHidden(IN_HIDDEN_DIR)
         .run('node', ['trace_fixture.js']);
 
       strict.equal(result.exitCode, 0);
@@ -363,6 +370,7 @@ describe('Integration Tests', () => {
         .suppressLibLoadStderr(true)
         .enableAudit()
         .writePaths([FIXTURE_OUTPUT])
+        .allowHidden(IN_HIDDEN_DIR)
         .run('/bin/sh', ['-c', `ls /safer-exec-no-such-path > ${outFile} 2>&1`]);
 
       const redirected = readFileSync(outFile, 'utf-8');

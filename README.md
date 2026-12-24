@@ -32,7 +32,7 @@ safer-exec --diff --write-path=/tmp -- sh -c "echo hello > /tmp/out.txt"
 safer-exec --learn --learn-output=policy.json -- npm install
 
 # Fork and exec control
-safer-exec --allow-exec=node --allow-exec=npx -- npm run build
+safer-exec --allow-exec=node --allow-exec=npx --allow-exec=sh -- npm run build
 safer-exec --block-exec=sh -- npm install
 safer-exec --block-fork -- npm install
 safer-exec --trace-exec -- npm install
@@ -309,9 +309,9 @@ backstop when these matter:
   `enforcementWarning` in the audit trail.
 
 Platform note: per-executable `blockExec` denials are enforced for _child_
-processes on macOS via Seatbelt `process-exec` rules. On Linux, stateless
-seccomp cannot distinguish the launcher's own exec from a child's, so
-per-executable blocking applies to the top-level command only — pair `--wrap`
+processes on macOS via Seatbelt `process-exec` rules, and on Linux by mounting
+the programs as non-executable. Linux needs user namespaces for this. Without
+them the engine warns, and only the top-level command is blocked: pair `--wrap`
 with `--mode=enforce` so denied commands are blocked at the hook decision
 layer (exit 2) before the sandbox runs. In restricted containers (default
 Docker seccomp blocks user namespaces) the engine degrades to reduced
@@ -388,7 +388,7 @@ Every configuration method returns `this` for chaining. The `.run()` method retu
 | `maxWriteIOPS`           | `number`   | `0`             | Max write IO operations per second — I/O bomb prevention (Linux only)                                                                                                                                                                                                         |
 | `maxReadBps`             | `number`   | `0`             | Max read bandwidth in bytes per second (Linux only)                                                                                                                                                                                                                           |
 | `maxWriteBps`            | `number`   | `0`             | Max write bandwidth in bytes per second (Linux only)                                                                                                                                                                                                                          |
-| `timeoutMs`              | `number`   | `60000`         | Hard kill timeout in milliseconds (default: 60000)                                                                                                                                                                                                                            |
+| `timeoutMs`              | `number`   | `60000`         | Hard kill timeout in milliseconds (default: 60000, 0 for none). See [process lifetime](#process-lifetime) |
 | `workingDir`             | `string`   | `process.cwd()` | Working directory                                                                                                                                                                                                                                                             |
 | `binaryPath`             | `string`   | auto-resolved   | Override Go binary path                                                                                                                                                                                                                                                       |
 | `enableAudit`            | `boolean`  | `false`         | Enable violation auditing                                                                                                                                                                                                                                                     |
@@ -396,7 +396,7 @@ Every configuration method returns `this` for chaining. The `.run()` method retu
 | `enableDiff`             | `boolean`  | `false`         | Enable filesystem mutation diffing                                                                                                                                                                                                                                            |
 | `enableLearn`            | `boolean`  | `false`         | Enable behavioral auto-profiling                                                                                                                                                                                                                                              |
 | `validateProfile`        | `boolean`  | `false`         | Validate Seatbelt profile syntax without executing (macOS only)                                                                                                                                                                                                               |
-| `allowExec`              | `string[]` | `[]`            | Executables the command is allowed to run                                                                                                                                                                                                                                     |
+| `allowExec`              | `string[]` | `[]`            | Executables the command is allowed to run, besides itself: names, paths or directories. See [Fork and Exec Control](#fork-and-exec-control) |
 | `blockExec`              | `string[]` | `[]`            | Executables to block from running                                                                                                                                                                                                                                             |
 | `blockFork`              | `boolean`  | `false`         | Prevent forking new processes                                                                                                                                                                                                                                                 |
 | `blockInterpreters`      | `boolean`  | `false`         | Deny Apple-signed scripting engines / sampling tools that can load in-memory shellcode or unsigned dylibs (macOS only)                                                                                                                                                        |
@@ -485,7 +485,7 @@ All methods return `this` for chaining except `.run()`, `.runPipe()` and the rea
 | `.fetchTLS13Chains()`               | Fetch the TLS 1.3 chains the egress proxy cannot observe (TLS 1.3 encrypts the Certificate message), after the run, from each allowed target, and record the trust anchors the chains resolve to (requires `.proxyEgress()`)                                                              |
 | `.cryptoProbeMode(mode)`            | Set crypto probe depth: `"tls-only"` (default) or `"operations"` (also counts digest and AES operations)                                                                                                                          |
 | `.setUpDev(enable)`                 | Enabled by default. Pass `false` to disable minimal `/dev` setup inside sandbox. Linux-only.                                                                                                                              |
-| `.dieWithParent()`                  | Enabled by default. Kill sandboxed process with SIGKILL when parent dies (PR_SET_PDEATHSIG). Linux-only. Pass `false` to disable.                                                                                         |
+| `.dieWithParent()`                  | Enabled by default. End the sandbox with the process that started it. See [process lifetime](#process-lifetime). Pass `false` to disable. |
 | `.newSession()`                     | Enabled by default. Disconnect from controlling terminal via setsid(). Linux-only. Pass `false` to disable.                                                                                                               |
 | `.tmpOverlayPaths(...)`             | Create ephemeral writable overlays at paths (overlayfs, Linux only)                                                                                                                                                       |
 | `.bindUseFd(use)`                   | Opt-in. Use fd-based bind mounting for TOCTTOU safety. Linux-only.                                                                                                                                                        |
@@ -505,22 +505,22 @@ All methods return `this` for chaining except `.run()`, `.runPipe()` and the rea
 
 | API Method                             |  macOS  | Linux | Windows | BSD | Required Capabilities / Permissions                                         | Notes                                                                                                                                                                                                                                                                                                                                                    |
 | :------------------------------------- | :-----: | :---: | :-----: | :-: | :-------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `.allowHosts(...)`                     |   Yes   |  Yes  |   Yes   | No  | None                                                                        | On Linux: DNS resolution to IP. On macOS: Seatbelt rules. Windows: resolved to addresses and pinned with per-container WFP rules (other sites on the same addresses stay reachable); hostname patterns need `.proxyEgress()`.                                                                                                                            |
-| `.allowListen(...)`                    |   Yes   |  Yes  | Partial | No  | None (macOS), Unprivileged User Namespaces (Linux)                          | Blocks loopback port binding by default unless explicitly permitted. Windows: inbound cannot be scoped by port, so allowing listeners admits private-network inbound (an error under `.strict()`).                                                                                                                                                       |
+| `.allowHosts(...)`                     |   Yes   |  Yes  |   Yes   | No  | None                                                                        | Linux (kernel 6.7 or later) and macOS limit only the ports, so any host is reachable on them unless `.proxyEgress()` is used. Windows: resolved to addresses and pinned with per-container WFP rules (other sites on the same addresses stay reachable); hostname patterns need `.proxyEgress()`.                                                                                                                            |
+| `.allowListen(...)`                    |   Yes   |  Yes  | Partial | No  | None (macOS), Unprivileged User Namespaces (Linux)                          | Blocks loopback port binding by default unless explicitly permitted. Linux (kernel 6.7 or later) limits the TCP port but not the address. macOS limits the port and tells only loopback from other addresses (an error under `.strict()` for a specific address). Windows: inbound cannot be scoped by port, so allowing listeners admits private-network inbound (an error under `.strict()`).                                                                                                                                                       |
 | `.allowPorts(...)`                     |   Yes   |  Yes  |   Yes   | No  | None                                                                        | Restricts outbound ports. macOS uses Seatbelt; Linux uses Landlock. Windows: WFP TCP port rules.                                                                                                                                                                                                                                                         |
 | `.proxyEgress()`                       |   Yes   |  Yes  |   Yes   | No  | None                                                                        | Local CONNECT proxy + `HTTP(S)_PROXY` injection; hostname allowlist enforced at CONNECT time. macOS additionally confines all egress to the proxy port. Windows: WFP confines all container egress to the proxy endpoint; clients that ignore the proxy variables cannot connect.                                                                        |
 | `.allowUrls(...)`                      |   No    |  Yes  |   No    | No  | `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_ADMIN`                                   | Requires eBPF tracing engine.                                                                                                                                                                                                                                                                                                                            |
 | `.readPaths(...)` / `.writePaths(...)` |   Yes   |  Yes  |   Yes   | No  | None (macOS), Unprivileged User Namespaces (Linux)                          | Restricts filesystem access. macOS uses Seatbelt; Linux uses Mount Namespaces. Windows: BaseContainer grants; everything else is invisible except the read-only Windows directory.                                                                                                                                                                       |
 | `.disableNetwork()`                    |   Yes   |  Yes  |   Yes   | No  | None (macOS), Unprivileged User Namespaces (Linux)                          | macOS blocks outbound; Linux unshares Net Namespace. Windows: blocks inbound and outbound traffic.                                                                                                                                                                                                                                                       |
-| `.maxMemory(...)`                      |   Yes   |  Yes  |   Yes   | No  | None (macOS), Cgroups write permission (Linux)                              | macOS: `RLIMIT_AS`. Linux: cgroups v2 `memory.max`. Windows: Job-wide committed-memory limit; the workload is terminated (exit 137) when it is exceeded.                                                                                                                                                                                                 |
-| `.maxCPUCores(...)`                    |   Yes   |  Yes  |   Yes   | No  | None (macOS), Cgroups write permission (Linux)                              | macOS: `RLIMIT_CPU`. Linux: cgroups v2 `cpu.max`. Windows: Job CPU rate hard cap.                                                                                                                                                                                                                                                                        |
-| `.maxProcesses(...)`                   |   Yes   |  Yes  |   Yes   | No  | None (macOS), Cgroups write permission (Linux)                              | macOS: `RLIMIT_NPROC`. Linux: cgroups v2 `pids.max`. Windows: Job active-process limit.                                                                                                                                                                                                                                                                  |
+| `.maxMemory(...)`                      | Partial |  Yes  |   Yes   | No  | None (macOS), Cgroups write permission (Linux)                              | macOS: `RLIMIT_AS`, which Apple silicon refuses: a warning, or an error under `--strict`. Linux: cgroups v2 `memory.max`, without swap. Windows: Job-wide committed-memory limit; the workload is terminated (exit 137) when it is exceeded.                                                                                                                                                                                   |
+| `.maxCPUCores(...)`                    | Partial |  Yes  |   Yes   | No  | None (macOS), Cgroups write permission (Linux)                              | macOS: `RLIMIT_CPU` at cores multiplied by the timeout, for each process. Linux: cgroups v2 `cpu.max`. Windows: Job CPU rate hard cap.                                                                                                                                                                                                                                                                        |
+| `.maxProcesses(...)`                   |   Yes   |  Yes  |   Yes   | No  | None (macOS), Cgroups write permission (Linux)                              | macOS: `RLIMIT_NPROC`, on top of the processes the user already has. Linux: cgroups v2 `pids.max`. Windows: Job active-process limit.                                                                                                                                                                                                                                                                  |
 | `.maxReadIOPS(...)` etc.               |   No    |  Yes  |   No    | No  | Cgroups write permission                                                    | Linux cgroups v2 `io.max` throttling, applied to the devices actually backing your write paths (NVMe `259:x`, virtio `254:x`, ...), not a hardcoded SCSI id.                                                                                                                                                                                             |
 | `.enableAudit()`                       |   Yes   |  Yes  | Partial | No  | None                                                                        | macOS uses Seatbelt trace; Linux uses Seccomp-BPF trap. Windows: MXC denial capture; reports grant conflicts, not accesses to ungranted paths.                                                                                                                                                                                                           |
 | `.enableDiff()`                        |   Yes   |  Yes  |   Yes   | No  | None (macOS), Unprivileged User Namespaces (Linux)                          | macOS: Shadow dir snapshot. Linux: OverlayFS mount. Windows: Snapshot diff of the write paths.                                                                                                                                                                                                                                                           |
-| `.enableLearn()`                       |   Yes   |  Yes  | Partial | No  | None (macOS), `SYS_PTRACE` or `ptrace_scope=0` (Linux)                      | macOS parses Seatbelt trace logs. Linux uses `strace` or fallback. Windows: contained run; hostnames via the recording proxy (host-local addresses refused), files as reported by denial capture.                                                                                                                                                        |
+| `.enableLearn()`                       |   Yes   |  Yes  | Partial | No  | None (macOS), `SYS_PTRACE` or `ptrace_scope=0` (Linux)                      | Linux uses `strace` or a fallback. macOS learns no files. Both learn hostnames with `.proxyEgress()`. Windows: contained run; hostnames via the recording proxy (host-local addresses refused), files as reported by denial capture.                                                                                                                     |
 | `.enableDryRun()`                      |   Yes   |  Yes  | Partial | No  | None (macOS), `strace` (Linux)                                              | Deny-all run with an attempted-operations report (`result.dryRun`). macOS collects kernel sandbox reports via `log show`; Linux traces with `strace`. Windows: Deny-all run reported through MXC denial capture.                                                                                                                                         |
-| `.allowExec(...)` / `.blockExec(...)`  |   Yes   |  Yes  | Partial | No  | None                                                                        | Restricts process execution. macOS uses Seatbelt; Linux uses Seccomp. Windows: enforced when the program is unreachable inside the container (bare names through `PATH`), or by `.blockFork()` on an executable; otherwise reported as not enforced.                                                                                                     |
+| `.allowExec(...)` / `.blockExec(...)`  |   Yes   |  Yes  | Partial | No  | Linux: Landlock (5.13+) for `allowExec` | Restricts process execution. macOS uses Seatbelt. Linux uses Landlock for `allowExec`, Seccomp for `blockExec("*")`, and non-executable mounts for other `blockExec` entries, which need user namespaces. Windows: enforced when the program is unreachable inside the container (bare names through `PATH`), or by `.blockFork()` on an executable; otherwise reported as not enforced. OpenBSD enforces only `blockExec("*")` and reports the rest as not enforced. |
 | `.blockFork()`                         |   Yes   |  Yes  |   Yes   | No  | None                                                                        | macOS uses Seatbelt; Linux uses Seccomp. Windows: job active-process limit. Not enforced for `.bat`/`.cmd` commands, whose two interpreter slots any child can use.                                                                                                                                                                                      |
 | `.blockInterpreters()`                 |   Yes   |  n/a  |   n/a   | No  | None                                                                        | macOS-only. Denies tclsh/wish/perl/python/ruby/SamplingTools exec + starves Tcl/Tk/Ffidl reads. No-op elsewhere.                                                                                                                                                                                                                                         |
 | `.denyPersistenceWrites()`             |   Yes   |  Yes  |   Yes   | No  | None (macOS), Unprivileged User Namespaces (Linux)                          | macOS: Seatbelt write denies on LaunchAgents/plugins/`/usr/local/bin`. Linux: already deny-by-default via Landlock allowlist. Windows: denies Startup folders, PowerShell profiles, per-user `PATH` directories and shell, git, npm and SSH configuration under broader write grants; locations that do not exist yet cannot be denied and are reported. |
@@ -578,6 +578,10 @@ interface ExecResult {
 }
 ```
 
+`exitCode` is the command's own exit code. When a signal ended the command it is 128 plus the signal number, as in a shell: 132 for SIGILL, 137 for SIGKILL, 153 for SIGXFSZ. On Linux the engine also says so in `messages`, but a command that itself exits with such a code cannot be told apart from one a signal ended, and the message says that too. In full isolation without `useReaper` the command is PID 1 of its namespace, so the kernel ignores signals it sends to itself, such as `kill -TERM $$`, unless it handles them, and `abort()` ends it with another signal than SIGABRT (SIGTRAP on arm64); use `useReaper` when that matters.
+
+On Linux a command that exceeds `maxMemory` is killed with SIGKILL, so 137 is the usual result, but the kernel may pick a child process instead and leave the command to handle that. `messages` then holds a warning such as `memory limit of 512 MB reached: the kernel killed 1 process(es) of the command`, and a similar one when `maxProcesses` stopped the command from starting a process. When a parent cgroup or the host ran out of memory instead, the warning says that the kernel killed the processes for lack of memory. After a timeout `timedOut` is true and the CLI exits with 124.
+
 ### `.runPipe(cmd, args?, options?)`
 
 Execute the sandboxed command, streaming stdout and stderr directly in real-time as the command runs. This is the recommended execution method for long-running or interactive commands (like build scripts, test runners, or command-line wrappers) where buffering output is undesirable.
@@ -621,7 +625,7 @@ Once `.run()` or `.runPipe()` has prepared a run, the view is the one recorded f
 
 | Platform | Rules applied                                                                                                                                                                                                                                                                                                                                                                                                 |
 | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Linux    | A path must be readable under both the bind mounts of full isolation (read and write paths, the working directory, `protectSystem`, `protectHome`, symlinked roots that resolve outside the allowed paths dropped, and the tmpfs of `privateTmp` and `protectHome: 'tmpfs'` over `/tmp`, `/var/tmp` and `$HOME`) and the Landlock rules on the read and write paths, so the answer holds in full and reduced isolation alike. Learn mode reads everything; dry-run reads nothing. |
+| Linux    | A path must be readable under both the bind mounts of full isolation (read and write paths, the working directory, `protectSystem`, `protectHome`, without the paths that a link which an earlier run may have planted leads out of the grants, and the tmpfs of `privateTmp` and `protectHome: 'tmpfs'` over `/tmp`, `/var/tmp` and `$HOME`) and the Landlock rules on the read and write paths, so the answer holds in full and reduced isolation alike. Learn mode reads everything; dry-run reads nothing. |
 | macOS    | The Seatbelt profile: the system read paths, the temporary directories, the working directory, the command and the read and write paths, minus hidden components (unless `.allowHidden()`), the keychain, cookie and browser stores, `/private/etc/master.passwd` and the other credential denies, the run registry, the device denies, `.blockCrypto()` and `.blockInterpreters()`. Dry-run and learn mode use their own profiles. |
 | Windows  | `%SystemRoot%`, the working directory and the read and write grants, compared case-insensitively. A grant on a volume root does not cover its subdirectories. The directory of the program, which the engine finds on `PATH`, is not included. Dry-run keeps only `%SystemRoot%` and the working directory.                                                                                                       |
 | Other    | `modeled` is `false` and no path is readable.                                                                                                                                                                                                                                                                                                                                                                  |
@@ -738,20 +742,41 @@ chmod +x "safer-exec-${OS}-${ARCH}${LIBC}"
 **Windows:** Windows 11 with the August 2026 servicing update or later, and the `@cdxgen/safer-exec-windows-*` package that carries the MXC executor. See [Windows](#windows-microsoft-execution-container) for the exact builds.
 
 **Linux Resource Limits (Cgroup v2):**
-By default, `systemd`-based distributions do not allow unprivileged users to apply CPU, Memory, or PID limits. If you want to use `.maxMemory()`, `.maxCPUCores()`, or `.maxProcesses()` on systemd distributions without running as `root`, you must enable `systemd` user delegation on your machine:
+The kernel applies limits only in a cgroup whose parent hands out the controllers, which the cgroup of a login session or a service does not do. When a limit is set and the engine's own cgroup cannot hold it, the engine asks systemd over D-Bus for a scope of its own with delegated controllers (`safer-exec-*.scope`, under the user's service manager, or under the system's for root) and moves there. No root access is needed. It does need a running user manager with a D-Bus socket at `/run/user/<uid>/bus`, which every login session has on current distributions. A user without a login session, such as a CI account, gets one with `sudo loginctl enable-linger <user>`.
+
+systemd decides which controllers a user gets. Memory and PID limits are delegated by default; CPU is missing with older systemd versions, such as the one in Ubuntu 22.04, and IO is usually missing. An administrator can add them:
 
 ```bash
-# Enable CPU, Memory, and PID delegation for user sessions
 sudo mkdir -p /etc/systemd/system/user@.service.d
-sudo sh -c 'echo -e "[Service]\nDelegate=cpu memory pids" > /etc/systemd/system/user@.service.d/delegate.conf'
+printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
 sudo systemctl daemon-reload
 
-# You may need to log out and log back in for changes to take effect.
+# Log out and back in for the change to take effect.
 ```
 
-_Note on Alpine Linux (OpenRC):_ Alpine Linux uses OpenRC as the init system instead of systemd. OpenRC mounts cgroup v2 automatically at `/sys/fs/cgroup`. The systemd user delegation configuration above is not required; resource limits will be applied directly to the cgroup hierarchy.
+The scope is outside the cgroup the engine was started in, so limits that the caller's own service or scope sets no longer cover the command. Set the same limits on the run, or set them on a slice that holds the scope, such as `user-<uid>.slice`. Stopping the caller's service ends the sandbox only through `dieWithParent`, which is on by default (see [process lifetime](#process-lifetime)).
 
-_Note: If cgroup v2 delegation is not configured or available (e.g. inside restricted Docker containers), `safer-exec` will gracefully skip the resource limits and print a warning, but will still enforce all other sandbox constraints (filesystem, network, syscalls)._
+The limits are only as strong as the command's lack of access to `/sys/fs/cgroup`. A write path that covers it or lies in it lets the command raise its limits, so the engine warns about such a grant when a limit is set, and refuses the run under `--strict`.
+
+_Note on Alpine Linux (OpenRC):_ Alpine Linux uses OpenRC as the init system instead of systemd. OpenRC mounts cgroup v2 automatically at `/sys/fs/cgroup`. There is no systemd to ask for a delegated cgroup, and the kernel does not let a cgroup that holds processes hand out controllers such as memory and IO, except the root cgroup. Resource limits therefore need the engine to run as `root` in the root cgroup of the host, with the controllers enabled there.
+
+_Note: Where a limit cannot be applied (for example in an ordinary Docker container, whose `/sys/fs/cgroup` is read-only), `safer-exec` prints a warning and runs the command without that limit; all other sandbox constraints (filesystem, network, syscalls) still hold. With `--strict` it refuses to run the command instead, whichever limit is affected._
+
+A command that is killed at its memory limit ends with exit code 137, and the engine adds a warning that names the limit (see [exit codes](#runcmd-args)).
+
+## Process lifetime
+
+At the timeout the Node wrapper kills the engine and its process group (a Linux, macOS or OpenBSD engine with `dieWithParent` is first asked to stop, so that it cleans up), and the sandboxed command dies with them, even one that started a session of its own. In full isolation every process the command started dies too. In reduced isolation there is no PID namespace: with `dieWithParent` a supervisor outside the group finds and kills all of them (not when `newSession` is off and the engine has a controlling terminal, where it has to stay in the group), and without it processes the command started can stay behind. The run then still returns, without their remaining output.
+
+With `dieWithParent`, the default in the library and the CLI, a run also ends with the process that started it. When Node.js exits, the wrapper ends the runs that are still active, on every POSIX platform. The library installs no signal handlers, so an application that a signal can end should handle it and call `process.exit()`; the CLI does this for SIGINT, SIGTERM and SIGHUP and exits with 128 plus the signal number.
+
+On Linux the engine does not depend on the wrapper for this. It asks the kernel for SIGTERM when its parent dies, and on SIGTERM, SIGINT or SIGHUP it stops the sandbox, does its usual cleanup and exits with 128 plus the signal number (a signal that the caller ignores, as under `nohup`, stays ignored). When the engine is killed with SIGKILL, the supervisor of the command kills it. Learning mode and dry runs are stopped in the same way.
+
+On macOS the engine enforces the timeout itself, and exits with 124 after it has killed the command and the processes it started. With `dieWithParent` it does the same on SIGTERM, SIGINT and SIGHUP and within half a second of the death of its parent, and exits with 128 plus the signal number. Nothing stops the command there when the engine itself is killed with SIGKILL.
+
+The OpenBSD engine does as the macOS engine does, and also stops on SIGQUIT. It has no way to follow a process that started a process group of its own and lost its parent (see [docs/platform-openbsd.md](docs/platform-openbsd.md#timeout-and-lifetime)).
+
+With `dieWithParent: false` (`--no-die-with-parent`) the command outlives the engine and the Node.js process. The timeout still applies while they live.
 
 ## Linux Isolation Modes
 
@@ -762,13 +787,20 @@ safer-exec runs in one of two modes on Linux, chosen automatically at startup:
 | **Full** (default)     | ✓ bind-mount + pivot_root | ✓             | ✓ (if `--disable-network`) | ✓       | ✓        | ✓             |
 | **Reduced** (fallback) | ✗                         | ✗             | ✗                          | ✓       | ✓        | ✓             |
 
-Full mode requires the ability to create unprivileged user namespaces (`unshare -U`). Reduced mode is used automatically when this is unavailable, and a warning is printed to stderr:
+Full mode requires the ability to create unprivileged user namespaces (`unshare -U`). Reduced mode is used automatically when this is unavailable or the engine cannot be executed in the new namespaces, and a warning is printed to stderr:
 
 ```
 safer-exec: warning: user namespaces unavailable — running with reduced isolation (seccomp + landlock only; no filesystem, PID, or network namespace isolation). Install the safer-exec AppArmor profile for full isolation.
 ```
 
-In reduced mode, seccomp-bpf syscall filtering and Landlock network confinement still apply, so fork/exec blocking, syscall restrictions, and per-host network allow-lists remain effective. Filesystem isolation (restricting visible paths via bind mounts) and `--diff` are not available.
+In reduced mode, seccomp and Landlock are all that restricts the command. Fork blocking and the syscall restrictions stay the same. How much of the rest is enforced depends on the kernel, and the engine warns about what is not:
+
+- Landlock (Linux 5.13 or later, enabled at boot) limits file access to the configured paths. Without it the command can read and write every file that the user can. Before Linux 6.2 the command can still empty files that the user can write to.
+- `disableNetwork` refuses internet sockets. With `allowLoopback` it stops only TCP connections, and only on Linux 6.7 or later.
+- Limits on ports need Linux 6.7 or later.
+- On Linux 6.12 or later the command cannot send signals to processes outside the sandbox.
+
+Hidden paths, `--diff` and `blockExec` for single programs are not available. `--strict` refuses to run in reduced mode.
 
 ## Full Isolation on Ubuntu 24.04+
 
@@ -1011,7 +1043,7 @@ Each type is capped at 256 entries per run (64 for the shared-path types); the f
 
 How each one is collected:
 
-- **`proxy-bypass-attempt`** comes from a seccomp user-notification filter (Linux 5.5+) that the inner process installs before the sandbox's own filter, and hands to the engine over a socket (`SCM_RIGHTS`). It covers `socket(AF_INET/AF_INET6, SOCK_DGRAM)`, `connect`, and `sendto` with a destination. The engine reads the destination address from the process's memory and always lets the call continue; the sandbox's own filter still wins wherever it denies a call. `sendmsg`/`sendmmsg` are not watched (they carry IPC and connected-UDP traffic where a round trip per call would cost too much), so the destination of an unconnected `sendmsg` is not seen, though the UDP socket is. Where the container profile denies `process_vm_readv` or `pidfd_getfd` (Docker's default without `CAP_SYS_PTRACE`), destinations or socket types can be missing, but the workload is unaffected. A host's loopback stub resolver (`127.0.0.53:53` under systemd-resolved) is reported like any other destination. A workload that installs its own seccomp listener (a nested container runtime) gets `EBUSY`, as the kernel allows one per process. The watch is only active with `proxyEgress` and `audit` together; `disableNetwork` already cuts off every socket family.
+- **`proxy-bypass-attempt`** comes from a seccomp user-notification filter (Linux 5.5+) that the inner process installs before the sandbox's own filter, and hands to the engine over a socket (`SCM_RIGHTS`). It covers `socket(AF_INET/AF_INET6, SOCK_DGRAM)`, `connect`, and `sendto` with a destination. The engine reads the destination address from the process's memory and always lets the call continue; the sandbox's own filter still wins wherever it denies a call. `sendmsg`/`sendmmsg` are not watched (they carry IPC and connected-UDP traffic where a round trip per call would cost too much), so the destination of an unconnected `sendmsg` is not seen, though the UDP socket is. Where the container profile denies `process_vm_readv` or `pidfd_getfd` (Docker's default without `CAP_SYS_PTRACE`), destinations or socket types can be missing, but the workload is unaffected. A host's loopback stub resolver (`127.0.0.53:53` under systemd-resolved) is reported like any other destination. A workload that installs its own seccomp listener (a nested container runtime) gets `EBUSY`, as the kernel allows one per process. HTTP tracing uses the same listener for `execve` (see [Programs that contain their TLS library](docs/crypto-tracing.md#programs-that-contain-their-tls-library)). The watch is only active with `proxyEgress` and `audit` together; `disableNetwork` already cuts off every socket family.
 - **`timing-channel-suspect`** samples the run's cgroup on Linux and its job object on Windows. On Linux an audited run gets a cgroup even without resource limits. Where the cgroup cannot be created (no delegation; under systemd, `systemd-run --user --scope -p Delegate=yes` provides it), nothing is sampled. The cgroup is a child of the engine's own, which holds the engine process, so the kernel cannot enable the io controller for it and only CPU is sampled on most hosts. macOS has no per-sandbox counter for this. It is a heuristic: a test runner that starts many short processes in a regular rhythm can trigger it too.
 - **`shared-write-path` / `shared-lock-file`**: every run records its write paths and lock files in a per-user registry in the user's cache directory (`~/.cache/safer-exec-runs` on Linux, `~/Library/Caches/safer-exec-runs` on macOS, `%LocalAppData%\safer-exec-runs` on Windows) and removes the record when it ends. Audited runs compare themselves with the other live records when they start and when they finish. The macOS profile denies the workload any access to the registry. On Linux and Windows a policy that grants the cache directory lets the workload plant or delete records, so records are read as untrusted input: links, FIFOs, oversized files and records whose name does not match their content are skipped. Runs started with an older version of safer-exec do not register.
 
@@ -1038,9 +1070,9 @@ console.log(result.dryRun.events); // [{ type: "file-write", path: "/proj/node_m
 Restrict which executables the sandboxed process can run, block specific binaries, prevent forking, or trace all child processes.
 
 ```js
-// Allow only specific executables
+// Allow only specific executables. npm scripts run through sh.
 const result = await new SaferExec()
-  .allowExec("node", "npx", "corepack")
+  .allowExec("node", "npx", "sh")
   .run("npm", ["install"]);
 
 // Block specific executables (takes precedence over allow list)
@@ -1057,7 +1089,17 @@ const result = await new SaferExec().traceExec().run("npm", ["install"]);
 console.log(result.auditLog); // process-exec entries with command lines and PIDs
 ```
 
-On macOS these map to Seatbelt `process-exec` and `process-fork` rules. On Linux they add seccomp-bpf filters for `clone`, `fork`, `vfork`, and `execve` syscalls.
+`allowExec` limits which programs may start. The command itself is always allowed. A name stands for every program of that name in the command's `PATH`, in `/bin`, `/usr/bin` and `/usr/local/bin`, and on macOS in the active developer directory. A path allows that file, and a directory allows every program below it. For a script, the interpreter on its `#!` line is allowed as well, including the program that `env` starts. A script in a writable path or in the working directory is the exception, because an earlier run may have written it: list its interpreter too, as in `allowExec("eslint", "node")`. The engine warns when one is missing. Everything else has to be listed, such as the `sh` that npm runs scripts with. An entry that matches no program gives a warning, and `"*"` allows every program.
+
+`blockExec` stops the programs it names, for the command and for everything the command starts. A name is looked up as for `allowExec`, and in the directories that `allowExec` lists; a link stands for the file it leads to, and a directory for everything below it. A copy under another name still runs, so prefer `allowExec` when you know what a command needs. On OpenBSD only `"*"` works, and the engine warns about other entries. On Linux, `blockExec` needs user namespaces. In reduced isolation the engine warns that child processes are not stopped. A blocked program in a writable path cannot be removed or replaced during the run. One command of a multi-call program such as BusyBox cannot be blocked alone: the engine warns, and a strict run fails.
+
+`blockExec` takes precedence, so `allowExec` adds nothing to a policy with `blockExec: ["*"]`, which most built-in policies have.
+
+On Linux, `allowExec` needs Landlock (kernel 5.13 or later). Where it cannot be enforced, on older Linux kernels, on Windows without `blockFork` and on OpenBSD, the engine warns and a strict run fails.
+
+The list applies to program files, not to what an allowed program does. An allowed interpreter runs any script it can read. On Linux the dynamic loader has to be allowed for programs that use it, and it can start any program that the command can read. A program with several functions, such as BusyBox, is one file: allowing `sh` on Alpine allows all of its commands. Do not list a program in a path that the command can write to, because the command can replace it.
+
+On macOS these map to Seatbelt `process-exec` and `process-fork` rules. Seatbelt sees a command of a multi-call program as the program itself, so `blockExec` cannot stop such a name: the engine warns and a strict run fails. On Linux they add seccomp-bpf filters for `clone`, `fork`, `vfork`, and `execve` syscalls.
 
 ## Filesystem Diffing
 
@@ -1088,7 +1130,15 @@ console.log(result.learnedPolicy);
 //   allowIPs: ["93.184.216.34"], allowPorts: [443] }
 ```
 
-On Linux the learner uses strace to capture file opens, stat calls, and network connects. If strace is not available it falls back to pre/post filesystem snapshots and `/proc/net/tcp` scanning. On macOS it uses Seatbelt trace rules.
+On Linux the learner uses strace to capture file opens, stat calls, and network connects. If strace is not available it falls back to pre/post filesystem snapshots and `/proc/net/tcp` scanning. On macOS it uses Seatbelt trace rules, for which macOS 15 writes no trace, so files are not learned there.
+
+With `--proxy-egress` the run goes through a recording [egress proxy](#egress-proxy--hostname-pinned-network-egress---proxy-egress), and the learned policy names the hosts instead of their addresses:
+
+```bash
+safer-exec --learn --proxy-egress --learn-output=policy.json -- npm install
+```
+
+The recording proxy allows every public host and refuses loopback, link-local (cloud metadata) and multicast addresses.
 
 ### Policy file round-trip
 
@@ -1135,7 +1185,7 @@ OS Capabilities
 ────────────────────────────────────────────────────────
   ✓ Sandbox Exec              sandbox-exec is in PATH
   ✓ Seatbelt Profile          Seatbelt (Sandbox) profile generation via sandbox-exec
-  ✓ Rlimit As                 max address space: 9223372036854775807 bytes
+  ✗ Rlimit As                 the kernel refuses a memory limit: invalid argument
   ✓ Rlimit Cpu                max CPU time: 9223372036854775807 seconds
   ✓ Rlimit Nproc              max processes: 9223372036854775807
   ✓ Dyld Insert Libraries     DYLD_INSERT_LIBRARIES supported (SIP-restricted)
@@ -1145,13 +1195,13 @@ SaferExec Features
 ────────────────────────────────────────────────────────
   ✓ Network Isolation         ✓ Exec Control               ✓ Audit Tracing
   ✓ File Read Restriction     ✓ Fork Control               ✓ Filesystem Diff
-  ✓ File Write Restriction    ✓ Memory Limit               ✓ Learning Mode
+  ✓ File Write Restriction    ✗ Memory Limit               ✓ Learning Mode
   ✓ CPU Limit                 ✓ Process Limit              ✓ Strict Mode
   ✓ Crypto Control            ✓ FIPS Detection             ✓ GPU Control
   ✓ TPM Control               ✓ Anti-VM Spoofing           ✓ Library Tracing
   ✗ HTTP URL Tracing          ✗ Allow URL Rules
 
-  Summary: 18/20 features supported
+  Summary: 17/20 features supported
 ```
 
 Use the API to get structured data:
@@ -1214,7 +1264,7 @@ safer-exec --trace-libraries --audit -- python3 script.py
 
 ## HTTPS URL Tracing (`--trace-http-urls`)
 
-Enable opt-in capture of outbound HTTPS request URLs and methods by attaching eBPF uprobes to TLS write functions. Because the uprobes fire _before_ encryption, the plaintext request headers are captured without needing a CA certificate or man-in-the-middle proxy.
+Enable opt-in capture of outbound HTTPS request URLs and methods by attaching eBPF uprobes to TLS write functions. Because the uprobes read the data that the program hands to the library, the plaintext request headers are captured without needing a CA certificate or man-in-the-middle proxy.
 
 Both **HTTP/1.x** and **HTTP/2** are supported:
 
@@ -1225,7 +1275,7 @@ Both **HTTP/1.x** and **HTTP/2** are supported:
 
 - Linux kernel ≥ 5.8 (BPF ring buffer support), `amd64` or `arm64`
 - `CAP_BPF`, `CAP_PERFMON` and `CAP_SYS_ADMIN` in the init user namespace (run as root, or grant them to the engine with `setcap`). The kernel requires `CAP_SYS_ADMIN` for the probes on TLS libraries
-- Supported TLS libraries: OpenSSL/BoringSSL (`libssl.so`), GnuTLS (`libgnutls.so`), Go's built-in `crypto/tls`
+- Supported TLS libraries: OpenSSL/BoringSSL (`libssl.so`, or inside the program as in Node.js), GnuTLS (`libgnutls.so`), Go's built-in `crypto/tls`. A program that contains its TLS library is covered whether it is the command or is started by it: on kernels 5.5+ and with full isolation, a new program is held in `execve` until its probes are attached; see [Programs that contain their TLS library](docs/crypto-tracing.md#programs-that-contain-their-tls-library) for the limits
 
 When the requirements are not met, the engine prints a warning and the command runs without HTTP tracing.
 
@@ -1731,7 +1781,7 @@ safer-exec: warning: sensitive environment variables detected: GITHUB_TOKEN, MY_
 Three defense-in-depth features are now **enabled by default** (Linux-only, fall back gracefully):
 
 - **Minimal /dev** — Essential device nodes from a fresh tmpfs (safer than inheriting host /dev)
-- **Die-with-parent** — Sandbox killed when parent exits (PR_SET_PDEATHSIG, prevents orphaned processes)
+- **Die-with-parent** — Sandbox stopped when the engine or its parent ends (parent death signal and a pipe to a supervisor, prevents orphaned processes)
 - **New session** — Terminal disconnected via setsid() to block SIGHUP/SIGINT injection
 
 Additional opt-in hardening features:
@@ -1757,7 +1807,7 @@ Verify the profile is loaded with `safer-exec diagnostics` — look for "AppArmo
 
 ### Landlock Filesystem Rules
 
-In addition to Landlock network confinement, Landlock filesystem access rules is used as a defense-in-depth layer. Read and write paths declared in the policy are enforced at the kernel level, catching symlink escapes and missed bind-mount paths. Requires Landlock ABI v3+ (Linux kernel >= 5.13).
+In addition to Landlock network confinement, Landlock filesystem access rules are used as a defense-in-depth layer. Read and write paths declared in the policy are enforced at the kernel level, catching symlink escapes and missed bind-mount paths. Requires Landlock ABI v3 (Linux 6.2 or later). In [reduced isolation](#linux-isolation-modes), where nothing else protects the files, the rules are used from ABI v1 (Linux 5.13).
 
 ### Cgroup v2 IO Limiting
 
@@ -1790,6 +1840,8 @@ Policy files can extend built-in policies using the `extends` field. The base po
 | Linux    | Namespaces + seccomp + Landlock + cgroup | Production   |
 | OpenBSD  | `unveil(2)` + `pledge(2)`                | Experimental |
 | Windows  | MXC process container + job objects      | Preview      |
+
+OpenBSD restricts paths, cuts the network with `disableNetwork`, limits memory and processes, blocks fork and `blockExec("*")`, enforces the timeout and ends the run with its caller under `dieWithParent`. It cannot restrict hosts or ports and observes nothing, so such options, `allowHosts` among them, give a warning and fail a strict run. See [docs/platform-openbsd.md](docs/platform-openbsd.md).
 
 ## Development
 

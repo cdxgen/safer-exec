@@ -187,12 +187,79 @@ int follow_exit(struct bpf_raw_tracepoint_args *ctx)
     return 0;
 }
 
+/* The part of struct pid that holds the number of a process in each PID
+ * namespace it is visible in, from the initial one (level 0) to its own. */
+struct upid {
+    int nr;
+} __attribute__((preserve_access_index));
+
+struct pid {
+    unsigned int level;
+    struct upid numbers[1];
+} __attribute__((preserve_access_index));
+
+struct task_struct___pid {
+    struct pid *thread_pid;
+} __attribute__((preserve_access_index));
+
+/* The PID namespace level of the tracer, so that it is told PIDs it can find in
+ * its own /proc. */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __type(key, __u32);
+    __type(value, __u32);
+    __uint(max_entries, 1);
+} self_level SEC(".maps");
+
+/* PIDs, as the tracer sees them, of followed processes that started a program. */
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 64 * 1024);
+} exec_events SEC(".maps");
+
+/* Runs in the process that called execve, once the new program is in place and
+ * before its first instruction. */
+SEC("raw_tracepoint/sched_process_exec")
+int follow_exec(struct bpf_raw_tracepoint_args *ctx)
+{
+    __u32 tgid = bpf_get_current_pid_tgid() >> 32;
+    if (!bpf_map_lookup_elem(&pid_filter, &tgid))
+        return 0;
+
+    __u32 key = 0;
+    __u32 *level = bpf_map_lookup_elem(&self_level, &key);
+    if (!level)
+        return 0;
+
+    struct task_struct___pid *task = (void *)bpf_get_current_task();
+    struct pid *pid = BPF_CORE_READ(task, thread_pid);
+    if (!pid || *level > BPF_CORE_READ(pid, level))
+        return 0;
+
+    /* The size of struct upid differs from the one declared above. */
+    struct upid *upid = (void *)__builtin_preserve_access_index(&pid->numbers) +
+                        (__u64)*level * bpf_core_type_size(struct upid);
+    __u32 nr = BPF_CORE_READ(upid, nr);
+    if (!nr)
+        return 0;
+
+    if (bpf_ringbuf_output(&exec_events, &nr, sizeof(nr), 0))
+        count_lost();
+    return 0;
+}
+
 /* Run once through BPF_PROG_TEST_RUN, which executes it in the calling
  * process. This gives the caller's TGID as the probes see it, which is not
- * what getpid() returns inside a PID namespace. */
+ * what getpid() returns inside a PID namespace, and the level of that
+ * namespace. */
 SEC("raw_tracepoint/follow_self")
 int follow_self(void *ctx)
 {
+    __u32 key = 0;
+    struct task_struct___pid *task = (void *)bpf_get_current_task();
+    __u32 level = BPF_CORE_READ(task, thread_pid, level);
+    bpf_map_update_elem(&self_level, &key, &level, BPF_ANY);
+
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
     __u8 state = PID_FOLLOW_ONLY;
     return bpf_map_update_elem(&pid_filter, &pid, &state, BPF_ANY) != 0;
@@ -263,48 +330,189 @@ static __always_inline int capture(void *buf_ptr, __u32 buf_len, __u8 source, __
     return 0;
 }
 
+/* ── Writes that may have to be repeated ─────────────────────────────────
+ * On a non-blocking connection a call fails when the library has to wait, for
+ * the handshake for example, and the caller repeats it with the same data. A
+ * write is therefore recorded when it returns, with what the library took.
+ *
+ * The stack pointer tells apart the calls of a thread that are nested: the
+ * connection to an HTTPS proxy carries the writes of another connection.
+ */
+struct write_key {
+    __u64 pid_tgid;
+    __u64 sp;
+};
+
+struct write_args {
+    __u64 conn_id;
+    __u64 buf;
+    __u64 written; /* SSL_write_ex: where it stores the number of bytes;
+                    * gnutls_record_send: the size of the data */
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, struct write_key);
+    __type(value, struct write_args);
+    __uint(max_entries, 4096);
+} write_calls SEC(".maps");
+
+/* The return address lies on the stack of x86, and is gone on return. */
+#if defined(__TARGET_ARCH_x86)
+#define RETURN_ADDRESS_SIZE 8
+#else
+#define RETURN_ADDRESS_SIZE 0
+#endif
+
+static __always_inline int write_enter(struct pt_regs *ctx, __u64 written)
+{
+    struct write_key key = {
+        .pid_tgid = bpf_get_current_pid_tgid(),
+        .sp = PT_REGS_SP(ctx) + RETURN_ADDRESS_SIZE,
+    };
+    struct write_args args = {
+        .conn_id = (unsigned long)PT_REGS_PARM1(ctx),
+        .buf = (unsigned long)PT_REGS_PARM2(ctx),
+        .written = written,
+    };
+    if (is_traced(key.pid_tgid >> 32))
+        bpf_map_update_elem(&write_calls, &key, &args, BPF_ANY);
+    return 0;
+}
+
+/* Copies the arguments of the call that returns, and reports whether they are
+ * known. */
+static __always_inline int write_exit(struct pt_regs *ctx, struct write_args *args)
+{
+    struct write_key key = {
+        .pid_tgid = bpf_get_current_pid_tgid(),
+        .sp = PT_REGS_SP(ctx),
+    };
+    struct write_args *saved = bpf_map_lookup_elem(&write_calls, &key);
+    if (!saved)
+        return 0;
+    *args = *saved;
+    bpf_map_delete_elem(&write_calls, &key);
+    return 1;
+}
+
 /* ── OpenSSL / BoringSSL ─────────────────────────────────────────────────
  * int SSL_write(SSL *ssl, const void *buf, int num)
- * PARM1 = SSL* (used as conn_id to key per-connection HPACK state)
+ * Returns the number of bytes written, or 0 or less. SSL* is the conn_id that
+ * keys the HPACK state of the connection.
  */
 SEC("uprobe/SSL_write")
+int probe_ssl_write_entry(struct pt_regs *ctx)
+{
+    return write_enter(ctx, 0);
+}
+
+SEC("uretprobe/SSL_write")
 int probe_ssl_write(struct pt_regs *ctx)
 {
-    __u64  conn_id = (unsigned long)PT_REGS_PARM1(ctx);
-    void  *buf     = (void *)PT_REGS_PARM2(ctx);
-    __u32  num     = (__u32)(unsigned long)PT_REGS_PARM3(ctx);
-    return capture(buf, num, SOURCE_SSL_WRITE, conn_id);
+    struct write_args args;
+    int written = (int)PT_REGS_RC(ctx);
+    if (!write_exit(ctx, &args) || written <= 0)
+        return 0;
+    return capture((void *)(unsigned long)args.buf, written, SOURCE_SSL_WRITE, args.conn_id);
 }
 
 /* int SSL_write_ex(SSL *s, const void *buf, size_t num, size_t *written)
- * PARM1 = SSL* (conn_id)
- * PARM2 = buf
- * PARM3 = num
+ * Returns 1 on success.
  */
 SEC("uprobe/SSL_write_ex")
+int probe_ssl_write_ex_entry(struct pt_regs *ctx)
+{
+    return write_enter(ctx, (unsigned long)PT_REGS_PARM4(ctx));
+}
+
+SEC("uretprobe/SSL_write_ex")
 int probe_ssl_write_ex(struct pt_regs *ctx)
 {
-    __u64  conn_id = (unsigned long)PT_REGS_PARM1(ctx);
-    void  *buf     = (void *)PT_REGS_PARM2(ctx);
-    __u32  num     = (__u32)(unsigned long)PT_REGS_PARM3(ctx);
-    return capture(buf, num, SOURCE_SSL_WRITE, conn_id);
+    struct write_args args;
+    __u64 written = 0;
+    if (!write_exit(ctx, &args) || (int)PT_REGS_RC(ctx) != 1)
+        return 0;
+    if (bpf_probe_read_user(&written, sizeof(written), (void *)(unsigned long)args.written) < 0)
+        return 0;
+    if (written > MAX_BUF_SIZE)
+        written = MAX_BUF_SIZE;
+    return capture((void *)(unsigned long)args.buf, written, SOURCE_SSL_WRITE, args.conn_id);
 }
 
 /* ── GnuTLS ─────────────────────────────────────────────────────────────
  * ssize_t gnutls_record_send(session, const void *data, size_t sizeofdata)
- * PARM1 = session handle (used as conn_id)
+ * Returns the number of bytes sent, or a negative error. With one of the two
+ * below, GnuTLS has queued the data already, and the caller repeats the call
+ * with the same data or with none. The first call is recorded and the
+ * repetitions are not.
  */
+#define GNUTLS_E_AGAIN       (-28)
+#define GNUTLS_E_INTERRUPTED (-52)
+
+struct gnutls_key {
+    __u64 pid;
+    __u64 session;
+};
+
+/* The sessions with queued data. */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, struct gnutls_key);
+    __type(value, __u8);
+    __uint(max_entries, 4096);
+} gnutls_queued SEC(".maps");
+
 SEC("uprobe/gnutls_record_send")
+int probe_gnutls_send_entry(struct pt_regs *ctx)
+{
+    return write_enter(ctx, (unsigned long)PT_REGS_PARM3(ctx));
+}
+
+SEC("uretprobe/gnutls_record_send")
 int probe_gnutls_send(struct pt_regs *ctx)
 {
-    __u64  conn_id = (unsigned long)PT_REGS_PARM1(ctx);
-    void  *buf     = (void *)PT_REGS_PARM2(ctx);
-    __u32  num     = (__u32)(unsigned long)PT_REGS_PARM3(ctx);
-    return capture(buf, num, SOURCE_GNUTLS_SEND, conn_id);
+    struct write_args args;
+    __s64 sent = (__s64)PT_REGS_RC(ctx);
+    if (!write_exit(ctx, &args))
+        return 0;
+
+    struct gnutls_key key = {
+        .pid = bpf_get_current_pid_tgid() >> 32,
+        .session = args.conn_id,
+    };
+    int repeated = bpf_map_lookup_elem(&gnutls_queued, &key) != 0;
+    if (sent == GNUTLS_E_AGAIN || sent == GNUTLS_E_INTERRUPTED) {
+        __u8 queued = 1;
+        if (!repeated)
+            bpf_map_update_elem(&gnutls_queued, &key, &queued, BPF_ANY);
+        sent = args.written;
+    } else if (repeated) {
+        bpf_map_delete_elem(&gnutls_queued, &key);
+    }
+    if (repeated || sent <= 0)
+        return 0;
+    if (sent > MAX_BUF_SIZE)
+        sent = MAX_BUF_SIZE;
+    return capture((void *)(unsigned long)args.buf, sent, SOURCE_GNUTLS_SEND, args.conn_id);
+}
+
+/* The address of a session that ends can be given to the next one. */
+SEC("uprobe/gnutls_deinit")
+int probe_gnutls_deinit(struct pt_regs *ctx)
+{
+    struct gnutls_key key = {
+        .pid = bpf_get_current_pid_tgid() >> 32,
+        .session = (unsigned long)PT_REGS_PARM1(ctx),
+    };
+    bpf_map_delete_elem(&gnutls_queued, &key);
+    return 0;
 }
 
 /* ── Go crypto/tls (*Conn).Write ─────────────────────────────────────────
  * func (c *Conn) Write(b []byte) (int, error)
+ * It blocks, so a call is never repeated and can be recorded at its entry. A
+ * return probe would break Go, which moves its stacks.
  * The symbol name "go_tls_conn_write" is a placeholder; the Go loader
  * resolves the real mangled symbol from the target binary's symbol table.
  * The receiver pointer (*Conn) serves as conn_id.

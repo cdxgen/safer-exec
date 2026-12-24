@@ -9,6 +9,7 @@
 
 import { describe, it } from 'node:test';
 import strict from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { SaferExec } from './index.js';
 import { findOnWindowsPath } from './runner.js';
 import { tmpdir } from 'node:os';
@@ -519,7 +520,11 @@ describe('Next Improvements API', () => {
         try { unlinkSync(path); } catch {}
       }
     });
-    it('should run a command with the egress proxy enabled (allowed host)', async () => {
+    it('should run a command with the egress proxy enabled (allowed host)', async (t) => {
+      if (spawnSync('curl', ['--version']).error) {
+        t.skip('needs curl');
+        return;
+      }
       const result = await new SaferExec()
         .proxyEgress()
         .allowHosts('registry.npmjs.org')

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -169,11 +170,15 @@ func isUserNamespaceRestricted() bool {
 	return cmd.Run() != nil
 }
 
-// isUnshareFlagSupported checks whether the system's unshare binary supports
-// the given flag (e.g., "-t" for time namespace, "-i" for IPC namespace).
-// Returns true if `unshare <flag> /bin/true` succeeds.
+// userNamespacesRestricted is isUserNamespaceRestricted. Tests replace it to
+// run in reduced isolation.
+var userNamespacesRestricted = isUserNamespaceRestricted
+
+// isUnshareFlagSupported checks whether the kernel and the system's unshare
+// binary support the namespace of the given flag ("-T" for time, "-i" for IPC).
+// An ordinary user can only create one together with a user namespace.
 func isUnshareFlagSupported(flag string) bool {
-	cmd := exec.Command(unshareTool(), flag, "/bin/true")
+	cmd := exec.Command(unshareTool(), "-U", "-r", flag, "/bin/true")
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	return cmd.Run() == nil
@@ -181,7 +186,18 @@ func isUnshareFlagSupported(flag string) bool {
 
 // run forks the Go binary using the system 'unshare' to bypass Go's multi-threading EINVAL issues.
 // If user namespaces are unavailable it falls back to reduced isolation (seccomp + landlock only).
-func run(cfg config.ExecConfig) error {
+func run(cfg config.ExecConfig) (err error) {
+	life, err := newLifetime(cfg)
+	if err != nil {
+		return err
+	}
+	// Deferred first, so that it runs after the cleanup.
+	defer func() {
+		if stopped := life.err(); stopped != nil {
+			err = stopped
+		}
+		life.close()
+	}()
 	reg := registerRun(cfg)
 	defer reg.close()
 	if cfg.EnableAudit {
@@ -189,11 +205,17 @@ func run(cfg config.ExecConfig) error {
 		defer func() { emitDetections(reg.check()) }()
 	}
 	if cfg.EnableLearn {
-		return runLearn(cfg)
+		return runLearn(cfg, life)
+	}
+	if err := prepareLimits(cfg); err != nil {
+		return err
+	}
+	if err := checkCgroupGrants(cfg); err != nil {
+		return err
 	}
 	// Handle dry-run mode
 	if cfg.EnableDryRun {
-		return runDryRun(cfg)
+		return runDryRun(cfg, life)
 	}
 	// Take pre-execution snapshot for filesystem diffing
 	var beforeSnap fsdiff.Snapshot
@@ -247,7 +269,7 @@ func run(cfg config.ExecConfig) error {
 		return fmt.Errorf("marshaling config: %w", err)
 	}
 
-	selfPath, err := os.Executable()
+	selfPath, err := engineExecutable()
 	if err != nil {
 		return fmt.Errorf("finding self: %w", err)
 	}
@@ -303,8 +325,8 @@ func run(cfg config.ExecConfig) error {
 	}
 	// reduced runs the command in reduced isolation and reports its results.
 	reduced := func() error {
-		err := runReduced(cfg, cfgJSON, selfPath, proxy, httpTracer, followed, &httpEvents, &httpEventsDone, &stopPIDRefresh)
-		if err == nil {
+		err := runReduced(cfg, life, cfgJSON, selfPath, proxy, httpTracer, followed, &httpEvents, &httpEventsDone, &stopPIDRefresh)
+		if err == nil || killedBySignal(err) {
 			emitDiff()
 		}
 		reportTrace()
@@ -341,7 +363,7 @@ func run(cfg config.ExecConfig) error {
 	// Fall back to reduced isolation when user namespaces are blocked by kernel policy.
 	// Reduced mode skips mount/PID/network/UTS namespace isolation and filesystem pivot,
 	// but still applies seccomp-bpf syscall filtering and Landlock network confinement.
-	if isUserNamespaceRestricted() {
+	if userNamespacesRestricted() {
 		if auditR != nil {
 			auditR.Close()
 		}
@@ -359,9 +381,10 @@ func run(cfg config.ExecConfig) error {
 	}
 
 	// Use system unshare to create namespaces before Go starts
-	unshareArgs := []string{"-U", "-m", "-p", "--fork", "-u", "-r"}
-	if isUnshareFlagSupported("-t") {
-		unshareArgs = append(unshareArgs, "-t")
+	// (the PID namespace comes from spawnInit)
+	unshareArgs := []string{"-U", "-m", "--fork", "-u", "-r"}
+	if isUnshareFlagSupported("-T") {
+		unshareArgs = append(unshareArgs, "-T")
 	}
 	if isUnshareFlagSupported("-i") {
 		unshareArgs = append(unshareArgs, "-i")
@@ -369,7 +392,7 @@ func run(cfg config.ExecConfig) error {
 	if cfg.DisableNetwork {
 		unshareArgs = append(unshareArgs, "-n")
 	}
-	unshareArgs = append(unshareArgs, "--", selfPath, "--init")
+	unshareArgs = append(unshareArgs, "--", selfPath, spawnInitArg)
 
 	// Write config to a temp file to avoid exposing secrets in /proc/self/environ.
 	// Falls back to env var if temp file cannot be created.
@@ -381,6 +404,11 @@ func run(cfg config.ExecConfig) error {
 	} else {
 		envVar = fmt.Sprintf("SAFER_EXEC_CONFIG=%s", string(cfgJSON))
 	}
+	startPipe, err := newStartedPipe()
+	if err != nil {
+		return err
+	}
+	defer startPipe.close()
 	cmd := exec.Command(unshareTool(), unshareArgs...)
 	cmd.Env = append(config.FilteredEnviron(), envVar)
 	if cfg.EnableAudit {
@@ -392,13 +420,22 @@ func run(cfg config.ExecConfig) error {
 	libPipe := newLibLoadPipe(cfg)
 	libPipe.attach(cmd)
 	defer libPipe.finish()
-	cgWatch, egress := attachDetections(cfg, cmd, proxy)
+	cgWatch, egress := attachDetections(cfg, cmd, proxy, holdExecs(httpTracer, followed)...)
 	attachReportToInner(cmd)
+	startPipe.attach(cmd)
+	life.attach(cmd)
 
 	if cfg.WorkingDir != "" {
 		cmd.Dir = cfg.WorkingDir
 	}
 
+	if life.stopped() != 0 {
+		if httpTracer != nil {
+			httpTracer.Close()
+		}
+		egress.abandon()
+		return life.err()
+	}
 	if err := cmd.Start(); err != nil {
 		if cfg.EnableAudit && auditR != nil {
 			auditR.Close()
@@ -472,12 +509,17 @@ func run(cfg config.ExecConfig) error {
 			if cfg.EnableAudit && auditR != nil {
 				collectAuditLog(auditR)
 			}
-			code := exitErr.ExitCode()
-			if code == 126 || code == 127 {
-				// unshare failed to execute the binary (126) or command not found (127).
+			code := exitCodeOf(exitErr.ProcessState)
+			if (code == 126 || code == 127) && !startPipe.started() && life.stopped() == 0 {
+				// unshare could not execute the engine (126) or did not find it (127).
 				// This can happen on systems where user+mount namespaces block exec
 				// (e.g. OrbStack VMs, certain container runtimes). Fall back to
-				// reduced isolation mode instead of failing.
+				// reduced isolation mode instead of failing. A command that ends
+				// with one of these codes itself has run, and must not run again.
+				if cfg.Strict {
+					closeHTTPTracer()
+					return fmt.Errorf("the engine could not run in new namespaces (unshare exit code %d)", code)
+				}
 				warnf("unshare namespace exec failed (exit %d) — falling back to reduced isolation mode", code)
 				// Clean up the audit pipe created for this attempt; runReduced creates its own.
 				if auditR != nil {
@@ -487,19 +529,17 @@ func run(cfg config.ExecConfig) error {
 				// continues working in reduced isolation mode.
 				return reduced()
 			}
-			if code == 132 || code == 137 || code == 153 {
-				closeHTTPTracer()
-				// Output diff even if killed by limits
-				emitDiff()
-				reportTrace()
-				return nil
-			}
 			closeHTTPTracer()
-			reportTrace()
-			if code == -1 {
-				infof("process killed by signal: %v", exitErr.ProcessState.String())
+			err := &ExitError{Code: code}
+			if killedBySignal(err) {
+				// Report the changes of a command stopped by a limit too.
+				emitDiff()
 			}
-			return &ExitError{Code: code}
+			reportTrace()
+			if life.stopped() == 0 {
+				noteSignalExit(code)
+			}
+			return err
 		}
 		closeHTTPTracer()
 		reportTrace()
@@ -588,8 +628,7 @@ func attachCommandProbes(tracer httptrace.Tracer, cfg config.ExecConfig) {
 		}
 	}
 	for p := range probeTargets {
-		_ = tracer.AttachStaticOpenSSL(p)
-		_ = tracer.AttachGoTLS(p)
+		_ = tracer.AttachProgram(p)
 	}
 }
 
@@ -855,8 +894,21 @@ func warnTraceGaps(tracer httptrace.Tracer, crypto bool, httpEvents []config.HTT
 }
 
 // runLearn executes the command in learning mode using strace to observe behavior.
-func runLearn(cfg config.ExecConfig) error {
+func runLearn(cfg config.ExecConfig, life *lifetime) error {
 	l := learner.New()
+	if life != nil {
+		l.Prepare = life.supervise
+		l.Stopped = func() bool { return life.stopped() != 0 }
+	}
+
+	proxy, err := startLearningProxy(cfg)
+	if err != nil {
+		return err
+	}
+	if proxy != nil {
+		defer proxy.Close()
+		l.UseProxy(proxy.port, proxy.envVars())
+	}
 
 	// Auto-enable HTTP URL tracing if crypto tracing is requested
 	if cfg.TraceCrypto && !cfg.TraceHTTPURLs {
@@ -897,6 +949,9 @@ func runLearn(cfg config.ExecConfig) error {
 		<-httpEntriesDone
 	}
 
+	if life.stopped() != 0 {
+		return life.err()
+	}
 	if err != nil {
 		return fmt.Errorf("learning mode: %w", err)
 	}
@@ -906,6 +961,10 @@ func runLearn(cfg config.ExecConfig) error {
 	// The learner already merged (and wrote) the on-disk policy file without
 	// these flags, so write the overlaid result back when merging was active.
 	policy = config.OverlayExecConfigToPolicy(cfg, policy)
+	if proxy != nil {
+		proxy.flushViolations()
+		config.AddProxyTargets(policy, proxy.connectedTargets(), false)
+	}
 
 	// The crypto result comes first: building it completes the entries.
 	var cryptoResult *config.CryptoResult
@@ -914,6 +973,9 @@ func runLearn(cfg config.ExecConfig) error {
 			cryptoResult = buildCryptoResult(httpTracer, httpEntries, cfg.CryptoProbeMode == "operations")
 		}
 		warnTraceGaps(httpTracer, cfg.TraceCrypto, httpEntries)
+	}
+	if proxy != nil && cfg.TraceCrypto {
+		cryptoResult = withProxyCiphers(cryptoResult, "linux", proxy)
 	}
 	addTracedObservations(policy, httpEntries, cryptoResult)
 	if cfg.PolicyFilePath != "" {
@@ -935,7 +997,7 @@ func runLearn(cfg config.ExecConfig) error {
 // attempted file/network/exec operation is captured into the DRYRUN report —
 // Landlock denials are silent (plain EACCES), so without the tracer there is
 // nothing to observe.
-func runDryRun(cfg config.ExecConfig) error {
+func runDryRun(cfg config.ExecConfig, life *lifetime) error {
 	cfgJSON, err := json.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("marshaling config: %w", err)
@@ -970,7 +1032,10 @@ func runDryRun(cfg config.ExecConfig) error {
 	} else {
 		cmd = exec.Command(selfPath, "--init-dryrun")
 	}
-	cmd.Env = append(config.BuildEnv(cfg.Env), "SAFER_EXEC_CONFIG="+string(cfgJSON))
+	// The inner process creates the cgroup under this name and execs the
+	// command, so this process removes it.
+	cg, env := prepareCgroupWatch(cfg, append(config.BuildEnv(cfg.Env), "SAFER_EXEC_CONFIG="+string(cfgJSON)))
+	cmd.Env = env
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -995,7 +1060,13 @@ func runDryRun(cfg config.ExecConfig) error {
 		attachReportToInner(cmd)
 	}
 
+	life.supervise(cmd)
+	if life.stopped() != 0 {
+		return life.err()
+	}
+
 	if err := cmd.Start(); err == nil {
+		defer func() { emitDetections(cg.finish(cfg)) }()
 		if auditR != nil {
 			cmd.ExtraFiles[0].Close()
 		}
@@ -1008,6 +1079,10 @@ func runDryRun(cfg config.ExecConfig) error {
 	var events []config.DryRunEvent
 	if straceFile != "" {
 		events = parseStraceDryRunEvents(straceFile)
+		// The child writes the resource limits before it runs the command.
+		events = slices.DeleteFunc(events, func(ev config.DryRunEvent) bool {
+			return strings.HasPrefix(ev.Path, cgroupV2Root) && strings.Contains(ev.Path, "/"+cg.name)
+		})
 	}
 	result := buildDryRunResult(events, cfg.Cmd, cfg.Args)
 	data, _ := json.Marshal(result)
@@ -1194,7 +1269,7 @@ func deduplicateHTTPAccess(entries []config.HTTPAccessEntry) []config.HTTPAccess
 // runReduced executes the target command with reduced isolation when user namespaces
 // are unavailable. It spawns self with --init-reduced, which applies seccomp-bpf and
 // Landlock network confinement without any namespace or filesystem isolation.
-func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *egressProxy, httpTracer httptrace.Tracer, followed bool, httpEvents *[]config.HTTPAccessEntry, httpEventsDone *<-chan struct{}, stopPIDRefresh *chan struct{}) error {
+func runReduced(cfg config.ExecConfig, life *lifetime, cfgJSON []byte, selfPath string, proxy *egressProxy, httpTracer httptrace.Tracer, followed bool, httpEvents *[]config.HTTPAccessEntry, httpEventsDone *<-chan struct{}, stopPIDRefresh *chan struct{}) error {
 	// Filesystem diffing requires OverlayFS (mount namespace). Skip and warn.
 	if cfg.EnableDiff {
 		warnf("--diff requires mount namespace isolation; skipped in reduced isolation mode")
@@ -1232,7 +1307,14 @@ func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *e
 	} else {
 		envVar = fmt.Sprintf("SAFER_EXEC_CONFIG=%s", string(cfgJSON))
 	}
-	cmd := exec.Command(selfPath, "--init-reduced")
+	// The supervisor kills the command if the engine's process group is killed
+	// and the command has left it, as with newSession.
+	cmd := exec.Command(selfPath, spawnInitArg, selfPath, "--init-reduced")
+	// There is no PID namespace that would end with the supervisor, so with
+	// dieWithParent it has to outlive that kill to find the command's other
+	// processes. With a controlling terminal and without newSession it stays:
+	// the command would be in the background and stop when it reads.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: cfg.DieWithParent && (cfg.NewSession || !hasTerminal())}
 	cmd.Env = append(config.FilteredEnviron(), envVar)
 	if cfg.EnableAudit {
 		cmd.Env = append(cmd.Env, "SAFER_EXEC_AUDIT_FD=3")
@@ -1245,11 +1327,19 @@ func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *e
 	defer libPipe.finish()
 	cgWatch, egress := attachDetections(cfg, cmd, proxy)
 	attachReportToInner(cmd)
+	life.attach(cmd)
 
 	if cfg.WorkingDir != "" {
 		cmd.Dir = cfg.WorkingDir
 	}
 
+	if life.stopped() != 0 {
+		if httpTracer != nil {
+			httpTracer.Close()
+		}
+		egress.abandon()
+		return life.err()
+	}
 	if err := cmd.Start(); err != nil {
 		if auditR != nil {
 			auditR.Close()
@@ -1322,12 +1412,9 @@ func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *e
 			if auditR != nil {
 				collectAuditLog(auditR)
 			}
-			code := exitErr.ExitCode()
-			if code == 132 || code == 137 || code == 153 {
-				return nil
-			}
-			if code == -1 {
-				infof("process killed by signal: %v", exitErr.ProcessState.String())
+			code := exitCodeOf(exitErr.ProcessState)
+			if life.stopped() == 0 {
+				noteSignalExit(code)
 			}
 			return &ExitError{Code: code}
 		}
@@ -1340,9 +1427,14 @@ func runReduced(cfg config.ExecConfig, cfgJSON []byte, selfPath string, proxy *e
 	return nil
 }
 
+// reducedIsolation is set in a process that sets up a sandbox without namespaces,
+// where Landlock and seccomp are all that restricts the command.
+var reducedIsolation bool
+
 // runInitReduced is the inner init for reduced isolation mode. It skips namespace
 // and filesystem setup, applying only seccomp-bpf and Landlock network confinement.
 func runInitReduced(cfg config.ExecConfig) error {
+	reducedIsolation = true
 	// See runInit: the restrictions must land on the thread that execs.
 	runtime.LockOSThread()
 	adoptAuditFd()
@@ -1363,11 +1455,18 @@ func runInitReduced(cfg config.ExecConfig) error {
 	// extraction target (used later in prepareExecEnv) is an allowed write path.
 	defer provisionAuditHelperDir(&cfg)()
 
+	cfg = resolvedGrants(cfg)
+
+	warnUnenforcedBlockExec(cfg)
+
 	// Landlock restrict_self requires no_new_privs when the process is
 	// unprivileged (reduced-isolation mode has no user namespace / CAP_SYS_ADMIN),
 	// so it must be set before any Landlock call rather than later in applySeccomp.
 	setNoNewPrivs()
 
+	if cfg.DisableNetwork && cfg.AllowLoopback {
+		warnf("disableNetwork with allowLoopback stops only TCP connections in reduced isolation, and only on Linux 6.7 or later")
+	}
 	if err := applyLandlockNetwork(cfg); err != nil {
 		if cfg.Strict {
 			return fmt.Errorf("landlock network: %w", err)
@@ -1382,6 +1481,13 @@ func runInitReduced(cfg config.ExecConfig) error {
 		warnf("landlock filesystem: %v", err)
 	}
 
+	if err := applyLandlockExec(cfg); err != nil {
+		if cfg.Strict {
+			return fmt.Errorf("allowExec cannot be enforced: %w", err)
+		}
+		warnf("allowExec is not enforced, every program can be started: %v", err)
+	}
+
 	if err := applyLandlockScoped(cfg); err != nil {
 		if cfg.Strict {
 			return fmt.Errorf("landlock scoped: %w", err)
@@ -1389,6 +1495,7 @@ func runInitReduced(cfg config.ExecConfig) error {
 		warnf("landlock scoped: %v", err)
 	}
 
+	restoreFileLimit() // before the filter, which may refuse execve
 	if err := applySeccomp(cfg); err != nil {
 		if cfg.Strict {
 			return fmt.Errorf("seccomp: %w", err)
@@ -1512,6 +1619,7 @@ func runInit(cfg config.ExecConfig) error {
 	// Landlock restrict_self and seccomp without TSYNC apply to the calling
 	// thread only, so everything up to the exec must stay on one thread.
 	runtime.LockOSThread()
+	reportStarted()
 	adoptAuditFd()
 	adoptLibPipeFd()
 	adoptDetectionEnv()
@@ -1537,6 +1645,7 @@ func runInit(cfg config.ExecConfig) error {
 		defer cleanupCgroupV1(v1Paths)
 	}
 
+	cfg, _ = checkGrants(cfg)
 	if cfg.EnableDiff {
 		if err := setupFilesystemDiff(cfg); err != nil {
 			return fmt.Errorf("setting up filesystem diff: %w", err)
@@ -1545,6 +1654,13 @@ func runInit(cfg config.ExecConfig) error {
 		if err := setupFilesystem(cfg); err != nil {
 			return fmt.Errorf("setting up filesystem: %w", err)
 		}
+	}
+
+	if err := applyBlockExec(cfg); err != nil {
+		if cfg.Strict {
+			return fmt.Errorf("blockExec cannot be enforced: %w", err)
+		}
+		warnf("blockExec is not enforced for child processes: %v", err)
 	}
 
 	// MapToTargetUid: map UID 0 inside namespace to caller's real UID.
@@ -1610,6 +1726,13 @@ func runInit(cfg config.ExecConfig) error {
 		warnf("landlock filesystem: %v", err)
 	}
 
+	if err := applyLandlockExec(cfg); err != nil {
+		if cfg.Strict {
+			return fmt.Errorf("allowExec cannot be enforced: %w", err)
+		}
+		warnf("allowExec is not enforced, every program can be started: %v", err)
+	}
+
 	if err := applyLandlockScoped(cfg); err != nil {
 		if cfg.Strict {
 			return fmt.Errorf("landlock scoped: %w", err)
@@ -1617,6 +1740,7 @@ func runInit(cfg config.ExecConfig) error {
 		warnf("landlock scoped: %v", err)
 	}
 
+	restoreFileLimit() // before the filter, which may refuse execve
 	if err := applySeccomp(cfg); err != nil {
 		if cfg.Strict {
 			return fmt.Errorf("seccomp: %w", err)
@@ -1708,9 +1832,9 @@ func runWithReaper(cfg config.ExecConfig) int {
 		if workingDir != "" {
 			syscall.Chdir(workingDir)
 		}
-		if cfg.DieWithParent {
-			syscall.Syscall6(uintptr(syscall.SYS_PRCTL), uintptr(syscall.PR_SET_PDEATHSIG), uintptr(syscall.SIGKILL), 0, 0, 0, 0)
-		}
+		// The reaper only ends early when it is killed, as at a timeout, and
+		// without a PID namespace the command would outlive it.
+		syscall.Syscall6(uintptr(syscall.SYS_PRCTL), uintptr(syscall.PR_SET_PDEATHSIG), uintptr(syscall.SIGKILL), 0, 0, 0, 0)
 		if cfg.NewSession {
 			syscall.RawSyscall(syscall.SYS_SETSID, 0, 0, 0)
 		}
@@ -1971,33 +2095,23 @@ func rawExecve(path string, argv, envp []string) error {
 }
 
 func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
-	noLimits := cfg.MaxCPUCores == 0 && cfg.MaxMemoryMB == 0 && cfg.MaxProcesses == 0 &&
-		cfg.MaxReadIOPS == 0 && cfg.MaxWriteIOPS == 0 && cfg.MaxReadBps == 0 && cfg.MaxWriteBps == 0
+	noLimits := len(limitControllers(cfg)) == 0
 	// An audited run gets a cgroup without limits too, so the engine can
 	// sample its aggregate CPU and IO for timing channels (cgroupWatch).
 	if noLimits && !cgroupMonitor {
 		return "", nil
 	}
-	if _, err := os.Stat(cgroupV2Root); err != nil {
+	// On a host with cgroup v1 this directory is an ordinary tmpfs, in which the
+	// files below could be created without limiting anything.
+	if _, err := os.Stat(filepath.Join(cgroupV2Root, "cgroup.controllers")); err != nil {
 		return "", nil
 	}
 
-	// Unprivileged users cannot create cgroups in the root /sys/fs/cgroup.
-	// We must find our current cgroup path from /proc/self/cgroup and create
-	// a sub-cgroup there, where systemd may have delegated write permissions.
-	currentCgroup := ""
-	if data, err := os.ReadFile("/proc/self/cgroup"); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
-			if strings.HasPrefix(line, "0::") {
-				currentCgroup = strings.TrimPrefix(line, "0::")
-				break
-			}
-		}
-	}
-
-	baseDir := cgroupV2Root
-	if currentCgroup != "" && currentCgroup != "/" {
-		baseDir = filepath.Join(cgroupV2Root, currentCgroup)
+	// Unprivileged users cannot create cgroups in the root /sys/fs/cgroup, only
+	// where systemd has delegated a cgroup to them (see prepareLimits).
+	baseDir := sandboxCgroupParent()
+	if baseDir == "" {
+		baseDir = cgroupV2Root
 	}
 
 	name := cgroupName
@@ -2011,8 +2125,7 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 			// Monitoring only: nothing to warn about, nothing enforced.
 			return "", nil
 		}
-		// If we still don't have permission (e.g. systemd delegation is disabled),
-		// gracefully skip cgroup limits instead of failing the sandbox.
+		// Without permission, skip the limits instead of failing the sandbox.
 		if cfg.Strict {
 			return "", fmt.Errorf("cgroup v2 not available: %w", err)
 		}
@@ -2020,52 +2133,64 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 		return "", nil
 	}
 
-	procsPath := filepath.Join(cgroupPath, "cgroup.procs")
-	_ = os.WriteFile(procsPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644)
+	if err := writeCgroupFile(cgroupPath, "cgroup.procs", strconv.Itoa(os.Getpid())); err != nil {
+		cleanupCgroup(cgroupPath)
+		if noLimits {
+			return "", nil
+		}
+		if cfg.Strict {
+			return "", fmt.Errorf("cannot join the cgroup: %w", err)
+		}
+		warnf("cannot join the cgroup (%v), skipping resource limits", err)
+		return "", nil
+	}
 
-	if cfg.MaxCPUCores > 0 {
-		period := 100000
-		maxUS := int(cfg.MaxCPUCores * float64(period))
-		cpuMax := fmt.Sprintf("%d %d", maxUS, period)
-		if err := os.WriteFile(filepath.Join(cgroupPath, "cpu.max"), []byte(cpuMax+"\n"), 0o644); err != nil {
-			warnf("failed to set cpu.max: %v", err)
+	var failures []error
+	limit := func(file, value string) {
+		if err := writeCgroupFile(cgroupPath, file, value); err != nil {
+			failures = append(failures, fmt.Errorf("failed to set %s: %w", file, err))
 		}
 	}
+	if cfg.MaxCPUCores > 0 {
+		period := 100000
+		limit("cpu.max", fmt.Sprintf("%d %d", int(cfg.MaxCPUCores*float64(period)), period))
+	}
 	if cfg.MaxMemoryMB > 0 {
-		memBytes := cfg.MaxMemoryMB * 1024 * 1024
-		if err := os.WriteFile(filepath.Join(cgroupPath, "memory.max"), []byte(fmt.Sprintf("%d\n", memBytes)), 0o644); err != nil {
-			warnf("failed to set memory.max: %v", err)
+		limit("memory.max", strconv.Itoa(cfg.MaxMemoryMB*1024*1024))
+		// Swap is not part of memory.max: without this the command could use swap
+		// beyond its limit. The file is missing where the kernel has no swap
+		// accounting.
+		if _, err := os.Stat(filepath.Join(cgroupPath, "memory.swap.max")); err == nil {
+			limit("memory.swap.max", "0")
 		}
 	}
 	if cfg.MaxProcesses > 0 {
-		if err := os.WriteFile(filepath.Join(cgroupPath, "pids.max"), []byte(fmt.Sprintf("%d\n", cfg.MaxProcesses)), 0o644); err != nil {
-			warnf("failed to set pids.max: %v", err)
-		}
+		limit("pids.max", strconv.Itoa(cfg.MaxProcesses))
 	}
 	if cfg.MaxReadIOPS > 0 || cfg.MaxWriteIOPS > 0 || cfg.MaxReadBps > 0 || cfg.MaxWriteBps > 0 {
-		rio := cfg.MaxReadIOPS
-		wio := cfg.MaxWriteIOPS
-		rbps := cfg.MaxReadBps
-		wbps := cfg.MaxWriteBps
-		if rio == 0 {
-			rio = -1
-		}
-		if wio == 0 {
-			wio = -1
-		}
-		if rbps == 0 {
-			rbps = -1
-		}
-		if wbps == 0 {
-			wbps = -1
-		}
 		var ioMax string
+		for _, l := range []struct {
+			key   string
+			value int64
+		}{
+			{"rbps", cfg.MaxReadBps}, {"wbps", cfg.MaxWriteBps},
+			{"riops", int64(cfg.MaxReadIOPS)}, {"wiops", int64(cfg.MaxWriteIOPS)},
+		} {
+			if l.value > 0 {
+				ioMax += fmt.Sprintf(" %s=%d", l.key, l.value)
+			}
+		}
+		// The kernel accepts one device per write.
 		for _, dev := range ioLimitDevices(cfg) {
-			ioMax += fmt.Sprintf("%s rbps=%d wbps=%d riops=%d wiops=%d\n", dev, rbps, wbps, rio, wio)
+			limit("io.max", dev+ioMax)
 		}
-		if err := os.WriteFile(filepath.Join(cgroupPath, "io.max"), []byte(ioMax), 0o644); err != nil {
-			warnf("failed to set io.max: %v", err)
-		}
+	}
+	if len(failures) > 0 && cfg.Strict {
+		// This process is still in the cgroup, so the outer engine removes it.
+		return "", errors.Join(failures...)
+	}
+	for _, err := range failures {
+		warnf("%v", err)
 	}
 	return cgroupPath, nil
 }
@@ -2092,7 +2217,7 @@ func ioLimitDevices(cfg config.ExecConfig) []string {
 		if err := syscall.Stat(path, &st); err != nil {
 			continue
 		}
-		dev := fmt.Sprintf("%d:%d", unixMajor(st.Dev), unixMinor(st.Dev))
+		dev := wholeDisk(fmt.Sprintf("%d:%d", unixMajor(st.Dev), unixMinor(st.Dev)))
 		if dev == "0:0" || seen[dev] {
 			continue
 		}
@@ -2103,6 +2228,22 @@ func ioLimitDevices(cfg config.ExecConfig) []string {
 		devices = append(devices, "8:0")
 	}
 	return devices
+}
+
+// wholeDisk returns the disk that holds a partition, and any other device
+// unchanged. The kernel refuses I/O limits for partitions.
+func wholeDisk(dev string) string {
+	sysfs, err := filepath.EvalSymlinks(filepath.Join("/sys/dev/block", dev))
+	if err != nil {
+		return dev
+	}
+	if _, err := os.Stat(filepath.Join(sysfs, "partition")); err != nil {
+		return dev
+	}
+	if disk, err := os.ReadFile(filepath.Join(filepath.Dir(sysfs), "dev")); err == nil {
+		return strings.TrimSpace(string(disk))
+	}
+	return dev
 }
 
 // unixMajor/unixMinor decode a Linux expanded-encoded dev_t into its
@@ -2121,11 +2262,14 @@ func setupCgroupV2(cfg config.ExecConfig) (string, error) {
 }
 
 func setupCgroupV1(cfg config.ExecConfig) ([]string, error) {
-	if cfg.MaxCPUCores == 0 && cfg.MaxMemoryMB == 0 && cfg.MaxProcesses == 0 &&
-		cfg.MaxReadIOPS == 0 && cfg.MaxWriteIOPS == 0 && cfg.MaxReadBps == 0 && cfg.MaxWriteBps == 0 {
+	if len(limitControllers(cfg)) == 0 {
 		return nil, nil
 	}
 	if _, err := os.Stat("/sys/fs/cgroup/memory"); err != nil {
+		if cfg.Strict {
+			return nil, errors.New("resource limits cannot be applied: no cgroups at " + cgroupV2Root)
+		}
+		warnf("no cgroups at %s, skipping resource limits", cgroupV2Root)
 		return nil, nil
 	}
 
@@ -2137,71 +2281,94 @@ func setupCgroupV1(cfg config.ExecConfig) ([]string, error) {
 		name = fmt.Sprintf("safer-exec-%d", pid)
 	}
 	var cleanupPaths []string
+	var failures []error
+	write := func(dir, file, value string) {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(value+"\n"), 0o644); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	create := func(controller string) (string, bool) {
+		dir := filepath.Join(cgroupV2Root, controller, name)
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			failures = append(failures, err)
+			return "", false
+		}
+		cleanupPaths = append(cleanupPaths, dir)
+		return dir, true
+	}
 
 	if cfg.MaxMemoryMB > 0 {
-		memPath := filepath.Join("/sys/fs/cgroup/memory", name)
-		if err := os.Mkdir(memPath, 0755); err == nil {
-			cleanupPaths = append(cleanupPaths, memPath)
-			memBytes := cfg.MaxMemoryMB * 1024 * 1024
-			os.WriteFile(filepath.Join(memPath, "memory.limit_in_bytes"), []byte(fmt.Sprintf("%d\n", memBytes)), 0644)
-			os.WriteFile(filepath.Join(memPath, "tasks"), []byte(pidStr+"\n"), 0644)
+		if dir, ok := create("memory"); ok {
+			limit := strconv.Itoa(cfg.MaxMemoryMB * 1024 * 1024)
+			write(dir, "memory.limit_in_bytes", limit)
+			// Memory and swap together. It cannot be below the limit above, and
+			// the file is missing without swap accounting.
+			if _, err := os.Stat(filepath.Join(dir, "memory.memsw.limit_in_bytes")); err == nil {
+				write(dir, "memory.memsw.limit_in_bytes", limit)
+			}
+			write(dir, "cgroup.procs", pidStr)
 		}
 	}
 
 	if cfg.MaxCPUCores > 0 {
-		cpuPath := filepath.Join("/sys/fs/cgroup/cpu", name)
-		if err := os.Mkdir(cpuPath, 0755); err == nil {
-			cleanupPaths = append(cleanupPaths, cpuPath)
+		if dir, ok := create("cpu"); ok {
 			period := 100000
-			quota := int(cfg.MaxCPUCores * float64(period))
-			os.WriteFile(filepath.Join(cpuPath, "cpu.cfs_quota_us"), []byte(fmt.Sprintf("%d\n", quota)), 0644)
-			os.WriteFile(filepath.Join(cpuPath, "cpu.cfs_period_us"), []byte(fmt.Sprintf("%d\n", period)), 0644)
-			os.WriteFile(filepath.Join(cpuPath, "tasks"), []byte(pidStr+"\n"), 0644)
+			write(dir, "cpu.cfs_period_us", strconv.Itoa(period))
+			write(dir, "cpu.cfs_quota_us", strconv.Itoa(int(cfg.MaxCPUCores*float64(period))))
+			write(dir, "cgroup.procs", pidStr)
 		}
 	}
 
 	if cfg.MaxProcesses > 0 {
-		pidsPath := filepath.Join("/sys/fs/cgroup/pids", name)
-		if err := os.Mkdir(pidsPath, 0755); err == nil {
-			cleanupPaths = append(cleanupPaths, pidsPath)
-			os.WriteFile(filepath.Join(pidsPath, "pids.max"), []byte(fmt.Sprintf("%d\n", cfg.MaxProcesses)), 0644)
-			os.WriteFile(filepath.Join(pidsPath, "tasks"), []byte(pidStr+"\n"), 0644)
+		if dir, ok := create("pids"); ok {
+			write(dir, "pids.max", strconv.Itoa(cfg.MaxProcesses))
+			write(dir, "cgroup.procs", pidStr)
 		}
 	}
 
 	if cfg.MaxReadBps > 0 || cfg.MaxWriteBps > 0 || cfg.MaxReadIOPS > 0 || cfg.MaxWriteIOPS > 0 {
-		blkioPath := filepath.Join("/sys/fs/cgroup/blkio", name)
-		if err := os.Mkdir(blkioPath, 0755); err == nil {
-			cleanupPaths = append(cleanupPaths, blkioPath)
+		if blkioPath, ok := create("blkio"); ok {
 			// Throttle the devices actually backing the write paths rather
 			// than a hardcoded 8:0 (see ioLimitDevices).
 			devices := ioLimitDevices(cfg)
+			throttle := func(file string, value int64) {
+				if err := writeBlkioThrottle(blkioPath, file, devices, value); err != nil {
+					failures = append(failures, err)
+				}
+			}
 			if cfg.MaxReadBps > 0 {
-				writeBlkioThrottle(blkioPath, "blkio.throttle.read_bps_device", devices, cfg.MaxReadBps)
+				throttle("blkio.throttle.read_bps_device", cfg.MaxReadBps)
 			}
 			if cfg.MaxWriteBps > 0 {
-				writeBlkioThrottle(blkioPath, "blkio.throttle.write_bps_device", devices, cfg.MaxWriteBps)
+				throttle("blkio.throttle.write_bps_device", cfg.MaxWriteBps)
 			}
 			if cfg.MaxReadIOPS > 0 {
-				writeBlkioThrottle(blkioPath, "blkio.throttle.read_iops_device", devices, int64(cfg.MaxReadIOPS))
+				throttle("blkio.throttle.read_iops_device", int64(cfg.MaxReadIOPS))
 			}
 			if cfg.MaxWriteIOPS > 0 {
-				writeBlkioThrottle(blkioPath, "blkio.throttle.write_iops_device", devices, int64(cfg.MaxWriteIOPS))
+				throttle("blkio.throttle.write_iops_device", int64(cfg.MaxWriteIOPS))
 			}
-			os.WriteFile(filepath.Join(blkioPath, "tasks"), []byte(pidStr+"\n"), 0644)
+			write(blkioPath, "cgroup.procs", pidStr)
 		}
 	}
 
+	if err := errors.Join(failures...); err != nil {
+		if cfg.Strict {
+			cleanupCgroupV1(cleanupPaths)
+			return nil, fmt.Errorf("cgroup v1: %w", err)
+		}
+		warnf("some resource limits are not applied: %s", strings.ReplaceAll(err.Error(), "\n", "; "))
+	}
 	return cleanupPaths, nil
 }
 
 // writeBlkioThrottle writes one cgroup v1 blkio throttle line per device.
-func writeBlkioThrottle(blkioPath, file string, devices []string, value int64) {
+func writeBlkioThrottle(blkioPath, file string, devices []string, value int64) error {
 	var lines string
 	for _, dev := range devices {
 		lines += fmt.Sprintf("%s %d\n", dev, value)
 	}
-	os.WriteFile(filepath.Join(blkioPath, file), []byte(lines), 0644)
+	return os.WriteFile(filepath.Join(blkioPath, file), []byte(lines), 0o644)
 }
 
 func setupCgroup(cfg config.ExecConfig) (string, []string, error) {
@@ -2211,6 +2378,9 @@ func setupCgroup(cfg config.ExecConfig) (string, []string, error) {
 	}
 	if cgroupV2Path != "" {
 		return cgroupV2Path, nil, nil
+	}
+	if _, err := os.Stat(filepath.Join(cgroupV2Root, "cgroup.controllers")); err == nil {
+		return "", nil, nil // cgroup v2 host: the reason has been reported
 	}
 	v1Paths, err := setupCgroupV1(cfg)
 	if err != nil {
@@ -2229,6 +2399,9 @@ func cleanupCgroupV1(paths []string) {
 	}
 }
 
+// setupFilesystem mounts the grants of cfg, which has to come from checkGrants,
+// in a new root. The mounts use the real path of each grant, so that no link is
+// followed that was not checked.
 func setupFilesystem(cfg config.ExecConfig) error {
 	// Make root mount slave so sandbox mounts never propagate to the host.
 	syscall.Mount("", "/", "", syscall.MS_SLAVE|syscall.MS_REC, "")
@@ -2259,22 +2432,14 @@ func setupFilesystem(cfg config.ExecConfig) error {
 		}
 	}
 
-	cwd := cfg.WorkingDir
-	if cwd == "" {
-		if d, err := os.Getwd(); err == nil {
-			cwd = d
-		}
-	}
-	if cwd != "" {
-		alreadyInWrite := false
-		for _, w := range cfg.WritePaths {
-			if w == cwd {
-				alreadyInWrite = true
-				break
-			}
-		}
-		if !alreadyInWrite {
+	if cwd := workingDir(cfg); cwd != "" && !slices.Contains(cfg.WritePaths, cwd) {
+		// A link to the working directory that may have been planted must not
+		// make a read-only path writable.
+		links := grantFollower(cfg)
+		if real, planted := links.followGrant(cwd); !planted || withinAny(real, links.writable) {
 			cfg.WritePaths = append(cfg.WritePaths, cwd)
+		} else if _, ok := links.check("working directory", cwd, links.readable); ok && !slices.Contains(cfg.ReadPaths, cwd) {
+			cfg.ReadPaths = append(cfg.ReadPaths, cwd)
 		}
 	}
 
@@ -2317,6 +2482,8 @@ func setupFilesystem(cfg config.ExecConfig) error {
 		cfg.WritePaths = filteredWrites
 	}
 
+	cfg, sources := checkGrants(cfg)
+
 	newRoot, err := os.MkdirTemp("", "safer-exec-root-*")
 	if err != nil {
 		return fmt.Errorf("mkdir temp root: %w", err)
@@ -2337,46 +2504,19 @@ func setupFilesystem(cfg config.ExecConfig) error {
 	// BindUseFd is opt-in (default false).
 	bindUseFd := cfg.BindUseFd
 
+	var readTargets []string
 	for _, path := range cfg.ReadPaths {
-		if path == "/" {
+		sourcePath, ok := sources[path]
+		if path == "/" || !ok {
 			continue
 		}
-		target := filepath.Join(newRoot, path)
-		fi, err := os.Lstat(path)
+		target := pathInRoot(newRoot, path)
+		fi, err := os.Lstat(sourcePath)
 		if err != nil {
 			continue
 		}
-		sourcePath := path
-		if fi.Mode()&os.ModeSymlink != 0 {
-			resolved, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				warnf("cannot resolve symlink read path %s: %v", path, err)
-				continue
-			}
-			if !isPathAllowed(resolved, cfg.ReadPaths, cfg.WritePaths) {
-				warnf("symlink read path %s resolves to %s which is outside allowed paths, skipping", path, resolved)
-				continue
-			}
-			fi, err = os.Stat(resolved)
-			if err != nil {
-				continue
-			}
-			sourcePath = resolved
-		}
 
-		_, statErr := os.Stat(target)
-		targetExists := statErr == nil
-		if !targetExists {
-			if fi.IsDir() {
-				_ = os.MkdirAll(target, 0o755)
-			} else {
-				_ = os.MkdirAll(filepath.Dir(target), 0o755)
-				f, _ := os.Create(target)
-				if f != nil {
-					f.Close()
-				}
-			}
-		}
+		createMountPoint(target, fi.IsDir())
 
 		if err := bindMount(sourcePath, target, bindUseFd); err != nil {
 			if cfg.Strict {
@@ -2386,47 +2526,27 @@ func setupFilesystem(cfg config.ExecConfig) error {
 			continue
 		}
 		_ = remountReadOnly(target)
+		readTargets = append(readTargets, target)
 	}
+
+	// The mounts below the read paths have options of their own. This comes
+	// before the write paths, which may lie below a read path.
+	if cfg.SubmountEnforce {
+		enforceAllSubmountsReadOnly(readTargets)
+	}
+
 	for _, path := range cfg.WritePaths {
-		if path == "/" {
+		sourcePath, ok := sources[path]
+		if path == "/" || !ok {
 			continue
 		}
-		target := filepath.Join(newRoot, path)
-		fi, err := os.Lstat(path)
+		target := pathInRoot(newRoot, path)
+		fi, err := os.Lstat(sourcePath)
 		if err != nil {
 			continue
 		}
-		sourcePath := path
-		if fi.Mode()&os.ModeSymlink != 0 {
-			resolved, err := filepath.EvalSymlinks(path)
-			if err != nil {
-				warnf("cannot resolve symlink write path %s: %v", path, err)
-				continue
-			}
-			if !isPathAllowed(resolved, cfg.ReadPaths, cfg.WritePaths) {
-				warnf("symlink write path %s resolves to %s which is outside allowed paths, skipping", path, resolved)
-				continue
-			}
-			fi, err = os.Stat(resolved)
-			if err != nil {
-				continue
-			}
-			sourcePath = resolved
-		}
 
-		_, statErr := os.Stat(target)
-		targetExists := statErr == nil
-		if !targetExists {
-			if fi.IsDir() {
-				_ = os.MkdirAll(target, 0o755)
-			} else {
-				_ = os.MkdirAll(filepath.Dir(target), 0o755)
-				f, _ := os.Create(target)
-				if f != nil {
-					f.Close()
-				}
-			}
-		}
+		createMountPoint(target, fi.IsDir())
 
 		if err := bindMount(sourcePath, target, bindUseFd); err != nil {
 			if cfg.Strict {
@@ -2440,14 +2560,14 @@ func setupFilesystem(cfg config.ExecConfig) error {
 	// Registry settings files stay read-only even inside a writable mount, so
 	// they are bound again on top of the write paths.
 	for _, path := range cfg.SettingsPaths {
-		if !slices.Contains(cfg.ReadPaths, path) {
+		resolved, ok := sources[path]
+		if !ok || !slices.Contains(cfg.ReadPaths, path) {
 			continue
 		}
-		resolved, err := filepath.EvalSymlinks(path)
-		if err != nil {
+		if _, err := os.Lstat(resolved); err != nil {
 			continue
 		}
-		target := filepath.Join(newRoot, path)
+		target := pathInRoot(newRoot, path)
 		if err := bindMount(resolved, target, bindUseFd); err == nil {
 			err = remountReadOnly(target)
 			if err != nil {
@@ -2460,27 +2580,10 @@ func setupFilesystem(cfg config.ExecConfig) error {
 		}
 	}
 
-	// After all bind mounts are established, enforce that every submount
-	// under every read-only target is also read-only. Reading mountinfo once
-	// and remounting in a single pass avoids quadratic overhead when many
-	// read paths are declared (e.g. policies with 16+ paths).
-	if cfg.SubmountEnforce {
-		enforceAllSubmountsReadOnly(cfg.ReadPaths)
-	}
-
 	// Bind pre-opened FDs into the sandbox.
 	for _, spec := range cfg.BindFds {
-		target := filepath.Join(newRoot, spec.Target)
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			if cfg.Strict {
-				return fmt.Errorf("bind fd mkdir %s: %w", filepath.Dir(target), err)
-			}
-			continue
-		}
-		f, _ := os.Create(target)
-		if f != nil {
-			f.Close()
-		}
+		target := pathInRoot(newRoot, spec.Target)
+		createMountPoint(target, false)
 		if err := bindMountFd(spec.Fd, target, spec.ReadOnly); err != nil {
 			if cfg.Strict {
 				return fmt.Errorf("bind fd %d to %s: %w", spec.Fd, spec.Target, err)
@@ -2490,6 +2593,44 @@ func setupFilesystem(cfg config.ExecConfig) error {
 	}
 
 	return finalizeFilesystem(newRoot, cfg)
+}
+
+// pathInRoot returns where path lies once root is the root directory. A grant that
+// is mounted already may contain links, and the kernel would follow an absolute
+// link, or one with enough "..", out of root.
+func pathInRoot(root, path string) string {
+	current, rest := "/", filepath.Clean("/"+path)
+	for links := 0; rest != ""; {
+		name, tail, _ := strings.Cut(strings.TrimLeft(rest, "/"), "/")
+		rest = tail
+		at := filepath.Join(current, name) // ".." stops at the root directory
+		target, err := os.Readlink(filepath.Join(root, at))
+		if err != nil {
+			current = at
+			continue
+		}
+		if links++; links > 64 {
+			return filepath.Join(root, path)
+		}
+		if filepath.IsAbs(target) {
+			current = "/"
+		}
+		rest = target + "/" + tail
+	}
+	return filepath.Join(root, current)
+}
+
+// createMountPoint creates an empty directory or file at target unless something
+// is there.
+func createMountPoint(target string, dir bool) {
+	if dir {
+		_ = os.MkdirAll(target, 0o755)
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(target), 0o755)
+	if f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644); err == nil {
+		f.Close()
+	}
 }
 
 // bindMount performs a recursive bind mount from source to target. When useFd
@@ -2712,6 +2853,18 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 
 	_ = os.Chdir("/")
 
+	// Mount a fresh proc filesystem that shows only the processes of the
+	// sandbox. In a user namespace many kernels allow this only while another
+	// proc mount is visible, so it has to come before the old root goes away.
+	_ = syscall.Unmount("/proc", syscall.MNT_DETACH)
+	_ = os.MkdirAll("/proc", 0o555)
+	const procFlags = syscall.MS_NOSUID | syscall.MS_NOEXEC | syscall.MS_NODEV
+	if err := syscall.Mount("proc", "/proc", "proc", procFlags, "hidepid=2,subset=pid"); err != nil {
+		if err = syscall.Mount("proc", "/proc", "proc", procFlags, ""); err != nil {
+			warnf("/proc is empty in the sandbox, because it could not be mounted: %v", err)
+		}
+	}
+
 	// Make old root private to break mount propagation before unmounting.
 	syscall.Mount("", "/.oldroot", "", syscall.MS_PRIVATE|syscall.MS_REC, "")
 	_ = syscall.Unmount("/.oldroot", syscall.MNT_DETACH)
@@ -2735,17 +2888,6 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 			_ = syscall.Unmount(home, syscall.MNT_DETACH)
 			_ = syscall.Mount("tmpfs", home, "tmpfs", syscall.MS_NODEV|syscall.MS_NOEXEC|syscall.MS_NOSUID, "size=16m")
 		}
-	}
-
-	// Mount a fresh proc filesystem with hidepid=2 to prevent
-	// leaking host process information through /proc.
-	// subset=pid restricts the view to PID-related entries only.
-	if _, err := os.Stat("/proc"); err == nil {
-		_ = syscall.Unmount("/proc", syscall.MNT_DETACH)
-	}
-	_ = os.MkdirAll("/proc", 0o555)
-	if err := syscall.Mount("proc", "/proc", "proc", syscall.MS_NOSUID|syscall.MS_NOEXEC|syscall.MS_NODEV, "hidepid=2,subset=pid"); err != nil {
-		_ = syscall.Mount("proc", "/proc", "proc", syscall.MS_NOSUID|syscall.MS_NOEXEC|syscall.MS_NODEV, "")
 	}
 
 	// Harden /proc: cover dangerous writable entries with read-only bind mounts.
@@ -2928,7 +3070,8 @@ func applyLandlockNetwork(cfg config.ExecConfig) error {
 		handledAccess |= landlockAccessNetBindTCP
 	}
 
-	restrictConnect := len(cfg.AllowIPs) > 0 || len(cfg.AllowPorts) > 0 || len(cfg.AllowURLRules) > 0 || cfg.DisableNetwork
+	// A host that does not resolve must not lift the restriction.
+	restrictConnect := pinsHosts(cfg) || len(cfg.AllowPorts) > 0 || len(cfg.AllowURLRules) > 0 || cfg.DisableNetwork
 	if restrictConnect {
 		handledAccess |= landlockAccessNetConnectTCP
 	}
@@ -2937,8 +3080,12 @@ func applyLandlockNetwork(cfg config.ExecConfig) error {
 		return nil
 	}
 
-	abi, _, errno := syscall.RawSyscall(sysLandlockCreateRuleset, 0, 0, landlockCreateRulesetVersion)
-	if errno != 0 || abi < 4 {
+	if landlockABI() < 4 {
+		// A network namespace, or the seccomp filter in reduced isolation, takes
+		// the network away without Landlock.
+		if restrictConnect && (!cfg.DisableNetwork || reducedIsolation && cfg.AllowLoopback) {
+			return errors.New("the kernel cannot limit connections (it needs Linux 6.7 with Landlock): the command can connect to every host and port")
+		}
 		return nil
 	}
 
@@ -3005,26 +3152,16 @@ func applyLandlockNetwork(cfg config.ExecConfig) error {
 	return nil
 }
 
-// applyLandlockScoped applies Landlock scoped rules (ABI v5+) for IPC restrictions.
-// Scoped rules prevent the sandbox from signaling, connecting abstract Unix sockets,
-// or ptracing processes outside the sandbox. Linux 6.12+.
-//
-// The scoped Landlock rules API is still evolving. This function detects ABI v5
-// and reports availability via diagnostics, but actual enforcement is deferred
-// until the kernel interface stabilizes.
+// applyLandlockScoped keeps the command from sending signals to processes outside
+// the sandbox and from connecting to their abstract Unix sockets. It needs
+// Landlock ABI 6 (Linux 6.12). In full isolation the PID namespace already hides
+// other processes.
 func applyLandlockScoped(cfg config.ExecConfig) error {
 	// Prevent unit tests from accidentally poisoning the Go test runner.
 	if os.Getenv("SAFER_EXEC_CONFIG_PATH") == "" && os.Getenv("SAFER_EXEC_CONFIG") == "" && strings.HasSuffix(os.Args[0], ".test") {
 		return nil
 	}
-
-	abiVer := 0
-	if data, err := os.ReadFile("/sys/kernel/security/landlock/abi"); err == nil {
-		if v, convErr := strconv.Atoi(strings.TrimSpace(string(data))); convErr == nil {
-			abiVer = v
-		}
-	}
-	if abiVer < 6 {
+	if landlockABI() < 6 {
 		return nil
 	}
 
@@ -3032,16 +3169,26 @@ func applyLandlockScoped(cfg config.ExecConfig) error {
 		landlockScopeAbstractUnixSocket = 1 << 0
 		landlockScopeSignal             = 1 << 1
 	)
-
-	_ = landlockScopeSignal
-	_ = landlockScopeAbstractUnixSocket
-
-	// TODO: create a scoped ruleset when kernel ABI stabilizes.
-	// The scoped ruleset uses a different ruleset type with its own
-	// attribute struct. The exact syscall interface is still evolving
-	// in kernel 6.12+.
-
+	attr := landlockRulesetAttr{Scoped: landlockScopeAbstractUnixSocket | landlockScopeSignal}
+	rid, _, errno := syscall.RawSyscall(sysLandlockCreateRuleset, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0)
+	if errno != 0 {
+		return fmt.Errorf("create ruleset: %w", errno)
+	}
+	defer syscall.Close(int(rid))
+	if _, _, errno := syscall.RawSyscall(sysLandlockRestrictSelf, rid, 0, 0); errno != 0 {
+		return fmt.Errorf("restrict self: %w", errno)
+	}
 	return nil
+}
+
+// landlockABI returns the version of the kernel's Landlock interface, or 0 when
+// Landlock is missing or was not enabled at boot.
+func landlockABI() int {
+	abi, _, errno := syscall.RawSyscall(sysLandlockCreateRuleset, 0, 0, landlockCreateRulesetVersion)
+	if errno != 0 {
+		return 0
+	}
+	return int(abi)
 }
 
 // landlockLayersRemaining returns the estimated number of remaining Landlock layers
@@ -3074,17 +3221,21 @@ func warnLandlockLayers() {
 // read, write, execute, and truncate operations to the declared read and
 // write paths. This catches symlink escapes and missed bind-mount paths.
 //
-// When Landlock is unavailable or the ABI is too old, this function silently
-// returns nil (best-effort, like applyLandlockNetwork). The calling code
-// should log a warning.
+// In full isolation the mounts restrict the command already, and the rules are
+// left out before ABI 3: older versions refuse every rename between directories
+// or cannot restrict truncation. In reduced isolation nothing else protects the
+// files, so there every version is used, and the error says what stays open.
 func applyLandlockFilesystem(cfg config.ExecConfig) error {
 	// Prevent unit tests from accidentally poisoning the Go test runner.
 	if os.Getenv("SAFER_EXEC_CONFIG_PATH") == "" && os.Getenv("SAFER_EXEC_CONFIG") == "" && strings.HasSuffix(os.Args[0], ".test") {
 		return nil
 	}
 
-	abi, _, errno := syscall.RawSyscall(sysLandlockCreateRuleset, 0, 0, landlockCreateRulesetVersion)
-	if errno != 0 || abi < 3 {
+	abi := landlockABI()
+	if abi < 1 && reducedIsolation {
+		return errors.New("the kernel does not provide Landlock (Linux 5.13 or later, enabled at boot): the command can read and write all files that the user can")
+	}
+	if abi < 1 || abi < 3 && !reducedIsolation {
 		return nil
 	}
 
@@ -3105,8 +3256,10 @@ func applyLandlockFilesystem(cfg config.ExecConfig) error {
 			landlockAccessFSMakeSock |
 			landlockAccessFSMakeFIFO |
 			landlockAccessFSMakeBlock |
-			landlockAccessFSMakeSym |
-			landlockAccessFSRefer)
+			landlockAccessFSMakeSym)
+	if abi >= 2 {
+		handledFS |= landlockAccessFSRefer
+	}
 	if abi >= 3 {
 		handledFS |= landlockAccessFSTruncate
 	}
@@ -3125,23 +3278,28 @@ func applyLandlockFilesystem(cfg config.ExecConfig) error {
 	// to the inode kind (e.g. READ_DIR on a regular file returns EINVAL and
 	// silently drops the rule, leaving the file inaccessible).
 	readOnlyDirAccess := uint64(
-		landlockAccessFSExecute |
-			landlockAccessFSReadFile |
-			landlockAccessFSReadDir |
-			landlockAccessFSRefer)
+		landlockAccessFSExecute|
+			landlockAccessFSReadFile|
+			landlockAccessFSReadDir|
+			landlockAccessFSRefer) & handledFS
 	readOnlyFileAccess := uint64(
 		landlockAccessFSExecute |
 			landlockAccessFSReadFile)
 
+	grant := func(access uint64, path string) {
+		if err := addLandlockPathBeneath(int(rid), access, path); err != nil {
+			warnf("landlock filesystem: no access to %s: %v", path, err)
+		}
+	}
 	for _, path := range cfg.ReadPaths {
 		fi, err := os.Lstat(path)
 		if err != nil {
 			continue
 		}
 		if fi.IsDir() {
-			_ = addLandlockPathBeneath(int(rid), readOnlyDirAccess, path)
+			grant(readOnlyDirAccess, path)
 		} else {
-			_ = addLandlockPathBeneath(int(rid), readOnlyFileAccess, path)
+			grant(readOnlyFileAccess, path)
 		}
 	}
 
@@ -3157,25 +3315,21 @@ func applyLandlockFilesystem(cfg config.ExecConfig) error {
 
 	// Write paths: strip directory-only rights when the target is a regular file.
 	writeDirAccess := handledFS
-	writeFileAccess := handledFS &^ uint64(
-		landlockAccessFSReadDir|
-			landlockAccessFSRemoveDir|
-			landlockAccessFSMakeChar|
-			landlockAccessFSMakeDir|
-			landlockAccessFSMakeReg|
-			landlockAccessFSMakeSock|
-			landlockAccessFSMakeFIFO|
-			landlockAccessFSMakeBlock|
-			landlockAccessFSMakeSym)
+	writeFileAccess := handledFS & uint64(
+		landlockAccessFSExecute|
+			landlockAccessFSReadFile|
+			landlockAccessFSWriteFile|
+			landlockAccessFSTruncate|
+			landlockAccessFSIoctlDev)
 	for _, path := range cfg.WritePaths {
 		fi, err := os.Lstat(path)
 		if err != nil {
 			continue
 		}
 		if fi.IsDir() {
-			_ = addLandlockPathBeneath(int(rid), writeDirAccess, path)
+			grant(writeDirAccess, path)
 		} else {
-			_ = addLandlockPathBeneath(int(rid), writeFileAccess, path)
+			grant(writeFileAccess, path)
 		}
 	}
 
@@ -3183,12 +3337,13 @@ func applyLandlockFilesystem(cfg config.ExecConfig) error {
 	if _, _, errno := syscall.RawSyscall(sysLandlockRestrictSelf, rid, 0, 0); errno != 0 {
 		return fmt.Errorf("landlock restrict self (fs): %v", errno)
 	}
-
+	if abi < 3 {
+		return errors.New("the kernel cannot restrict truncation (it needs Linux 6.2): the command can empty files outside the write paths that the user can write to")
+	}
 	return nil
 }
 
 // addLandlockPathBeneath adds a path_beneath rule for the given path and access rights.
-// Returns nil on success; errors are non-fatal (the rule is simply skipped).
 func addLandlockPathBeneath(rulesetFd int, allowedAccess uint64, path string) error {
 	const oPath = 0x200000 // O_PATH on Linux
 	fd, err := syscall.Open(path, oPath|syscall.O_CLOEXEC, 0)
@@ -3238,6 +3393,9 @@ func resolveHosts(hosts []string) []string {
 func buildSeccompProgram(cfg config.ExecConfig) []syscall.SockFilter {
 	blockCalls := []int{
 		syscall.SYS_PTRACE, sysKCMP, sysPIDFD_GETFD, syscall.SYS_UNSHARE, syscall.SYS_MOUNT, syscall.SYS_PIVOT_ROOT, sysSYSCALL,
+		// Block the other ways to change mounts, which would undo the read-only
+		// and noexec ones of the sandbox
+		syscall.SYS_UMOUNT2, sysOPEN_TREE, sysMOVE_MOUNT, sysFSOPEN, sysFSPICK, sysMOUNT_SETATTR,
 		// Block execution domain changes and kernel profiling
 		syscall.SYS_PERSONALITY, sysLOOKUP_DCOOKIE,
 		// Block privilege elevation (sudo/user/group changes)
@@ -3419,6 +3577,20 @@ func buildSeccompProgram(cfg config.ExecConfig) []syscall.SockFilter {
 		)
 	}
 
+	// Without a network namespace, disableNetwork refuses internet sockets. The
+	// loopback interface cannot be told apart here, so allowLoopback leaves the
+	// rules to Landlock, which covers TCP only.
+	if reducedIsolation && cfg.DisableNetwork && !cfg.AllowLoopback {
+		insts = append(insts,
+			syscall.SockFilter{Code: bpfJmpEq, Jf: 5, K: uint32(syscall.SYS_SOCKET)},
+			syscall.SockFilter{Code: bpfLoadWordAbsolute, K: 16}, // args[0] (domain)
+			syscall.SockFilter{Code: bpfJmpEq, Jt: 1, K: syscall.AF_INET},
+			syscall.SockFilter{Code: bpfJmpEq, Jf: 1, K: syscall.AF_INET6},
+			syscall.SockFilter{Code: bpfJmpReturn, K: uint32(seccompRetErrno) | uint32(syscall.EACCES)},
+			syscall.SockFilter{Code: bpfLoadWordAbsolute, K: seccompDataNROffset}, // reload
+		)
+	}
+
 	// W^X enforcement (BlockJIT). Deny the two in-place code-generation paths
 	// at the syscall level: mprotect/pkey_mprotect that adds PROT_EXEC, and
 	// mmap that requests PROT_WRITE|PROT_EXEC at once. memfd_create is denied
@@ -3483,10 +3655,11 @@ func applySeccomp(cfg config.ExecConfig) error {
 	// Ensure no_new_privs is set (idempotent; also set earlier before Landlock).
 	setNoNewPrivs()
 
-	// The egress watch's notify filter goes first: its listener must be the
-	// only one in the chain, and the sandbox's filter, installed next, still
-	// wins wherever it denies (ERRNO and KILL outrank USER_NOTIF).
-	installEgressNotify()
+	// The notify filter of the egress watch and the exec hold goes first: its
+	// listener must be the only one in the chain, and the sandbox's filter,
+	// installed next, still wins wherever it denies (ERRNO and KILL outrank
+	// USER_NOTIF).
+	installNotify()
 
 	insts := buildSeccompProgram(cfg)
 
@@ -3799,6 +3972,14 @@ func logAuditHTTPEntry(e config.HTTPAccessEntry) {
 	writeAuditLine(data)
 }
 
+// restoreFileLimit gives this process back the soft limit on open files it was
+// started with, for the command to inherit. The Go runtime raises it, and
+// restores it only in syscall.Exec and os/exec, which the exec of the command
+// does not go through. An exec that cannot succeed does the restore.
+func restoreFileLimit() {
+	_ = syscall.Exec("", []string{""}, nil)
+}
+
 func execCommand(cfg config.ExecConfig) error {
 	cmdPath, argv, env, prepCleanup, prepErr := prepareExecEnv(cfg)
 	if prepErr != nil {
@@ -3890,25 +4071,76 @@ func writeConfigToTempFile(data []byte) (string, error) {
 	return f.Name(), nil
 }
 
-// isPathAllowed checks if a resolved path is within any of the allowed read or write paths.
-// Used when resolving symlinks in read/write paths to prevent mounting targets
-// that fall outside the declared policy.
-func isPathAllowed(resolved string, readPaths, writePaths []string) bool {
-	// Explicitly allow systemd resolved files which are symlink targets of /etc/resolv.conf
-	if resolved == "/run/systemd/resolve/stub-resolv.conf" || resolved == "/run/systemd/resolve/resolv.conf" {
-		return true
+// Linux grants no path by default.
+var systemReadPaths, systemWritePaths []string
+
+// systemLinks are links that Linux distributions ship. Their directories belong
+// to root.
+var systemLinks = map[string]bool{
+	"/bin": true, "/sbin": true,
+	"/lib": true, "/lib32": true, "/lib64": true, "/libx32": true,
+	"/etc/nsswitch.conf": true, "/etc/resolv.conf": true,
+}
+
+// workingDir returns the directory the command starts in, or "" for the root
+// directory, which is never mounted.
+func workingDir(cfg config.ExecConfig) string {
+	dir := cfg.WorkingDir
+	if dir == "" {
+		dir, _ = os.Getwd()
 	}
-	for _, rp := range readPaths {
-		if resolved == rp || strings.HasPrefix(resolved, rp+"/") {
-			return true
+	if dir == "/" {
+		return ""
+	}
+	return dir
+}
+
+// grantFollower returns the link follower for the grants of cfg. Links may also
+// have been planted in the working directory, which full isolation mounts
+// writable.
+func grantFollower(cfg config.ExecConfig) *linkFollower {
+	dir := workingDir(cfg)
+	cfg.WorkingDir = "" // Landlock does not grant it
+	if dir == "" {
+		return newLinkFollower(cfg)
+	}
+	return newLinkFollower(cfg, resolvePath(dir))
+}
+
+// checkGrants returns cfg without the read and write paths that a link, which an
+// earlier run may have planted, leads out of the grants, and warns about each.
+// The map holds the real path of the others.
+func checkGrants(cfg config.ExecConfig) (config.ExecConfig, map[string]string) {
+	links := grantFollower(cfg)
+	sources := make(map[string]string)
+	check := func(kind string, paths, allowed []string) []string {
+		var kept []string
+		for _, p := range paths {
+			if p == "" {
+				continue
+			}
+			if real, ok := links.check(kind, p, allowed); ok {
+				sources[p] = real
+				kept = append(kept, p)
+			}
+		}
+		return kept
+	}
+	cfg.ReadPaths = check("read path", cfg.ReadPaths, links.readable)
+	cfg.WritePaths = check("write path", cfg.WritePaths, links.writable)
+	return cfg, sources
+}
+
+// resolvedGrants is checkGrants for reduced isolation: it returns cfg with the
+// real path of each remaining grant, which is what Landlock rules apply to.
+func resolvedGrants(cfg config.ExecConfig) config.ExecConfig {
+	cfg, sources := checkGrants(cfg)
+	for _, paths := range [][]string{cfg.ReadPaths, cfg.WritePaths} {
+		for i, p := range paths {
+			paths[i] = sources[p]
 		}
 	}
-	for _, wp := range writePaths {
-		if resolved == wp || strings.HasPrefix(resolved, wp+"/") {
-			return true
-		}
-	}
-	return false
+	return cfg
 }
 
 func dedupPaths(paths []string) []string {
@@ -3944,20 +4176,22 @@ func isMusl() bool {
 	return false
 }
 
-// monitorMaps periodically scans /proc/<pid>/maps for newly loaded libraries
-// under musl (which does not support LD_AUDIT). The function receives a channel
-// to signal clean shutdown.
+// monitorMaps periodically scans /proc/<pid>/maps of a process and its
+// descendants for newly loaded libraries under musl (which does not support
+// LD_AUDIT). The function receives a channel to signal clean shutdown.
 func monitorMaps(parentPid int, stopChan chan struct{}) {
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
 	seen := make(map[string]bool)
 	scan := func() {
-		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", parentPid))
-		if err != nil {
-			return
+		var lines []string
+		for pid := range httptrace.PidDescendants(uint32(parentPid)) {
+			data, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid))
+			if err == nil {
+				lines = append(lines, strings.Split(string(data), "\n")...)
+			}
 		}
-		lines := strings.Split(string(data), "\n")
 		for _, line := range lines {
 			line = strings.TrimSpace(line)
 			if line == "" {
@@ -4192,44 +4426,24 @@ func runDiagnostics() config.DiagnosticsResult {
 	}
 
 	// Landlock
-	if data, err := os.ReadFile("/sys/kernel/security/landlock/abi"); err == nil {
-		abi := strings.TrimSpace(string(data))
-		result.Capabilities["landlock"] = config.CapabilityInfo{Available: true, Detail: fmt.Sprintf("ABI v%s", abi)}
-		// Landlock filesystem rules require ABI >= 3
-		abiVer, convErr := strconv.Atoi(abi)
-		if convErr == nil {
-			fsAvailable := abiVer >= 3
-			result.Capabilities["landlock_filesystem"] = config.CapabilityInfo{Available: fsAvailable, Detail: fmt.Sprintf("ABI v%d %s filesystem rules", abiVer, map[bool]string{true: "supports", false: "does not support"}[fsAvailable])}
-		} else {
-			result.Capabilities["landlock_filesystem"] = config.CapabilityInfo{Available: false, Detail: fmt.Sprintf("cannot parse ABI version: %s", abi)}
+	abi := landlockABI()
+	landlock := func(name string, needed int, detail string) {
+		if abi < needed {
+			detail = fmt.Sprintf("requires ABI v%d, current: v%d", needed, abi)
 		}
-	} else {
-		result.Capabilities["landlock"] = config.CapabilityInfo{Available: false, Detail: err.Error()}
-		result.Capabilities["landlock_filesystem"] = config.CapabilityInfo{Available: false, Detail: "Landlock not available"}
+		result.Capabilities[name] = config.CapabilityInfo{Available: abi >= needed, Detail: detail}
 	}
+	landlock("landlock", 1, fmt.Sprintf("ABI v%d", abi))
+	landlock("landlock_filesystem", 3, "filesystem rules")
+	landlock("landlock_network", 4, "TCP connect and bind rules")
+	landlock("landlock_ioctl", 5, "IOCTL device control (ABI v5+)")
+	landlock("landlock_scoped", 6, "IPC scoped rules (ABI v6+)")
 
 	// Landlock layer count
 	if remaining := landlockLayersRemaining(); remaining >= 0 {
 		detail := fmt.Sprintf("%d layers remaining (of 16)", remaining)
 		available := remaining > 0
 		result.Capabilities["landlock_layers_remaining"] = config.CapabilityInfo{Available: available, Detail: detail}
-	}
-
-	// Landlock ABI v5+ features (IOCTL device control, Linux 6.10+)
-	if data, err := os.ReadFile("/sys/kernel/security/landlock/abi"); err == nil {
-		abi := strings.TrimSpace(string(data))
-		if abiVer, convErr := strconv.Atoi(abi); convErr == nil {
-			if abiVer >= 5 {
-				result.Capabilities["landlock_ioctl"] = config.CapabilityInfo{Available: true, Detail: "IOCTL device control (ABI v5+)"}
-			} else {
-				result.Capabilities["landlock_ioctl"] = config.CapabilityInfo{Available: false, Detail: fmt.Sprintf("requires ABI v5, current: v%d", abiVer)}
-			}
-			if abiVer >= 6 {
-				result.Capabilities["landlock_scoped"] = config.CapabilityInfo{Available: true, Detail: "IPC scoped rules (ABI v6+)"}
-			} else {
-				result.Capabilities["landlock_scoped"] = config.CapabilityInfo{Available: false, Detail: fmt.Sprintf("requires ABI v6, current: v%d", abiVer)}
-			}
-		}
 	}
 
 	// AppArmor profile detection

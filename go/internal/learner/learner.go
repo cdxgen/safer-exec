@@ -9,6 +9,7 @@ package learner
 import (
 	"bufio"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,15 @@ type Learner struct {
 	allowPorts  map[int]bool
 	allowListen map[string]bool
 	envVars     map[string]bool
+
+	proxyPort int               // see UseProxy
+	proxyEnv  map[string]string // see UseProxy
+
+	// Prepare, when set, adjusts each command before it is started.
+	Prepare func(*exec.Cmd)
+	// Stopped, when set and true, keeps a session that was cut short from
+	// being written to the policy file.
+	Stopped func() bool
 }
 
 // New creates a new Learner.
@@ -43,6 +53,13 @@ func New() *Learner {
 	}
 }
 
+// UseProxy has the command use the egress proxy that listens on the loopback
+// port, by way of the variables env. Neither the connections to it nor the
+// variables become part of the policy.
+func (l *Learner) UseProxy(port int, env map[string]string) {
+	l.proxyPort, l.proxyEnv = port, env
+}
+
 // Learn runs the given command and returns a PolicyFile based on
 // observed behavior. It uses strace on Linux and proc-based tracing as fallback.
 //
@@ -53,7 +70,14 @@ func (l *Learner) Learn(cfg config.ExecConfig) (*config.PolicyFile, error) {
 	cmd, args := cfg.Cmd, cfg.Args
 
 	// Build env securely using filtered environment
-	env := config.BuildEnv(cfg.Env)
+	vars := maps.Clone(cfg.Env)
+	if len(l.proxyEnv) > 0 {
+		if vars == nil {
+			vars = make(map[string]string, len(l.proxyEnv))
+		}
+		maps.Copy(vars, l.proxyEnv)
+	}
+	env := config.BuildEnv(vars)
 
 	// Try strace for comprehensive tracing
 	if stracePath, err := exec.LookPath("strace"); err == nil {
@@ -62,6 +86,14 @@ func (l *Learner) Learn(cfg config.ExecConfig) (*config.PolicyFile, error) {
 
 	// Fall back to basic tracing (pre/post snapshot + network scan)
 	return l.learnBasic(cfg, cmd, args, env, cfg.WorkingDir)
+}
+
+// run runs a command of the learning session.
+func (l *Learner) run(c *exec.Cmd) error {
+	if l.Prepare != nil {
+		l.Prepare(c)
+	}
+	return c.Run()
 }
 
 // learnWithStrace uses strace to capture all syscalls.
@@ -93,7 +125,7 @@ func (l *Learner) learnWithStrace(cfg config.ExecConfig, stracePath, cmd string,
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
 
-	if err := c.Run(); err != nil {
+	if err := l.run(c); err != nil {
 		// Continue even if command fails — we still learn from what happened
 	}
 
@@ -150,10 +182,15 @@ func (l *Learner) parseStraceLine(line string) {
 
 	// Extract network connections
 	if strings.Contains(line, "connect(") {
-		if ip := extractIP(line); ip != "" {
+		ip, port := extractIP(line), extractPort(line)
+		// An IPv6 socket names the address ::ffff:127.0.0.1.
+		if l.proxyPort > 0 && port == l.proxyPort && strings.Contains(line, `127.0.0.1"`) {
+			return
+		}
+		if ip != "" {
 			l.allowIPs[ip] = true
 		}
-		if port := extractPort(line); port > 0 {
+		if port > 0 {
 			l.allowPorts[port] = true
 		}
 	}
@@ -186,7 +223,7 @@ func (l *Learner) learnBasic(cfg config.ExecConfig, cmd string, args, env []stri
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
 
-	_ = c.Run()
+	_ = l.run(c)
 
 	// Capture post-execution network state
 	postConns := getNetworkConnections()
@@ -200,7 +237,9 @@ func (l *Learner) learnBasic(cfg config.ExecConfig, cmd string, args, env []stri
 				break
 			}
 		}
-		if !found {
+		// The proxy's own connections are in the list too, and cannot be told
+		// from the command's. The proxy knows the targets.
+		if !found && l.proxyPort == 0 {
 			l.allowIPs[conn.ip] = true
 			l.allowPorts[conn.port] = true
 		}
@@ -209,6 +248,9 @@ func (l *Learner) learnBasic(cfg config.ExecConfig, cmd string, args, env []stri
 	// Track environment variables used
 	for _, e := range env {
 		if idx := strings.IndexByte(e, '='); idx > 0 {
+			if _, ours := l.proxyEnv[e[:idx]]; ours {
+				continue
+			}
 			l.envVars[e[:idx]] = true
 		}
 	}
@@ -221,7 +263,7 @@ func (l *Learner) learnBasic(cfg config.ExecConfig, cmd string, args, env []stri
 // when cfg.PolicyFilePath is set, and writes the merged result back atomically.
 // Returns the (possibly merged) policy.
 func (l *Learner) mergeAndWrite(cfg config.ExecConfig, observed *config.PolicyFile) *config.PolicyFile {
-	if cfg.PolicyFilePath == "" {
+	if cfg.PolicyFilePath == "" || (l.Stopped != nil && l.Stopped()) {
 		return observed
 	}
 

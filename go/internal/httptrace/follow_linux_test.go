@@ -3,11 +3,17 @@
 package httptrace
 
 import (
+	"crypto/tls"
+	"errors"
 	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -177,4 +183,138 @@ func mustCipherName(t *testing.T, suite uint16) string {
 		t.Fatalf("unknown cipher suite %#04x", suite)
 	}
 	return name
+}
+
+// clientChild names the URL that TestHTTPSClientChild requests.
+const clientChild = "SAFER_EXEC_TEST_HTTPS_CLIENT"
+
+// TestHTTPSClientChild is the program that TestChildPrograms_KernelProbes runs.
+func TestHTTPSClientChild(t *testing.T) {
+	url := os.Getenv(clientChild)
+	if url == "" {
+		t.Skip("run by TestChildPrograms_KernelProbes")
+	}
+	delay, err := time.ParseDuration(os.Getenv(clientChild + "_DELAY"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(delay)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	res, err := client.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+}
+
+// TestChildPrograms_KernelProbes checks with real probes that the requests of a
+// program with a TLS library linked in are recorded, each once, when the
+// program is not known before a followed process starts it.
+func TestChildPrograms_KernelProbes(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+
+	// The tracer leaves its own executable out, so the child is a copy of it.
+	client := filepath.Join(t.TempDir(), "client")
+	data, err := os.ReadFile("/proc/self/exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(client, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tracer := newKernelTracer(t)
+	if err := tracer.TraceDescendants(); err != nil {
+		skipWithoutEBPF(t, "fork tracing unavailable", err)
+	}
+	run := func(path string, delay time.Duration) {
+		cmd := exec.Command("sh", "-c", client+" -test.run='^TestHTTPSClientChild$'; true")
+		cmd.Env = append(os.Environ(), clientChild+"="+server.URL+path, clientChild+"_DELAY="+delay.String())
+		if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "PASS") {
+			t.Fatalf("%s: %v\n%s", path, err, out)
+		}
+	}
+	// The probes are attached while the first process already runs. The second
+	// one finds them in place.
+	run("/first", time.Second)
+	run("/second", 0)
+	// Written again, the file is a new program.
+	// Some file systems keep a program busy for a moment after it has ended.
+	err = os.WriteFile(client, data, 0o755)
+	for deadline := time.Now().Add(5 * time.Second); errors.Is(err, unix.ETXTBSY) && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+		err = os.WriteFile(client, data, 0o755)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	run("/replaced", time.Second)
+
+	got := make(map[string]int)
+	for _, ev := range closeAndCollect(tracer) {
+		got[ev.Path]++
+	}
+	if want := map[string]int{"/first": 1, "/second": 1, "/replaced": 1}; !maps.Equal(got, want) {
+		t.Errorf("requests = %v, want %v", got, want)
+	}
+}
+
+// Whoever asks for the probes of a file waits until they are attached, also
+// when another caller is attaching them.
+func TestPrepareProgramWaitsForTheFirstCaller(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "program")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepare := func(tracer *linuxTracer) <-chan struct{} {
+		t.Helper()
+		exe, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tracer.PrepareProgram(exe, path)
+	}
+	isClosed := func(c <-chan struct{}) bool {
+		select {
+		case <-c:
+			return true
+		default:
+			return false
+		}
+	}
+
+	tracer := newLinuxTracer()
+	file, _ := tracer.claimProgram(info)
+	if file == nil {
+		t.Fatal("the first caller got nothing to attach")
+	}
+	second := prepare(tracer)
+	if isClosed(second) {
+		t.Fatal("ready before the first caller attached the probes")
+	}
+	tracer.attaching.Done()
+	close(file.done)
+	if !isClosed(second) || !isClosed(prepare(tracer)) {
+		t.Fatal("not ready after the probes were attached")
+	}
+
+	// A file that is not a program has nothing to attach.
+	tracer = newLinuxTracer()
+	select {
+	case <-prepare(tracer):
+	case <-time.After(10 * time.Second):
+		t.Fatal("never ready")
+	}
+
+	// After Close nothing is attached and nothing is waited for.
+	tracer = newLinuxTracer()
+	tracer.closing = true
+	if !isClosed(prepare(tracer)) {
+		t.Fatal("waiting for a closed tracer")
+	}
 }

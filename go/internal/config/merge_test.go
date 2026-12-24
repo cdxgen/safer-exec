@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -861,5 +862,39 @@ func TestMergeKeepsPortsAndProtocols(t *testing.T) {
 	hybrid.Group = "X25519MLKEM768"
 	if got := mergeCiphers([]CipherInfo{cipher}, []CipherInfo{hybrid, cipher}); len(got) != 2 {
 		t.Errorf("merged ciphers = %+v, want both groups once", got)
+	}
+}
+
+func TestAddProxyTargets(t *testing.T) {
+	policy := &PolicyFile{AllowHosts: []string{"zlib.net", "registry.npmjs.org"}}
+	AddProxyTargets(policy, []string{
+		"Registry.npmjs.org.:443", "registry.npmjs.org:80", "203.0.113.7:8443", "[2001:db8::1]:443",
+		// Not learned: host-local targets and what is not host:port.
+		"localhost:443", "app.localhost:443", "127.0.0.1:9", "[::1]:9", "169.254.169.254:80", "0.0.0.0:80",
+		"example.com", "example.com:0", "example.com:70000", ":443",
+	}, false)
+	if !slices.Equal(policy.AllowHosts, []string{"registry.npmjs.org", "zlib.net"}) ||
+		!slices.Equal(policy.AllowIPs, []string{"2001:db8::1", "203.0.113.7"}) {
+		t.Errorf("hosts %v, addresses %v", policy.AllowHosts, policy.AllowIPs)
+	}
+
+	for _, test := range []struct {
+		name     string
+		held     []int
+		targets  []string
+		allPorts bool
+		want     []int
+	}{
+		{"default ports", nil, []string{"a.test:443", "a.test:80"}, false, nil},
+		{"default ports, all asked for", nil, []string{"a.test:443", "a.test:80"}, true, []int{80, 443}},
+		{"another port", nil, []string{"a.test:443", "b.test:8443"}, false, []int{443, 8443}},
+		{"a policy with ports", []int{22}, []string{"a.test:443"}, false, []int{22, 443}},
+		{"host-local target", nil, []string{"127.0.0.1:8080"}, true, nil},
+	} {
+		policy := &PolicyFile{AllowPorts: test.held}
+		added := AddProxyTargets(policy, test.targets, test.allPorts)
+		if !slices.Equal(policy.AllowPorts, test.want) || added != (len(policy.AllowHosts) > 0) {
+			t.Errorf("%s: added = %v, ports = %v, want %v", test.name, added, policy.AllowPorts, test.want)
+		}
 	}
 }

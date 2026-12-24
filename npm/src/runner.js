@@ -27,7 +27,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { basename, dirname, join, win32 } from 'node:path';
 import { readFileSync, existsSync, chmodSync, realpathSync } from 'node:fs';
-import { platform, arch } from 'node:os';
+import { arch, constants, platform } from 'node:os';
 import { createRequire } from 'node:module';
 
 /**
@@ -367,33 +367,157 @@ export function killEngine(child) {
   child.kill('SIGKILL');
 }
 
+/** Engines of runs that are to end with this process. */
+const activeEngines = new Map();
+let exitListening = false;
+
+/**
+ * The exit code of the macOS and OpenBSD engines when they enforced the
+ * config's timeout, which is a little shorter than the runner's own. A command
+ * can exit with it too, but not later than that timeout.
+ */
+const ENGINE_TIMEOUT_CODE = 124;
+
+/** How long the output pipes of a run may stay open after its timeout kill. */
+const RELEASE_AFTER_KILL_MS = 1000;
+
+/**
+ * Whether the engine of a run stops the sandbox and cleans up on SIGTERM.
+ *
+ * @param {object} config - The exec config of the run
+ * @returns {boolean}
+ */
+function stopsOnSigterm(config) {
+  return ['linux', 'darwin', 'openbsd'].includes(platform()) && !!config.dieWithParent;
+}
+
+/**
+ * Ends the engines of the runs that are still active. The engine leads a
+ * process group of its own, so nothing else tells it that this process is
+ * gone (the Linux, macOS and OpenBSD engines also watch for it).
+ */
+function endActiveEngines() {
+  for (const [child, config] of activeEngines) {
+    if (stopsOnSigterm(config) && child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGTERM');
+    } else {
+      killEngine(child);
+    }
+  }
+}
+
+/**
+ * Has a run end with this process, unless it was asked not to
+ * (`dieWithParent: false`). All runs share one 'exit' listener. Signals are
+ * left to the application: one that ends this process without an 'exit' event
+ * does not reach the listener.
+ *
+ * @param {import('node:child_process').ChildProcess} child - The engine
+ * @param {object} config - The exec config of the run
+ */
+function trackEngine(child, config) {
+  // The engine's job object does this on Windows.
+  if (platform() === 'win32' || config.dieWithParent === false) {
+    return;
+  }
+  if (!exitListening) {
+    exitListening = true;
+    process.on('exit', endActiveEngines);
+  }
+  activeEngines.set(child, config);
+  child.once('close', () => activeEngines.delete(child));
+}
+
+/**
+ * Starts the timeout of a run. At the timeout the engine is killed, and a
+ * moment later the output pipes are closed, which a process that left the
+ * engine's process group would otherwise hold open. A Linux, macOS or OpenBSD engine
+ * with dieWithParent is first asked to stop, so that it removes its cgroup and
+ * temporary files, and is killed that moment later if it has not ended.
+ *
+ * @param {import('node:child_process').ChildProcess} child - The engine
+ * @param {object} config - The exec config of the run
+ * @param {number} timeout - Milliseconds, 0 for none
+ * @param {() => void} [onRelease] - Called when the pipes had to be closed
+ * @returns {{ expired: (code: number|null) => boolean, clear: () => void }}
+ */
+function startTimeout(child, config, timeout, onRelease) {
+  const started = Date.now();
+  let expired = false;
+  let release;
+  const timer = timeout > 0 ? setTimeout(() => {
+    expired = true;
+    if (stopsOnSigterm(config)) {
+      child.kill('SIGTERM');
+    } else {
+      killEngine(child);
+    }
+    release = setTimeout(() => {
+      killEngine(child);
+      onRelease?.();
+      for (const stream of child.stdio.slice(1)) {
+        stream?.destroy();
+      }
+    }, RELEASE_AFTER_KILL_MS);
+  }, timeout) : undefined;
+  return {
+    /** Whether the run was timed out, given the engine's exit code. */
+    expired(code) {
+      return expired || (code === ENGINE_TIMEOUT_CODE && config.timeoutMs > 0 &&
+        Date.now() - started >= config.timeoutMs);
+    },
+    clear() {
+      clearTimeout(timer);
+      clearTimeout(release);
+    },
+  };
+}
+
+/**
+ * The exit code of a run. The engine passes on the command's exit code, as 128
+ * plus the signal number when a signal ended the command. An engine that was
+ * itself killed by a signal is reported the same way, except after the
+ * runner's own timeout, which is reported as 1 together with `timedOut`,
+ * also when the engine ended itself on the runner's SIGTERM or enforced
+ * the timeout itself.
+ *
+ * @param {number|null} code - The engine's exit code, null when a signal ended it
+ * @param {string|null} signal - The name of that signal
+ * @param {boolean} timedOut - Whether the runner killed the engine
+ * @returns {number} The exit code
+ */
+export function engineExitCode(code, signal, timedOut) {
+  if (code !== null) {
+    return timedOut && (code === 128 + constants.signals.SIGTERM || code === ENGINE_TIMEOUT_CODE) ? 1 : code;
+  }
+  const number = constants.signals[signal];
+  return timedOut || !number ? 1 : 128 + number;
+}
+
 /**
  * Run a command through the Go binary with the given config.
  *
  * @param {object} config - The exec config (ExecConfig)
  * @param {object} [options] - Runner options
  * @param {string} [options.binaryPath] - Override the default binary path
- * @param {number} [options.timeout=60000] - Timeout in milliseconds
+ * @param {number} [options.timeout=60000] - Timeout in milliseconds, 0 for none
  * @param {boolean} [options.enableAudit=false] - Collect audit entries from the report channel
  * @param {boolean} [options.pipeStdout=false] - Pipe stdout/stderr directly (for CLI)
  * @returns {Promise<ExecResult>} The execution result
  */
 export async function run(config, options = {}) {
   const binaryPath = requireBinaryPath(options.binaryPath);
-  const timeout = options.timeout || 60000;
+  const timeout = options.timeout ?? 60000;
 
   const child = spawn(binaryPath, [], engineSpawnOptions());
+  trackEngine(child, config);
 
   const configJson = JSON.stringify({ ...config, reportFd: REPORT_FD });
   child.stdin.write(configJson);
   child.stdin.end();
 
-  // Set up timeout
   let timedOut = false;
-  const timeoutId = setTimeout(() => {
-    timedOut = true;
-    killEngine(child);
-  }, timeout);
+  const deadline = startTimeout(child, config, timeout);
 
   const chunks = { stdout: [], stderr: [] };
   const auditLog = [];
@@ -417,12 +541,12 @@ export async function run(config, options = {}) {
     child.stdout.on('data', (chunk) => chunks.stdout.push(chunk));
     child.stderr.on('data', (chunk) => chunks.stderr.push(chunk));
     child.on('error', (err) => {
-      clearTimeout(timeoutId);
+      deadline.clear();
       reject(err);
     });
-    child.on('close', (code) => {
-      clearTimeout(timeoutId);
-      resolve(code);
+    child.on('close', (code, signal) => {
+      deadline.clear();
+      resolve(engineExitCode(code, signal, timedOut = deadline.expired(code)));
     });
   });
   await reportDone;
@@ -435,7 +559,7 @@ export async function run(config, options = {}) {
   return {
     stdout: Buffer.concat(chunks.stdout).toString('utf-8'),
     stderr: Buffer.concat(chunks.stderr).toString('utf-8'),
-    exitCode: status ?? 1,
+    exitCode: status,
     auditLog: options.enableAudit ? auditLog : null,
     timedOut,
     // The engine's own warnings and errors. The command can print look-alike
@@ -632,7 +756,7 @@ export function readStructuredFile(filePath) {
  * @param {object} config - The exec config (ExecConfig)
  * @param {object} [options] - Runner options
  * @param {string} [options.binaryPath] - Override the default binary path
- * @param {number} [options.timeout=60000] - Timeout in milliseconds
+ * @param {number} [options.timeout=60000] - Timeout in milliseconds, 0 for none
  * @param {NodeJS.WritableStream} [options.stdout=process.stdout] - Stream to pipe stdout to
  * @param {NodeJS.WritableStream} [options.stderr=process.stderr] - Stream to pipe stderr to
  * @param {boolean} [options.enableAudit=false] - Collect audit entries
@@ -642,11 +766,12 @@ export function readStructuredFile(filePath) {
  */
 export async function runPipe(config, options = {}) {
   const binaryPath = requireBinaryPath(options.binaryPath);
-  const timeout = options.timeout || 60000;
+  const timeout = options.timeout ?? 60000;
   const outStream = options.stdout === null ? null : (options.stdout ?? process.stdout);
   const errStream = options.stderr === null ? null : (options.stderr ?? process.stderr);
 
   const child = spawn(binaryPath, [], engineSpawnOptions());
+  trackEngine(child, config);
 
   const configJson = JSON.stringify({ ...config, reportFd: REPORT_FD });
   child.stdin.write(configJson);
@@ -689,21 +814,24 @@ export async function runPipe(config, options = {}) {
   });
   const reportDone = readReport(child.stdio[REPORT_FD], report);
 
-  // Set up timeout
+  // A piped stream is ended with its source, which a closed pipe does not do.
   let timedOut = false;
-  const timeoutId = setTimeout(() => {
-    timedOut = true;
-    killEngine(child);
-  }, timeout);
+  const deadline = startTimeout(child, config, timeout, () => {
+    if (outStream && typeof outStream.on === 'function' && outStream !== process.stdout &&
+        outStream !== process.stderr && !child.stdout.readableEnded) {
+      child.stdout.unpipe(outStream);
+      outStream.end();
+    }
+  });
 
   const code = await new Promise((resolve, reject) => {
     child.on('error', (err) => {
-      clearTimeout(timeoutId);
+      deadline.clear();
       reject(err);
     });
-    child.on('close', (exitCode) => {
-      clearTimeout(timeoutId);
-      resolve(exitCode);
+    child.on('close', (exitCode, signal) => {
+      deadline.clear();
+      resolve(engineExitCode(exitCode, signal, timedOut = deadline.expired(exitCode)));
     });
   });
   await reportDone;
@@ -716,7 +844,7 @@ export async function runPipe(config, options = {}) {
 
   const { fsDiff, learnedPolicy, crypto, dryRun, profile, messages } = report.results;
   return {
-    exitCode: code ?? 1,
+    exitCode: code,
     timedOut,
     fsDiff,
     learnedPolicy,

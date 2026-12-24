@@ -15,7 +15,7 @@
  * @module visibility
  */
 
-import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { readlinkSync, realpathSync, statSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 
 /**
@@ -71,7 +71,7 @@ const DARWIN_INTERPRETER_READ_DENIES = [
 /** Default filesystem probes. Tests replace them to model other hosts. */
 const defaultFs = {
   realpath: (p) => realpathSync.native(p),
-  lstat: (p) => lstatSync(p),
+  readlink: (p) => readlinkSync(p),
   exists: (p) => {
     try {
       statSync(p);
@@ -175,6 +175,91 @@ function intersectRoots(platform, a, b) {
   return uniq(out);
 }
 
+/** Links that macOS itself ships. */
+const DARWIN_SYSTEM_LINKS = ['/tmp', '/var', '/etc'];
+
+/** Links that Linux distributions ship (`systemLinks` in `engine_linux.go`). */
+const LINUX_SYSTEM_LINKS = [
+  '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/libx32',
+  '/etc/nsswitch.conf', '/etc/resolv.conf',
+];
+
+/**
+ * Mirrors `linkFollower` in `links.go`. Returns a function that resolves a
+ * grant, or returns null when the engine does not follow it. A grant that is a
+ * link itself, or leads through a link in a writable grant, is followed only
+ * into another grant.
+ *
+ * @param {Object} fs - Filesystem probes
+ * @param {Object} input - `readPaths`, `writePaths` and `workingDir` of the run
+ * @param {Object} system
+ * @param {string} system.platform
+ * @param {string[]} system.links - Links that the system itself ships
+ * @param {string[]} [system.readable] - Paths readable in every run
+ * @param {string[]} [system.writable] - Paths writable in every run
+ * @param {string[]} [system.plantable] - Further directories where links may have been planted
+ */
+function linkFollower(fs, input, { platform, links: systemLinks, readable: systemRead = [], writable: systemWrite = [], plantable = [] }) {
+  const within = (path, roots) => roots.some((root) => isUnder(platform, path, root));
+  const readlink = (path) => {
+    try {
+      return fs.readlink(path);
+    } catch {
+      return null;
+    }
+  };
+  const writeRoots = [...systemWrite];
+  const follow = (path) => {
+    let current = '/';
+    let rest = path;
+    let planted = false;
+    for (let links = 0; rest;) {
+      const [name, ...tail] = rest.replace(/^\/+/, '').split('/');
+      rest = tail.join('/');
+      if (name === '..') {
+        current = posix.dirname(current);
+        continue;
+      }
+      const at = posix.join(current, name);
+      const target = readlink(at);
+      if (target === null) {
+        current = at;
+        continue;
+      }
+      if (++links > 64) {
+        return { real: path, planted: true };
+      }
+      planted ||= within(at, writeRoots);
+      if (posix.isAbsolute(target)) {
+        current = '/';
+      }
+      rest = `${target}/${rest}`;
+    }
+    return { real: current, planted };
+  };
+  const followGrant = (path) => {
+    if (systemLinks.includes(path) && !within(posix.dirname(path), writeRoots)) {
+      return { real: follow(path).real, planted: false };
+    }
+    const dir = follow(posix.dirname(path));
+    const at = posix.join(dir.real, posix.basename(path));
+    return readlink(at) === null ? { real: at, planted: dir.planted } : { real: follow(at).real, planted: true };
+  };
+  const clean = (paths) => paths.map((p) => normalize(platform, p)).filter(Boolean);
+  const roots = (paths) => clean(paths).map(followGrant).filter((r) => !r.planted).map((r) => r.real);
+
+  writeRoots.push(...clean(plantable).map((path) => follow(path).real));
+  for (const path of clean(input.writePaths)) {
+    writeRoots.push(posix.join(follow(posix.dirname(path)).real, posix.basename(path)), follow(path).real);
+  }
+  const writable = [...roots(input.writePaths), ...systemWrite];
+  const readable = [...roots([input.workingDir, ...input.readPaths]), ...writable, ...systemRead];
+  return (path, { write = false } = {}) => {
+    const { real, planted } = followGrant(path);
+    return planted && !within(real, write ? writable : readable) ? null : real;
+  };
+}
+
 /**
  * Models the Linux engine. A host path is readable only when both layers the
  * engine applies would allow it:
@@ -202,8 +287,17 @@ function linuxView(input, fs) {
     return view;
   }
   const norm = (p) => normalize(platform, p);
-  const read = uniq(input.readPaths.map(norm));
-  const write = uniq(input.writePaths.map(norm));
+  // The root directory is never mounted as the working directory.
+  const startDir = norm(input.workingDir || input.cwd);
+  const cwd = startDir === '/' ? null : startDir;
+  const followerFor = (readPaths, writePaths) => linkFollower(
+    fs,
+    { readPaths, writePaths },
+    { platform, links: LINUX_SYSTEM_LINKS, plantable: [cwd] },
+  );
+  const follow = followerFor(input.readPaths, input.writePaths);
+  const read = uniq(input.readPaths.map(norm)).filter((p) => follow(p));
+  const write = uniq(input.writePaths.map(norm)).filter((p) => follow(p, { write: true }));
 
   const mountRead = [...read];
   let mountWrite = [...write];
@@ -214,9 +308,13 @@ function linuxView(input, fs) {
       }
     }
   }
-  const cwd = norm(input.workingDir || input.cwd);
   if (cwd && !mountWrite.includes(cwd)) {
-    mountWrite.push(cwd);
+    const followCwd = followerFor(mountRead, mountWrite);
+    if (followCwd(cwd, { write: true })) {
+      mountWrite.push(cwd);
+    } else if (followCwd(cwd) && !mountRead.includes(cwd)) {
+      mountRead.push(cwd);
+    }
   }
   const home = norm(input.home);
   let mountReadFinal = mountRead;
@@ -238,32 +336,20 @@ function linuxView(input, fs) {
     covered.push(home);
   }
 
-  const allMountPaths = [...mountReadFinal, ...mountWrite];
-  const mountSource = (p) => {
+  const mountFollow = followerFor(mountReadFinal, mountWrite);
+  const mountSource = (p, options) => {
     if (p === '/' || underAny(platform, p, covered)) {
       return null;
     }
-    let st;
-    try {
-      st = fs.lstat(p);
-    } catch {
-      return null;
-    }
-    const resolved = tryRealpath(fs, p);
-    if (!resolved) {
-      return null;
-    }
-    if (st.isSymbolicLink() && !underAny(platform, resolved, allMountPaths)) {
-      return null;
-    }
-    return norm(resolved);
+    const source = mountFollow(p, options);
+    return source && fs.exists(source) ? source : null;
   };
-  const mountReadSources = uniq(allMountPaths.map(mountSource));
-  const mountWriteSources = uniq(mountWrite.map(mountSource));
+  const mountWriteSources = uniq(mountWrite.map((p) => mountSource(p, { write: true })));
+  const mountReadSources = uniq([...mountReadFinal.map((p) => mountSource(p)), ...mountWriteSources]);
 
-  const landlock = (list) => uniq(list.filter((p) => fs.exists(p)).map((p) => norm(tryRealpath(fs, p))));
-  const landlockRead = landlock([...read, ...write]);
-  const landlockWrite = landlock(write);
+  const existing = (p) => (p && fs.exists(p) ? p : null);
+  const landlockWrite = uniq(write.map((p) => existing(follow(p, { write: true }))));
+  const landlockRead = uniq([...read.map((p) => existing(follow(p))), ...landlockWrite]);
 
   view.readRoots = intersectRoots(platform, mountReadSources, landlockRead);
   view.writeRoots = intersectRoots(platform, mountWriteSources, landlockWrite);
@@ -275,8 +361,9 @@ function linuxView(input, fs) {
  * Models the macOS Seatbelt profile built by `buildSeatbeltProfile` (or the
  * dry-run and learn profiles). Seatbelt matches rules against the resolved
  * path of the file being opened and does not resolve the paths in its rules,
- * so allow rules are kept as written. Deny rules are matched both as written
- * and resolved, which can only widen what is denied.
+ * so the engine adds the resolved form of each grant (see
+ * `linkFollower`). Deny rules are matched both as written and resolved,
+ * which can only widen what is denied.
  */
 function darwinView(input, fs) {
   const platform = 'darwin';
@@ -297,15 +384,27 @@ function darwinView(input, fs) {
   }
 
   const tempDirs = ['/private/tmp', '/tmp', input.tmpDir];
-  const reads = [...DARWIN_SYSTEM_READ_PATHS, ...tempDirs, ...input.readPaths, ...input.writePaths];
+  const follow = linkFollower(fs, input, {
+    platform,
+    links: DARWIN_SYSTEM_LINKS,
+    readable: DARWIN_SYSTEM_READ_PATHS,
+    writable: ['/private/tmp'],
+  });
+  // The profile holds each grant as given and, where it is followed, resolved.
+  const grantRoots = (grants, options) => uniq(grants.map(norm).flatMap((p) => (p ? [p, follow(p, options)] : [])));
+  const writeGrants = grantRoots(input.writePaths, { write: true });
+  const reads = [
+    ...DARWIN_SYSTEM_READ_PATHS, ...tempDirs, ...writeGrants,
+    ...grantRoots(input.readPaths),
+  ];
   if (posix.isAbsolute(input.cmd || '')) {
     reads.push(input.cmd);
   }
   if (input.workingDir) {
-    reads.push(input.workingDir);
+    reads.push(...grantRoots([input.workingDir]));
   }
   view.readRoots = uniq(reads.map(norm));
-  view.writeRoots = uniq([...tempDirs, ...input.writePaths].map(norm));
+  view.writeRoots = uniq([...tempDirs, ...writeGrants].map(norm));
 
   const denies = [...DARWIN_SENSITIVE_DENIES];
   const home = norm(input.home);
@@ -330,14 +429,14 @@ function darwinView(input, fs) {
   if (input.blockInterpreters) {
     denies.push(...DARWIN_INTERPRETER_READ_DENIES);
     if (!input.allowWritableDylibLoad) {
-      const trees = [...tempDirs, ...input.writePaths].map(norm).filter(Boolean);
+      const trees = [...tempDirs, ...writeGrants].map(norm).filter(Boolean);
       view.deniedDylibTrees = uniq(trees.flatMap((t) => [t, norm(tryRealpath(fs, t))]));
     }
   }
   view.deniedRoots = uniq(denies.map(norm).flatMap((p) => [p, norm(tryRealpath(fs, p))]));
   view.denyHidden = !input.allowHidden;
   // Registry settings files are readable even when hidden.
-  view.settingsRoots = uniq((input.settingsPaths || []).map(norm));
+  view.settingsRoots = uniq(grantRoots(input.settingsPaths || []).map(norm));
   return view;
 }
 
@@ -387,7 +486,7 @@ function baseView(input) {
  * Builds the host filesystem view of a sandboxed run.
  *
  * @param {Object} input - The effective configuration (see `SaferExec#filesystemView`)
- * @param {Object} [fs] - Filesystem probes (`realpath`, `lstat`, `exists`); tests replace them
+ * @param {Object} [fs] - Filesystem probes (`realpath`, `readlink`, `exists`); tests replace them
  * @returns {FilesystemView} A frozen description of what the workload could read
  */
 export function buildFilesystemView(input, fs = defaultFs) {

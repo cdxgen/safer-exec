@@ -31,6 +31,9 @@ type Denial struct {
 	AccessType string `json:"accessType"`
 	PID        uint32 `json:"pid"`
 	Filetime   string `json:"filetime"`
+	// Startup marks a write to a DLL of the Windows directory that Windows also
+	// reports while a program starts, so that it may not be the command's doing.
+	Startup bool `json:"-"`
 }
 
 // DenialSummary is the report summary.
@@ -63,20 +66,11 @@ func VerboseSibling(path string) string {
 	return path + ".verbose.json"
 }
 
-// loaderNoiseFiles are files the console and input stacks open with write
-// intent while a process starts inside a BaseContainer, independent of the
-// workload. IMM32.DLL is the Input Method Manager; windows-11 hosts open
-// it for every console process.
-var loaderNoiseFiles = map[string]bool{
-	"IMM32.DLL": true,
-}
-
 // IsBaselineNoise reports whether a denial is one every console process
 // produces while starting inside a BaseContainer, independent of what the
-// workload does: a write-intent open of %SystemRoot% itself or of the
-// loader files the console stack touches, a read of the per-user console
-// settings key, and the Win32k GUI conversion that the UI lockdown refuses.
-// Reporting them on every run would only bury real findings.
+// workload does: a write-intent open of %SystemRoot% itself, a read of the
+// per-user console settings key, and the Win32k GUI conversion that the UI
+// lockdown refuses. Reporting them on every run would only bury real findings.
 func IsBaselineNoise(d Denial, systemRoot string) bool {
 	switch d.ResourceType {
 	case "ui":
@@ -85,32 +79,124 @@ func IsBaselineNoise(d Denial, systemRoot string) bool {
 		r := strings.ToUpper(d.Resource)
 		return strings.HasPrefix(r, `\REGISTRY\USER\`) && strings.HasSuffix(r, `\CONSOLE`)
 	case "file":
-		if d.AccessType != "write" || systemRoot == "" || !WinIsAbs(d.Resource) {
-			return false
-		}
-		if WinEqual(d.Resource, systemRoot) {
-			return true
-		}
-		return WinHasPrefix(d.Resource, systemRoot) &&
-			loaderNoiseFiles[strings.ToUpper(WinBase(d.Resource))]
+		return d.AccessType == "write" && systemRoot != "" &&
+			WinIsAbs(d.Resource) && WinEqual(d.Resource, systemRoot)
 	}
 	return false
 }
 
 // WithoutBaseline returns a copy of the report without baseline noise.
-func (r *DenialReport) WithoutBaseline(systemRoot string) *DenialReport {
+//
+// Windows refuses every program in a BaseContainer one write check while it
+// starts, and MXC names it after the DLL that was loaded last: KERNEL32.DLL,
+// IMM32.DLL or Wldp.dll, depending on the program and the Windows build. MXC
+// lists a resource once for all processes, so a real attempt to write to that
+// DLL is merged into the same entry. checks, the result of ReadWriteChecks,
+// tells the two apart where that is possible: the entry is dropped when no
+// process was refused more than its startup check, kept as it is when it is the
+// only file named for more checks than that, and otherwise kept with Startup
+// set.
+func (r *DenialReport) WithoutBaseline(systemRoot string, checks map[uint32]int) *DenialReport {
 	if r == nil {
 		return nil
 	}
 	out := &DenialReport{Summary: r.Summary}
+	first := make(map[uint32]int) // PID to the index of its earliest write in out
+	files := make(map[uint32]int) // PID to the number of files it was refused to write
+	named := 0                    // files any process was refused to write
 	for _, d := range r.Denials {
-		if !IsBaselineNoise(d, systemRoot) {
-			out.Denials = append(out.Denials, d)
+		if IsBaselineNoise(d, systemRoot) {
+			if d.ResourceType == "file" {
+				// Its write check is among those that are counted.
+				named++
+			}
+			continue
+		}
+		if d.ResourceType == "file" && d.AccessType == "write" {
+			named++
+			files[d.PID]++
+			if i, ok := first[d.PID]; !ok || earlier(d, out.Denials[i]) {
+				first[d.PID] = len(out.Denials)
+			}
+		}
+		out.Denials = append(out.Denials, d)
+	}
+	most := 0
+	for _, n := range checks {
+		most = max(most, n)
+	}
+	complete := !r.Summary.DeniedResourcesTruncated
+	drop := make(map[int]bool)
+	for pid, i := range first {
+		switch {
+		case !isSystemDLL(out.Denials[i].Resource, systemRoot):
+		case complete && most == 1 && files[pid] == 1:
+			drop[i] = true
+		case complete && most > 1 && named == 1:
+			// Some process was refused more than its startup check, and this
+			// is the only file it can have been.
+		default:
+			out.Denials[i].Startup = true
 		}
 	}
+	kept := out.Denials[:0]
+	for i, d := range out.Denials {
+		if !drop[i] {
+			kept = append(kept, d)
+		}
+	}
+	out.Denials = kept
 	out.Summary.TotalDenials = len(out.Denials)
 	return out
 }
+
+// isSystemDLL reports whether path is a DLL inside systemRoot.
+func isSystemDLL(path, systemRoot string) bool {
+	return systemRoot != "" && WinIsAbs(path) && WinHasPrefix(path, systemRoot) &&
+		strings.HasSuffix(strings.ToLower(path), ".dll")
+}
+
+// earlier reports whether a was recorded before b. A Filetime is a decimal
+// count of 100 ns intervals.
+func earlier(a, b Denial) bool {
+	x, errX := strconv.ParseUint(a.Filetime, 10, 64)
+	y, errY := strconv.ParseUint(b.Filetime, 10, 64)
+	return errX == nil && errY == nil && x < y
+}
+
+// ReadWriteChecks returns how many write checks on files each process was
+// refused, from the verbose report. That report has the names removed, but
+// unlike the denial report it counts repeated checks.
+func ReadWriteChecks(path string) (map[uint32]int, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var report struct {
+		Signatures []struct {
+			Signature struct {
+				Reason       string `json:"reason"`
+				PID          uint32 `json:"pid"`
+				AccessType   string `json:"accessType"`
+				ResourceType string `json:"resourceType"`
+			} `json:"signature"`
+			Count int `json:"count"`
+		} `json:"signatures"`
+	}
+	if err := json.Unmarshal(data, &report); err != nil {
+		return nil, fmt.Errorf("parse verbose denial report %s: %w", path, err)
+	}
+	checks := make(map[uint32]int)
+	for _, s := range report.Signatures {
+		if s.Signature.Reason == "actionable" && s.Signature.ResourceType == "file" && s.Signature.AccessType == "write" {
+			checks[s.Signature.PID] += s.Count
+		}
+	}
+	return checks, nil
+}
+
+// startupDetail explains an entry with Startup set.
+const startupDetail = "Windows also reports this file while a program starts, so the command may not have tried to write to it"
 
 // auditType maps a denial onto safer-exec's audit/dry-run vocabulary.
 func auditType(d Denial) string {
@@ -151,6 +237,9 @@ func (r *DenialReport) AuditEntries() []config.AuditEntry {
 		if d.ResourceType == "capability" {
 			detail = fmt.Sprintf("container capability %s was not granted", d.Resource)
 		}
+		if d.Startup {
+			detail += "; " + startupDetail
+		}
 		out = append(out, config.AuditEntry{Type: auditType(d), Target: d.Resource, Detail: detail})
 	}
 	return out
@@ -167,6 +256,9 @@ func (r *DenialReport) DryRunEvents() []config.DryRunEvent {
 			continue
 		}
 		ev := config.DryRunEvent{Type: auditType(d)}
+		if d.Startup {
+			ev.Detail = startupDetail
+		}
 		switch d.ResourceType {
 		case "file":
 			ev.Path = d.Resource
@@ -332,44 +424,7 @@ func LearnPolicy(in LearnInput) *config.PolicyFile {
 		policy.DisableNetwork = true
 		return policy
 	}
-	hosts := map[string]bool{}
-	ips := map[string]bool{}
-	ports := map[int]bool{}
-	for _, t := range in.ProxyTargets {
-		h, port := splitHostPort(t)
-		if h == "" || port <= 0 || port > 65535 {
-			// The proxy records host:port authorities only.
-			continue
-		}
-		if ip := net.ParseIP(h); ip != nil {
-			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
-				continue
-			}
-			ips[ip.String()] = true
-		} else {
-			h = strings.ToLower(strings.TrimSuffix(h, "."))
-			if h == "localhost" || strings.HasSuffix(h, ".localhost") {
-				continue
-			}
-			hosts[h] = true
-		}
-		if port > 0 {
-			ports[port] = true
-		}
-	}
-	for h := range hosts {
-		policy.AllowHosts = append(policy.AllowHosts, h)
-	}
-	for ip := range ips {
-		policy.AllowIPs = append(policy.AllowIPs, ip)
-	}
-	for port := range ports {
-		policy.AllowPorts = append(policy.AllowPorts, port)
-	}
-	sort.Strings(policy.AllowHosts)
-	sort.Strings(policy.AllowIPs)
-	sort.Ints(policy.AllowPorts)
-	if len(hosts) > 0 || len(ips) > 0 {
+	if config.AddProxyTargets(policy, in.ProxyTargets, true) {
 		// Hostnames are enforced at CONNECT time only through the proxy.
 		policy.ProxyEgress = true
 	}

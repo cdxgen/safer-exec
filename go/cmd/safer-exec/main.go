@@ -35,14 +35,18 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
 )
 
 // version is the engine's release, reported by --version and in the CBOM.
-const version = "1.4.4"
+const version = "1.4.5"
 
 type ExitError struct {
 	Code int
@@ -50,6 +54,28 @@ type ExitError struct {
 
 func (e *ExitError) Error() string {
 	return fmt.Sprintf("sandboxed process exited with code %d", e.Code)
+}
+
+// exitCodeOf returns the exit code of a finished process, or 128 plus the
+// signal number, as shells do, when a signal ended it.
+func exitCodeOf(state *os.ProcessState) int {
+	if ws, ok := state.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int(ws.Signal())
+	}
+	return state.ExitCode()
+}
+
+// killedBySignal reports whether a run ended with the exit code of a command
+// that a signal killed, such as the kernel's SIGKILL at the memory limit.
+func killedBySignal(err error) bool {
+	exitErr, ok := err.(*ExitError)
+	return ok && exitErr.Code > 128
+}
+
+// pinsHosts reports whether cfg limits egress to certain hosts or addresses.
+func pinsHosts(cfg config.ExecConfig) bool {
+	return len(cfg.AllowIPs) > 0 ||
+		slices.ContainsFunc(cfg.AllowHosts, func(h string) bool { return h != "*" })
 }
 
 func init() {
@@ -180,6 +206,22 @@ func readConfig() (config.ExecConfig, error) {
 	// Validate required fields
 	if cfg.Cmd == "" {
 		return config.ExecConfig{}, fmt.Errorf("cmd is required")
+	}
+
+	// Rules and mounts need absolute paths. Windows paths have forms of their
+	// own, which its engine handles.
+	if runtime.GOOS != "windows" {
+		for _, paths := range [][]string{cfg.ReadPaths, cfg.WritePaths, cfg.SettingsPaths, {cfg.WorkingDir}} {
+			for i, p := range paths {
+				if p != "" && !filepath.IsAbs(p) {
+					abs, err := filepath.Abs(p)
+					if err != nil {
+						return config.ExecConfig{}, fmt.Errorf("resolving %s: %w", p, err)
+					}
+					paths[i] = abs
+				}
+			}
+		}
 	}
 
 	return cfg, nil

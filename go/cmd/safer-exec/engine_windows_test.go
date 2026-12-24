@@ -940,13 +940,54 @@ func TestWindowsEngineDryRunHasNoSideEffects(t *testing.T) {
 	// MXC's denial capture is best-effort on BaseContainer hosts (the same
 	// attempt is not reported on every run), so the events are logged, not
 	// asserted. When reported, creating a file appears as a write to its
-	// directory.
+	// directory. A write with a detail may come from the start of the program.
 	for _, e := range dr.Events {
-		if e.Type == "file-write" && !strings.EqualFold(e.Path, target) && !mxc.WinEqual(e.Path, dir) {
+		if e.Type == "file-write" && e.Detail == "" && !strings.EqualFold(e.Path, target) && !mxc.WinEqual(e.Path, dir) {
 			t.Errorf("unexpected write event %+v", e)
 		}
 	}
 	t.Logf("dry-run events: %+v", dr.Events)
+}
+
+// TestWindowsEngineDryRunStartupNoise checks that a command that writes nothing
+// is not reported to write, and that writes to the DLLs its start is mistaken
+// for are not taken for that.
+func TestWindowsEngineDryRunStartupNoise(t *testing.T) {
+	requireMXC(t)
+	system := filepath.Join(os.Getenv("SystemRoot"), "System32")
+	writes := func(role string, args ...string) map[string]string {
+		cfg := workloadConfig(t, testDir(t), role, args...)
+		cfg.EnableDryRun = true
+		res := runEngine(t, cfg)
+		_, payload, ok := strings.Cut(res.stdout, "DRYRUN:")
+		var dr config.DryRunResult
+		if !ok || json.Unmarshal([]byte(strings.TrimSpace(payload)), &dr) != nil {
+			t.Fatalf("no dry-run report: %q", res.stdout)
+		}
+		t.Logf("%s %v: %+v", role, args, dr.Events)
+		found := make(map[string]string)
+		for _, e := range dr.Events {
+			if e.Type == "file-write" {
+				found[strings.ToLower(filepath.Base(e.Path))] = e.Detail
+			}
+		}
+		return found
+	}
+	for name, detail := range writes("echo", "hi") {
+		if detail == "" {
+			t.Errorf("a command that writes nothing was reported to write %s", name)
+		}
+	}
+	// Denial capture is best-effort, so an attempt may be missing, but one that
+	// is reported must not be explained away.
+	for _, dll := range []string{"KERNEL32.DLL", "IMM32.DLL"} {
+		found := writes("write", filepath.Join(system, dll))
+		if detail, ok := found[strings.ToLower(dll)]; !ok {
+			t.Logf("the write to %s was not captured", dll)
+		} else if detail != "" && len(found) == 1 {
+			t.Errorf("the write to %s was explained as %q", dll, detail)
+		}
+	}
 }
 
 func TestWindowsEngineDiff(t *testing.T) {

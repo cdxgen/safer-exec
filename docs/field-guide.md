@@ -49,7 +49,7 @@ An analyst auditing safer-exec should know the standard moves and where each one
 
 ## Interpreting exit codes and degradations
 
-Exit code 2 from the hook engine is a permission deny, not a crash. Exit 124 is the runner timeout. Exit 137 on Windows means the job memory limit killed the tree, on Linux it usually means the cgroup did the same. Under `--strict`, every degraded mechanism (no Landlock ABI, no user namespaces, unenforceable Windows restrictions, chroot fallback) aborts the run instead of warning. Read `result.messages` on every run you did not write yourself: a graceful degradation you did not notice is the most common misreading of a "successful" run, and the memory-limit warning about `RLIMIT_AS` on hosts that refuse it is the canonical example.
+Exit code 2 from the hook engine is a permission deny, not a crash. Exit 124 is the runner timeout. Exit 137 on Windows means the job memory limit killed the tree, on Linux it usually means the kernel killed the command at its cgroup memory limit, which a warning in `result.messages` confirms. Any other code above 128 is usually 128 plus the number of the signal that ended the command (132 SIGILL, 153 SIGXFSZ); a command can also exit with such a code itself. Under `--strict`, every degraded mechanism (no Landlock ABI, no user namespaces, a cgroup limit that cannot be written, unenforceable Windows restrictions, chroot fallback) aborts the run instead of warning. Read `result.messages` on every run you did not write yourself: a graceful degradation you did not notice is the most common misreading of a "successful" run, and the memory-limit warning about `RLIMIT_AS` on hosts that refuse it is the canonical example.
 
 ## Reproducing a finding
 

@@ -45,7 +45,9 @@ function cleanupTestDir(dir) {
   }
 }
 
-describe('Filesystem Diffing (enableDiff)', () => {
+const skip = process.platform === 'openbsd' && 'the OpenBSD engine does not report a filesystem diff';
+
+describe('Filesystem Diffing (enableDiff)', { skip }, () => {
   let testDir;
 
   describe('Added files', () => {
@@ -187,7 +189,7 @@ describe('Filesystem Diffing (enableDiff)', () => {
         const result = await new SaferExec()
           .writePaths(testDir)
           .enableDiff()
-          .run('rm', [join(testDir, 'file_a.txt')]);
+          .run('/bin/rm', [join(testDir, 'file_a.txt')]);
 
         strict.equal(result.exitCode, 0, 'command should succeed');
         strict.ok(result.fsDiff, 'should have fsDiff in result');
@@ -214,7 +216,7 @@ describe('Filesystem Diffing (enableDiff)', () => {
           .run('sh', ['-c', `
             echo "new" > ${join(testDir, 'added.txt')}
             echo "modified" > ${join(testDir, 'file_a.txt')}
-            rm ${join(testDir, 'file_b.txt')}
+            /bin/rm ${join(testDir, 'file_b.txt')}
           `]);
 
         strict.equal(result.exitCode, 0, 'command should succeed');

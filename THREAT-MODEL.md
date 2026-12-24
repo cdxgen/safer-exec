@@ -163,8 +163,9 @@ Seatbelt profiles start with `(deny default)` then add allow rules. The profile 
 
 **How isolation works:**
 
-- **Linux:** A tmpfs root is mounted. Read paths are bind-mounted read-only. Write paths are bind-mounted read-write. The process only sees mounted paths plus `/proc` and `/sys`.
-- **macOS:** The Seatbelt profile starts from `(deny default)` plus the imported `system.sb`, then adds per-path subpath rules for standard system directories, the working directory, temporary directories and any explicitly configured paths. It contains no blanket `file-read*` or `file-write*` allows.
+- **Linux:** A tmpfs root is mounted. Read paths are bind-mounted read-only. Write paths are bind-mounted read-write. The process only sees mounted paths plus `/proc` and `/sys`. In reduced isolation nothing is mounted, and Landlock rules on the same paths restrict access (Linux 5.13 or later; the engine warns when the kernel has no Landlock, or cannot restrict truncation before Linux 6.2). In both modes, a configured path that is a link, or that leads through a link inside a writable path or the working directory, is followed only into another configured path, and a writable path only into a writable one, so that a link planted by one run cannot widen the grants of the next. The engine warns about each path it leaves out. The few links that distributions ship, such as `/lib` and `/etc/resolv.conf`, are always followed.
+- **macOS:** The Seatbelt profile starts from `(deny default)` plus the imported `system.sb`, then adds per-path subpath rules for standard system directories, the working directory, temporary directories and any explicitly configured paths, with links in the configured paths and in blocked executables followed to the real path. A configured path that is a link, or that leads through a link inside a writable path, is followed only into another configured path, so that a link planted by one run cannot widen the grants of the next. It contains no blanket `file-read*` or `file-write*` allows.
+- **OpenBSD:** unveil hides every path except the configured ones, a few system directories, a list of files in `/etc` that hold no secrets, `/dev/null` and `/tmp`, which is writable. A command run as root can remove or replace `/dev/null`, because redirecting to it needs the create permission. The restriction holds for the command because pledge is given execpromises. unveil follows links, so the engine resolves them first: a configured path that is a link, or that leads through a link inside a writable path or `/tmp`, is followed only into another granted path, and a writable path only into a writable one. As on Linux, the check does not cover the time between checking the links and unveiling the path: a run that is still active and can write to a directory in that path can replace the directory with a link in between.
 - **Windows:** The BaseContainer sees only granted paths plus the read-only `%SystemRoot%`; everything else, including Program Files and the user profile, is invisible. See §3.18.
 
 **Mitigation:** By default, `safer-exec` avoids blanket allows and instead restricts macOS file operations to a standard minimal set. When no custom paths are specified, the sandbox profile generates rules allowing reading of standard system directories and the working directory, and restricts write access exclusively to temporary directories (e.g. `/tmp`, `/private/tmp`). If explicit read/write paths are supplied, only those paths (plus system directories) are permitted.
@@ -177,7 +178,7 @@ Seatbelt profiles start with `(deny default)` then add allow rules. The profile 
 
 **How isolation works:**
 
-- **Linux:** A new network namespace is created when `disableNetwork` is true — this is the only mechanism that fully severs egress. When the network is not disabled, Landlock restricts TCP connections to the configured ports. Landlock filters by port, **not** by IP.
+- **Linux:** A new network namespace is created when `disableNetwork` is true — this is the only mechanism that fully severs egress. When the network is not disabled, Landlock restricts TCP connections to the configured ports. Landlock filters by port, **not** by IP, and needs Linux 6.7 or later; on an older kernel the engine warns that connections are not limited, and strict mode refuses the run. In reduced isolation there is no network namespace, and seccomp refuses internet sockets instead when `disableNetwork` is true. Together with `allowLoopback` it leaves UDP open there, with a warning.
 - **macOS:** Seatbelt port filtering uses `remote ip "*:PORT"` patterns.
 - **Windows:** Per-container WFP rules allow only the `/32` and `/128` addresses the allowed hosts resolved to, on the allowed TCP ports (default 80 and 443). In `proxyEgress` mode only the loopback proxy is reachable.
 
@@ -196,6 +197,8 @@ an attacker server over 443). When host-pinning is requested:
   specific hosts/URLs reached, use `allowURLRules` with eBPF HTTP tracing
   (`traceHTTPURLs`), which records and flags per-URL violations.
 
+**OpenBSD** cuts the network with `disableNetwork`, by leaving the `inet` and `dns` pledge promises out. It cannot restrict hosts or ports at all: `allowHosts`, `allowIPs`, `allowPorts` and `proxyEgress` give a warning, fail a strict run, and otherwise leave the network open.
+
 **Residual risk:**
 
 - On Linux and macOS, any remote host is reachable on an allowed port. True
@@ -213,15 +216,18 @@ an attacker server over 443). When host-pinning is requested:
 
 **How isolation works:**
 
-- **Linux:** cgroup v2 enforces `memory.max`, `cpu.max`, and `pids.max`.
-- **macOS:** RLIMIT quotas enforce `RLIMIT_AS` (address space), `RLIMIT_CPU` (CPU seconds), and `RLIMIT_NPROC` (process count).
+- **Linux:** cgroup v2 enforces `memory.max` (with swap disabled for the command), `cpu.max`, and `pids.max`. When its own cgroup does not hand out these controllers, the engine moves to a delegated systemd scope. Limits of the cgroup it was started in then no longer cover the command. Where no such scope is available either, it warns and runs the command without the limits it cannot apply; `strict` refuses the run if any configured limit cannot be written.
+- **macOS:** `RLIMIT_CPU` limits the CPU time of each process and `RLIMIT_NPROC` the number of processes. Memory is not limited on Apple silicon, where the kernel refuses `RLIMIT_AS`: the engine warns, and `strict` refuses the run.
+- **OpenBSD:** `RLIMIT_DATA` limits the memory of each process and `RLIMIT_NPROC` the number of processes of the user; the kernel does not apply the latter to root, and the engine says so. CPU time is not limited. The timeout is enforced by a parent engine process that the command, running as the same user, can kill.
 - **Windows:** A job object around the launcher enforces job-wide committed memory, a CPU-rate hard cap and the active-process count; see §3.18.
+
+A command that can write to `/sys/fs/cgroup` can raise its limits or move to another cgroup. When a limit is set and a writable path reaches that directory, the engine warns, and `strict` refuses the run.
 
 **Residual risk:**
 
 - Memory, CPU, and process limits default to 0 (unlimited). The timeout defaults to 60 seconds. Users should explicitly set `maxMemory`, `maxCPUCores`, and `maxProcesses` for production use. Sensible recommendations: 512 MB memory, 1.0 CPU core, 100 processes.
-- RLIMIT_CPU on macOS limits total CPU time, not wall clock time. A single-threaded process gets the full allocation.
-- The process count limit on macOS adds 10 to the configured value to account for internal processes. On Linux the configured value is written to `pids.max` unchanged.
+- `RLIMIT_CPU` on macOS applies to each process. A command that starts several processes can use more than its share.
+- The process limit on macOS is the number of processes the user has when the run starts, plus the configured value, plus 10. What the user starts elsewhere meanwhile counts too. On Linux the configured value is written to `pids.max` unchanged.
 
 ### 3.5 Environment Inheritance
 
@@ -346,7 +352,7 @@ the fork block.
 **How isolation works:**
 
 - **macOS:** Seatbelt rules restrict `process-exec` to specified binaries. The `blockFork` flag removes the `process-fork` allow rule. The `traceExec` flag adds `(trace process-exec "*")` to log all child processes.
-- **Linux:** Seccomp-bpf filters `fork`, `vfork`, and `clone` (flag-checked to allow `CLONE_THREAD`), and forces `clone3` to ENOSYS, when `blockFork` is set. The `allowExec`/`blockExec` flags filter exec by executable name.
+- **Linux:** Seccomp-bpf filters `fork`, `vfork`, and `clone` (flag-checked to allow `CLONE_THREAD`), and forces `clone3` to ENOSYS, when `blockFork` is set. `allowExec` is enforced with a Landlock ruleset that covers only execution (kernel 5.13 or later; otherwise the engine warns, and a strict run fails). Programs that `blockExec` names are mounted onto themselves with `noexec` in the mount namespace, which also stops the dynamic loader from starting them, and seccomp and Landlock keep the command from changing mounts. Reduced isolation has no mount namespace: the engine warns, and only the command itself is checked. `blockExec: ["*"]` is a seccomp rule.
 
 **Exec-control limitation (important):** Stateless seccomp cannot allow the
 target's own initial `exec` while blocking every descendant — the launcher and
@@ -371,6 +377,18 @@ on this asymmetry, combine `blockExec: ['*']` with `blockFork`.
 
 **Residual risk:**
 
+- `allowExec` allows a program in a writable path that it names, whatever an earlier
+  run wrote there. The `#!` line of such a program and links in writable paths do
+  not allow anything outside the writable paths, except `/usr/bin/env` and the
+  system's dynamic loader.
+- `allowExec` limits which program files the kernel starts, not what an allowed
+  program does. An allowed interpreter runs any script it can read, and native
+  code in an allowed program can run code from memory. On Linux the dynamic
+  loader of an allowed program is allowed too, and it can load any program the
+  command can read (`/lib64/ld-linux-x86-64.so.2 /usr/bin/id`), because Landlock
+  does not check files that are mapped rather than executed.
+- `blockExec` with names is a deny list of paths. A copy of the program, or a
+  hard link to it under another name, still runs on Linux and macOS.
 - Wildcard blocking (`blockExec: ['*']`) without `blockFork` leaves the `execveat`
   syscall reachable by descendants, as described above.
 - The `traceExec` flag on Linux uses seccomp `SIGSYS` trapping on `execve`. This adds overhead to every child process spawn.
@@ -457,7 +475,8 @@ privileged caches.
 
 - **Linux with strace:** Traces openat, open, readlink, connect, sendto, recvfrom, stat variants, and access. Parses the output to extract file paths and network connections.
 - **Linux without strace:** Takes pre/post filesystem snapshots and scans /proc/net/tcp for network connections.
-- **macOS:** Uses Seatbelt trace rules to log file reads, file writes, network outbound, and process exec to a trace file.
+- **macOS:** Uses Seatbelt trace rules to log file reads, file writes, network outbound, and process exec to a trace file. macOS 15 writes no such trace, so the policy names no files.
+- **With `proxyEgress` (Linux and macOS):** The run goes through the recording egress proxy. It refuses loopback, link-local (cloud metadata) and multicast destinations, but the command is not confined to it and can connect directly.
 - **Windows:** Runs contained with MXC denial capture and a recording egress proxy. The proxy refuses loopback, link-local (cloud metadata) and multicast destinations. The learned policy drops paths spelled through aliases (UNC, 8.3 names, trailing dots, streams), drive roots, the profile and its AppData roots, Program Files, ProgramData, `%SystemRoot%`, the engine's own directories, and write access to persistence locations. One-off consent such as `windowsAllowDaclMutation` is never copied into the learned policy.
 
 **Residual risk:** Review learned policies before enforcing them; they record what the command attempted, not what it needs. The strace-based learner may miss indirect file accesses (e.g., files accessed through memory-mapped I/O). The basic learner only captures network connections active at the moment of the /proc/net/tcp scan, missing transient connections.
@@ -511,7 +530,7 @@ By default, the sandboxed process is prevented from listening on any network por
 
 **Impact:** Writable submounts leak through apparently read-only bind mounts. For example, bind-mounting `/usr` as read-only but `/usr/local` (a separate mount) remaining writable.
 
-**How isolation works:** When `submountEnforce` is enabled (**opt-in; off by default**), after each read-only bind mount the engine parses `/proc/self/mountinfo` to discover all submounts under the target, then individually remounts each with `MS_REMOUNT | MS_BIND | MS_RDONLY`. This closes the `MS_REC` propagation loophole regardless of kernel version or host configuration. Mountinfo fields are octal-unescaped (e.g. `\040` → space) before comparison so submounts whose paths contain whitespace are matched correctly.
+**How isolation works:** When `submountEnforce` is enabled (**opt-in; off by default**), the engine parses `/proc/self/mountinfo` once all read-only bind mounts are in place to discover the submounts under them in the new root, before it adds the write paths, and then individually remounts each with `MS_REMOUNT | MS_BIND | MS_RDONLY`. This closes the `MS_REC` propagation loophole regardless of kernel version or host configuration. Mountinfo fields are octal-unescaped (e.g. `\040` → space) before comparison so submounts whose paths contain whitespace are matched correctly.
 
 **Residual risk:** With `submountEnforce` off (the default), writable submounts under a read-only bind mount remain writable. When enabled, a race remains between the initial mount and the submount scan in which a process could rapidly create new submounts.
 
@@ -553,7 +572,7 @@ By default, the sandboxed process is prevented from listening on any network por
 
 **How isolation works:** When `bindUseFd` is enabled (**opt-in; off by default**), the source path is opened via `O_PATH` before mounting, mounted through `/proc/self/fd/N`, and then `fstat(fd)` is compared against `lstat(target)` to detect swaps. If the inode or device number differ, the mount is rolled back with `MNT_DETACH` and an error is returned.
 
-**Residual risk:** With `bindUseFd` enabled the race window is reduced to the interval between `fstat` and `mount` (microseconds). With the default (`bindUseFd` off), the plain `mount(source, target)` path is used and the full symlink-swap race window is present — enable `bindUseFd` for workloads where the bind-mount sources are attacker-influenced.
+**Residual risk:** With `bindUseFd` enabled the race window is reduced to the interval between `fstat` and `mount` (microseconds). With the default (`bindUseFd` off), the plain `mount(source, target)` path is used and the full symlink-swap race window is present — enable `bindUseFd` for workloads where the bind-mount sources are attacker-influenced. Neither setting covers the time between the check of the links in a path (section 3.2) and the moment the path is opened for the mount or, in reduced isolation, for the Landlock rule. A run that is still active and can write to a directory in that path can replace the directory with a link in between.
 
 ### 3.17 Pre-Sandbox Helper Resolution (Linux)
 
@@ -651,6 +670,22 @@ From the first ClientHello the proxy also records what the client offered: the `
 - The run registry only sees runs of the same user that registered. A workload in another sandbox technology, or under another user, is not compared. On Linux and Windows, a policy that grants the user's cache directory lets the workload forge or delete records; the engine bounds and validates what it reads, so this skews findings but cannot hang or crash the engine.
 - In reduced isolation there is no PID namespace, so a process can outlive the run. Once the engine stops serving the watch, that process gets `ENOSYS` from the watched network calls.
 - Linux sandboxes share the host kernel. Kernel and VM escapes like those in the report are outside what a process sandbox can contain; run adversarial agents inside a microVM, with safer-exec as the inner layer.
+
+### 3.22 Orphaned Sandboxes
+
+**Threat:** The caller or the engine ends and the sandboxed command keeps running, or keeps the caller waiting past its timeout.
+
+**Impact:** Processes consume resources and keep their access to the granted paths and the network after nobody is watching them.
+
+**How isolation works:** With `dieWithParent`, the Node wrapper ends active runs when Node.js exits. The Linux, macOS and OpenBSD engines stop the sandbox when their parent dies and on SIGTERM, SIGINT and SIGHUP. On Linux, a supervisor holding a pipe to the engine kills the command when the engine dies without doing so. At a timeout the wrapper kills the engine's process group and closes the output pipes a second later.
+
+**Residual risk:**
+
+- In reduced isolation there is no PID namespace. The supervisor finds descendants through `/proc`; before Linux 6.12, which lets Landlock restrict signals, a workload can kill the supervisor, which runs as the same user, and leave the command's own processes behind. Without `dieWithParent`, processes the command started survive a timeout.
+- A SIGKILL of the engine skips its cleanup: a cgroup or temporary directory can be left behind.
+- On macOS and OpenBSD nothing stops the command when the engine itself is killed with SIGKILL.
+- The OpenBSD engine finds a command's processes through the process table. A process that started a process group of its own and whose parent has exited is not found and keeps running, within the restrictions of unveil and pledge. A workload can also kill the engine, which runs as the same user.
+- On macOS and OpenBSD the engine polls for the death of its parent, so the command can still act for a fraction of a second after its caller is gone.
 
 ## 4. Platform-Aware Policies
 

@@ -52,7 +52,7 @@
  */
 
 import { fileURLToPath } from 'node:url';
-import { dirname, resolve, join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { EventEmitter } from 'node:events';
@@ -306,7 +306,7 @@ export class SaferExec extends EventEmitter {
     this._maxWriteBps = options.maxWriteBps || 0;
 
     /** @type {number} */
-    this._timeoutMs = options.timeoutMs || 60000;
+    this._timeoutMs = options.timeoutMs ?? 60000;
 
     /** @type {string} */
     this._workingDir = options.workingDir || process.cwd();
@@ -1219,10 +1219,12 @@ export class SaferExec extends EventEmitter {
   /**
    * Set a hard kill timeout for the sandboxed process.
    *
-   * After the specified number of milliseconds, the sandboxed process
-   * and all its descendants are forcefully terminated. This is enforced
-   * by the JS wrapper layer (AbortController) and also passed to the Go
-   * engine as RLIMIT_CPU on macOS.
+   * Shortly after the specified number of milliseconds the engine and its
+   * process group are killed, and with them the sandboxed command. Processes
+   * that left the group end too in full isolation on Linux, and in reduced
+   * isolation with dieWithParent. Elsewhere they can stay behind; the run
+   * then ends without their remaining output. The value is also passed to the
+   * Go engine as RLIMIT_CPU on macOS.
    *
    * @param {number} ms - Timeout in milliseconds (0 = no timeout)
    * @returns {SaferExec} This instance for chaining
@@ -1359,20 +1361,22 @@ export class SaferExec extends EventEmitter {
   /**
    * Restrict which executables the sandboxed process can run.
    *
-   * When allowExec is set, the command can only exec the specified
-   * binary names. This prevents npm from spawning unexpected tools.
-   * Block list takes precedence: an executable in both allow and block
-   * lists is blocked.
+   * When allowExec is set, only the command itself, the listed programs and
+   * the interpreters on their #! lines can start. This prevents npm from
+   * spawning unexpected tools. Block list takes precedence: an executable in
+   * both allow and block lists is blocked.
    *
-   * On macOS this becomes (allow process-exec (file ...)) Seatbelt rules.
-   * On Linux this is enforced via seccomp-bpf execve tracing.
+   * On macOS this becomes Seatbelt process-exec rules. On Linux it is
+   * enforced with Landlock (kernel 5.13 or later). Where it cannot be
+   * enforced (older kernels, OpenBSD, and Windows without blockFork) the
+   * engine warns, and a strict run fails.
    *
-   * @param {...string} cmds - Executable names to allow (e.g. "node", "npx")
+   * @param {...string} cmds - Names, paths or directories to allow (e.g. "node", "npx")
    * @returns {SaferExec} This instance for chaining
    *
    * @example
    * new SaferExec()
-   *   .allowExec('node', 'npx', 'corepack')
+   *   .allowExec('node', 'npx', 'sh')
    *   .run('npm', ['install']);
    */
   allowExec(...cmds) {
@@ -1388,7 +1392,9 @@ export class SaferExec extends EventEmitter {
    * Block specific executables from running.
    *
    * Takes precedence over allowExec. An executable in the block list
-   * cannot run even if it is in the allow list.
+   * cannot run even if it is in the allow list. On Linux this needs user
+   * namespaces; without them only the command itself is checked, and the
+   * engine warns.
    *
    * @param {...string} cmds - Executable names to block (e.g. "sh", "bash")
    * @returns {SaferExec} This instance for chaining
@@ -1532,7 +1538,7 @@ export class SaferExec extends EventEmitter {
   /**
    * Validate the generated Seatbelt profile syntax without executing the command.
    *
-   * Uses sandbox-exec -n to syntax-check the generated profile. Returns
+   * Uses sandbox-exec to syntax-check the generated profile. Returns
    * a validation result with any errors detected. Available on macOS only.
    *
    * @returns {SaferExec} This instance for chaining
@@ -1777,9 +1783,13 @@ export class SaferExec extends EventEmitter {
   }
 
   /**
-   * Kill the sandboxed process with SIGKILL when its parent process dies.
-   * Uses PR_SET_PDEATHSIG to prevent orphaned sandbox processes.
-   * Linux-only. Enabled by default.
+   * End the sandbox with the process that started it. Enabled by default.
+   *
+   * A run that is still active when Node.js exits is ended, on every POSIX
+   * platform. The library installs no signal handlers: a signal that ends
+   * Node.js without an 'exit' event does not reach that step. On Linux the
+   * engine also stops the sandbox when it or its parent dies, however that
+   * happens; on macOS when its parent dies.
    *
    * @param {boolean} [enable=true] - Pass false to disable
    * @returns {SaferExec} This instance for chaining
@@ -2306,6 +2316,22 @@ export class SaferExec extends EventEmitter {
       }
     }
 
+    // The OpenBSD engine grants the libraries and the few files of /etc itself,
+    // but no programs.
+    if (process.platform === 'openbsd') {
+      const essentialOpenbsdPaths = [
+        '/bin', '/sbin', '/usr/bin', '/usr/sbin', '/usr/local/bin',
+        // Programs, modules and data that installed packages load.
+        '/usr/libdata', '/usr/local/libdata', '/usr/local/libexec', '/usr/local/share',
+        '/dev/null', '/dev/zero', '/dev/random', '/dev/urandom'
+      ];
+      for (const p of essentialOpenbsdPaths) {
+        if (!effectiveReadPaths.includes(p)) {
+          effectiveReadPaths.push(p);
+        }
+      }
+    }
+
     // Always ensure the Node.js runtime directories (raw and resolved realpath) are readable
     // to allow executing Node.js under the sandbox.
     try {
@@ -2330,9 +2356,11 @@ export class SaferExec extends EventEmitter {
       }
     } catch {}
 
-    // Filter non-existent paths to prevent Go bind mount warnings/errors
-    effectiveReadPaths = effectiveReadPaths.filter(p => p && existsSync(p));
-    let effectiveWritePaths = [...this._writePaths].filter(p => p && existsSync(p));
+    // Leave out paths that do not exist, which the engine would warn about,
+    // and make the others absolute, as rules and mounts need them.
+    const existing = (paths) => paths.filter(p => p && existsSync(p)).map(p => isAbsolute(p) ? p : resolve(p));
+    effectiveReadPaths = existing(effectiveReadPaths);
+    let effectiveWritePaths = existing(this._writePaths);
 
     if (!this._allowHidden) {
       // Windows paths use either separator.
@@ -2384,7 +2412,7 @@ export class SaferExec extends EventEmitter {
    * @returns {Promise<ExecResult>} The execution result
    * @returns {string} returns.stdout - Captured stdout
    * @returns {string} returns.stderr - Captured stderr
-   * @returns {number} returns.exitCode - Process exit code
+   * @returns {number} returns.exitCode - Process exit code, or 128 plus the signal number when a signal ended the command (137 for the SIGKILL at the memory limit)
    * @returns {Array<Object>} [returns.auditLog] - Audit log entries (when enableAudit is true)
    * @returns {Object} [returns.fsDiff] - Filesystem mutation report (when enableDiff is true)
    * @returns {Object} [returns.learnedPolicy] - Auto-generated policy (when enableLearn is true)
@@ -2655,7 +2683,7 @@ export class SaferExec extends EventEmitter {
    * @returns {Promise<ExecResult>} The execution result
    * @returns {string} returns.stdout - Captured stdout
    * @returns {string} returns.stderr - Captured stderr
-   * @returns {number} returns.exitCode - Process exit code
+   * @returns {number} returns.exitCode - Process exit code, or 128 plus the signal number when a signal ended the command (137 for the SIGKILL at the memory limit)
    * @returns {Array<Object>} [returns.auditLog] - Audit log entries (when enableAudit is true)
    * @returns {Object} [returns.fsDiff] - Filesystem mutation report (when enableDiff is true)
    * @returns {Object} [returns.learnedPolicy] - Auto-generated policy (when enableLearn is true)
@@ -2676,7 +2704,8 @@ export class SaferExec extends EventEmitter {
     // Run the Go binary with a slightly longer timeout to let it finish cleanly
     const options = {
       binaryPath,
-      timeout: effectiveTimeout + 2000,
+      // A timeout of 0 means none.
+      timeout: effectiveTimeout && effectiveTimeout + 2000,
       enableAudit: this._enableAudit || this._traceLibraries || this._traceHTTPURLs || this._traceCrypto,
       suppressLibLoadStderr: this._suppressLibLoadStderr,
       onAudit: (entry) => this.emit('audit', entry),
@@ -2717,7 +2746,8 @@ export class SaferExec extends EventEmitter {
 
     const options = {
       binaryPath,
-      timeout: effectiveTimeout + 2000,
+      // A timeout of 0 means none.
+      timeout: effectiveTimeout && effectiveTimeout + 2000,
       enableAudit: this._enableAudit || this._traceLibraries || this._traceHTTPURLs || this._traceCrypto,
       stdout: pipeOptions.stdout !== undefined ? pipeOptions.stdout : process.stdout,
       stderr: pipeOptions.stderr !== undefined ? pipeOptions.stderr : process.stderr,
