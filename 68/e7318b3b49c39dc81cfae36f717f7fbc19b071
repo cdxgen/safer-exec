@@ -1,0 +1,21 @@
+go/cmd/safer-exec/detect_linux_test.go
+  s_9788a004718a02::t_e23664bd74c407 75
+go/internal/httptrace/write_linux_test.go
+  s_9788a004718a02::t_92f05e94e8984c 84-88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "68e7318b3b49c39dc81cfae36f717f7fbc19b071",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
