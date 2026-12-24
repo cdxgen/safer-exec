@@ -1,0 +1,23 @@
+docs/platform-macos.md
+  s_9788a004718a02::t_314de7f270e19b 38
+THREAT-MODEL.md
+  s_9788a004718a02::t_314de7f270e19b 167
+AGENTS.md
+  s_9788a004718a02::t_314de7f270e19b 467-469,473
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ce8c225d4484f984278a81c129155880b61a916b",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
