@@ -1,0 +1,21 @@
+docs/platform-openbsd.md
+  s_9788a004718a02::t_290161aec924b2 15
+go/cmd/safer-exec/engine_openbsd.go
+  s_9788a004718a02::t_290161aec924b2 20,28,36,38-39,169-170,174-184
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ab69ba94052861e6f451faf41f92f3026dbc1935",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
