@@ -838,7 +838,7 @@ With `dieWithParent`, the default in the library and the CLI, a run also ends wi
 
 On Linux the engine does not depend on the wrapper for this. It asks the kernel for SIGTERM when its parent dies, and on SIGTERM, SIGINT or SIGHUP it stops the sandbox, does its usual cleanup and exits with 128 plus the signal number (a signal that the caller ignores, as under `nohup`, stays ignored). When the engine is killed with SIGKILL, the supervisor of the command kills it. Learning mode and dry runs are stopped in the same way.
 
-On macOS the engine enforces the timeout itself, and exits with 124 after it has killed the command and the processes it started. With `dieWithParent` it does the same on SIGTERM, SIGINT and SIGHUP and within half a second of the death of its parent, and exits with 128 plus the signal number. Nothing stops the command there when the engine itself is killed with SIGKILL.
+On macOS the engine enforces the timeout itself, and exits with 124 after it has killed the command and the processes it started. With `dieWithParent` it does the same on SIGTERM, SIGINT and SIGHUP and within half a second of the death of its parent, and exits with 128 plus the signal number. When the command ends by itself, `dieWithParent` also stops the processes that it left in the background, as the PID namespace does in full isolation on Linux. A process that started a session of its own and whose parent has exited is not found. Nothing stops the command there when the engine itself is killed with SIGKILL.
 
 The OpenBSD engine does as the macOS engine does, and also stops on SIGQUIT. It has no way to follow a process that started a process group of its own and lost its parent (see [docs/platform-openbsd.md](docs/platform-openbsd.md#timeout-and-lifetime)).
 

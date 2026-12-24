@@ -687,6 +687,7 @@ From the first ClientHello the proxy also records what the client offered: the `
 
 - In reduced isolation there is no PID namespace. The supervisor finds descendants through `/proc`; before Linux 6.12, which lets Landlock restrict signals, a workload can kill the supervisor, which runs as the same user, and leave the command's own processes behind. Without `dieWithParent`, processes the command started survive a timeout.
 - A SIGKILL of the engine skips its cleanup: a cgroup or temporary directory can be left behind.
+- On macOS a process that started a session of its own and whose parent has exited is not found when the command ends or is stopped, and keeps running within the restrictions of the profile.
 - On macOS and OpenBSD nothing stops the command when the engine itself is killed with SIGKILL.
 - The OpenBSD engine finds a command's processes through the process table. A process that started a process group of its own and whose parent has exited is not found and keeps running, within the restrictions of unveil and pledge. A workload can also kill the engine, which runs as the same user.
 - On macOS and OpenBSD the engine polls for the death of its parent, so the command can still act for a fraction of a second after its caller is gone.

@@ -332,6 +332,29 @@ func TestRun_ParentDies(t *testing.T) {
 	checkNoTempFiles(t, tmp)
 }
 
+// A command that ends by itself leaves nothing running with dieWithParent.
+func TestRun_BackgroundProcessEndsWithTheCommand(t *testing.T) {
+	for _, die := range []bool{true, false} {
+		_, work := scratch(t)
+		file := filepath.Join(work, "pids")
+		p := startEngine(t, config.ExecConfig{
+			Cmd:           "/bin/sh",
+			Args:          []string{"-c", `/bin/sleep 60 >/dev/null 2>&1 & echo $! > "$0"`, file},
+			WritePaths:    []string{work},
+			DieWithParent: die,
+		}, true)
+		if code := p.wait(t); code != 0 {
+			t.Fatalf("exit code %d: %s", code, p.errOut.String())
+		}
+		pids := recordedPIDs(t, file, 1)
+		if die {
+			checkGone(t, pids)
+		} else if !processRuns(pids[0]) {
+			t.Error("the process was stopped although dieWithParent is off")
+		}
+	}
+}
+
 func TestRun_SignalWithoutDieWithParent(t *testing.T) {
 	tmp, work := scratch(t)
 	p := startEngine(t, sleepers(work), true)

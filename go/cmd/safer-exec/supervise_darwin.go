@@ -105,9 +105,11 @@ func (e commandEnd) err() error {
 }
 
 // supervise runs cmd until it ends, cfg's timeout passes or the engine is asked
-// to end. The timeout stops the command and everything it started. A signal to
-// the engine and the death of its parent do the same with dieWithParent; without it the command is left
-// running, as on Linux. The error is set when the command could not be started.
+// to end. The timeout stops the command and everything it started. With
+// dieWithParent a signal to the engine and the death of its parent do the same,
+// and the processes that the command leaves behind are stopped when it ends by
+// itself. Without it they are left running, as on Linux. The error is set when
+// the command could not be started.
 func (w signalWatch) supervise(cmd *exec.Cmd, cfg config.ExecConfig) (commandEnd, error) {
 	if s := w.received(0); s != 0 {
 		return commandEnd{signal: s}, nil
@@ -141,7 +143,9 @@ func (w signalWatch) supervise(cmd *exec.Cmd, cfg config.ExecConfig) (commandEnd
 			wait = 100 * time.Millisecond
 		}
 		end.signal = w.received(wait)
-		if end.signal != 0 && cfg.DieWithParent {
+		// What the command left behind ends with it, as with the PID namespace
+		// on Linux.
+		if cfg.DieWithParent {
 			killProcessTree(end.pid)
 		}
 	case s := <-w:
