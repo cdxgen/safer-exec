@@ -3261,15 +3261,6 @@ func warnLandlockLayers() {
 	}
 }
 
-// applyLandlockFilesystem applies Landlock filesystem access rules as a
-// defense-in-depth layer within the mount namespace. It restricts file
-// read, write, execute, and truncate operations to the declared read and
-// write paths. This catches symlink escapes and missed bind-mount paths.
-//
-// In full isolation the mounts restrict the command already, and the rules are
-// left out before ABI 3: older versions refuse every rename between directories
-// or cannot restrict truncation. In reduced isolation nothing else protects the
-// files, so there every version is used, and the error says what stays open.
 // ownProc is set in the inner process once /proc is a mount of the sandbox's
 // own that holds nothing but the processes of its PID namespace.
 var ownProc bool
@@ -3291,6 +3282,15 @@ func grantProc(rulesetFd int) {
 	_ = addLandlockPathBeneath(rulesetFd, access, path)
 }
 
+// applyLandlockFilesystem applies Landlock filesystem access rules as a
+// defense-in-depth layer within the mount namespace. It restricts file
+// read, write, execute, and truncate operations to the declared read and
+// write paths. This catches symlink escapes and missed bind-mount paths.
+//
+// In full isolation the mounts restrict the command already, and the rules are
+// left out before ABI 3: older versions refuse every rename between directories
+// or cannot restrict truncation. In reduced isolation nothing else protects the
+// files, so there every version is used, and the error says what stays open.
 func applyLandlockFilesystem(cfg config.ExecConfig) error {
 	// Prevent unit tests from accidentally poisoning the Go test runner.
 	if os.Getenv("SAFER_EXEC_CONFIG_PATH") == "" && os.Getenv("SAFER_EXEC_CONFIG") == "" && strings.HasSuffix(os.Args[0], ".test") {
