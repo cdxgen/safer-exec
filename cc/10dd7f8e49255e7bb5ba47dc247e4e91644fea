@@ -1,0 +1,25 @@
+docs/platform-macos.md
+  s_9788a004718a02::t_7c03046aa47bfa 64
+go/cmd/safer-exec/engine_darwin.go
+  s_9788a004718a02::t_fe8365be8644d0 326-328,357,368-375
+go/cmd/safer-exec/engine_darwin_test.go
+  s_9788a004718a02::t_018f572d0d25ba 918-929
+npm/src/index.js
+  s_9788a004718a02::t_f27b3466328274 1539
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cc10dd7f8e49255e7bb5ba47dc247e4e91644fea",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
