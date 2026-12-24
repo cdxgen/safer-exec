@@ -1,0 +1,27 @@
+README.md
+  s_99149a04ea4a5d::t_71377db86b7ea9 660
+THREAT-MODEL.md
+  s_99149a04ea4a5d::t_4bd566582c245b 304-305
+docs/platform-macos.md
+  s_99149a04ea4a5d::t_d1ca44730a0c94 38-40
+go/cmd/safer-exec/engine_darwin.go
+  s_99149a04ea4a5d::t_e64ff0622522f9 898,1245-1256,1266,1391-1397
+go/cmd/safer-exec/procinfo_darwin_test.go
+  s_99149a04ea4a5d::t_b0ab7d52bc9fd6 1-95
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e9a19d3a6be0ea9025b5642ee1154fd7621e1206",
+  "prompts": {},
+  "sessions": {
+    "s_99149a04ea4a5d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bfd92bf7-6870-4f5d-9af3-4a95fa8b58c7",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
