@@ -217,6 +217,16 @@ jobs:
         if: contains(matrix.os, 'ubuntu-24.04')
         run: sudo node npm/src/cli.js bootstrap-apparmor
 
+      # The limit tests skip themselves without a cgroup for the limits. A user
+      # manager, which the runner's account has only with lingering enabled,
+      # provides one. The variable makes the tests fail instead of skipping.
+      - name: Start a systemd user manager for the cgroup limit tests (Linux)
+        if: contains(matrix.os, 'ubuntu')
+        run: |
+          sudo loginctl enable-linger "$USER"
+          timeout 30 sh -c 'until [ -S "/run/user/$(id -u)/bus" ]; do sleep 0.2; done'
+          echo "SAFER_EXEC_TEST_LIMITS=1" >> "$GITHUB_ENV"
+
       - name: Run Go tests
         run: |
           cd go
@@ -279,6 +289,16 @@ jobs:
       - name: Load AppArmor profile for user namespaces (Linux)
         if: contains(matrix.os, 'ubuntu-24.04')
         run: sudo node npm/src/cli.js bootstrap-apparmor
+
+      # The limit tests skip themselves without a cgroup for the limits. A user
+      # manager, which the runner's account has only with lingering enabled,
+      # provides one. The variable makes the tests fail instead of skipping.
+      - name: Start a systemd user manager for the cgroup limit tests (Linux)
+        if: contains(matrix.os, 'ubuntu')
+        run: |
+          sudo loginctl enable-linger "$USER"
+          timeout 30 sh -c 'until [ -S "/run/user/$(id -u)/bus" ]; do sleep 0.2; done'
+          echo "SAFER_EXEC_TEST_LIMITS=1" >> "$GITHUB_ENV"
 
       - name: Set up Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0

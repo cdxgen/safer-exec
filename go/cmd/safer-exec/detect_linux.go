@@ -48,6 +48,8 @@ var (
 func adoptDetectionEnv() {
 	cgroupName = os.Getenv(envCgroupName)
 	cgroupMonitor = os.Getenv(envCgroupMonitor) == "1"
+	cgroupParent = os.Getenv(envCgroupParent)
+	os.Unsetenv(envCgroupParent)
 	os.Unsetenv(envCgroupName)
 	os.Unsetenv(envCgroupMonitor)
 	if fd, err := strconv.Atoi(os.Getenv(envNotifyFd)); err == nil && fd >= 3 {
@@ -120,9 +122,9 @@ type cgroupWatch struct {
 // inner process has started.
 func prepareCgroupWatch(cfg config.ExecConfig, env []string) (*cgroupWatch, []string) {
 	name := newCgroupName()
-	env = append(env, envCgroupName+"="+name)
+	env = append(env, envCgroupName+"="+name, envCgroupParent+"="+cgroupParent)
 	w := &cgroupWatch{name: name}
-	if parent := ownCgroupDir(); parent != "" {
+	if parent := sandboxCgroupParent(); parent != "" {
 		w.dir = filepath.Join(parent, name)
 	}
 	if cfg.EnableAudit {
@@ -140,10 +142,10 @@ func (w *cgroupWatch) start(cfg config.ExecConfig) {
 	})
 }
 
-// finish stops sampling, removes the cgroup if the inner process left it
+// finish stops sampling, reports the limits the run hit, removes the cgroup if the inner process left it
 // behind (it execs the target, so its own cleanup never runs) and returns
 // any timing-channel findings.
-func (w *cgroupWatch) finish() []config.AuditEntry {
+func (w *cgroupWatch) finish(cfg config.ExecConfig) []config.AuditEntry {
 	if w == nil {
 		return nil
 	}
@@ -155,6 +157,7 @@ func (w *cgroupWatch) finish() []config.AuditEntry {
 	for _, ctrl := range []string{"memory", "cpu", "pids", "blkio"} {
 		dirs = append(dirs, filepath.Join("/sys/fs/cgroup", ctrl, w.name))
 	}
+	reportLimitEvents(cfg, dirs)
 	for _, d := range dirs {
 		// A process that outlived the run (reduced isolation has no PID
 		// namespace) keeps the cgroup busy; give it a moment, then leave it.
@@ -716,7 +719,7 @@ func startDetections(cfg config.ExecConfig, cmd *exec.Cmd, cg *cgroupWatch, egre
 	cg.start(cfg)
 	return func() {
 		emitDetections(egress.finish())
-		emitDetections(cg.finish())
+		emitDetections(cg.finish(cfg))
 	}
 }
 

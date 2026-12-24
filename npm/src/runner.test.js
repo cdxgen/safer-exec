@@ -7,7 +7,7 @@
 import { describe, it } from 'node:test';
 import strict from 'node:assert/strict';
 import { dirname } from 'node:path';
-import { resolveBinaryPath, run, runPipe, readStructuredFile, createReportParser, engineSpawnOptions, messageText, REPORT_FD } from './runner.js';
+import { resolveBinaryPath, run, runPipe, readStructuredFile, createReportParser, engineExitCode, engineSpawnOptions, messageText, REPORT_FD } from './runner.js';
 
 const baseReadPaths = process.platform === 'darwin'
   ? ['/bin', '/usr', '/System', '/dev', '/private', dirname(process.execPath)]
@@ -43,6 +43,26 @@ describe('run', () => {
   it('should return non-zero exit code for failing command', async () => {
     const result = await run(createConfig({ cmd: 'sh', args: ['-c', 'exit 42'] }));
     strict.equal(result.exitCode, 42);
+  });
+
+  // 132, 137 and 153 are SIGILL, SIGKILL and SIGXFSZ.
+  for (const [signal, code] of [['ILL', 132], ['KILL', 137], ['XFSZ', 153], ['TERM', 143]]) {
+    it(`should report a command killed by SIG${signal} as ${code}`, async () => {
+      // The command is PID 1 of its namespace on Linux, so it kills a child.
+      const args = ['-c', `sh -c 'kill -${signal} $$'; exit $?`];
+      const result = await run(createConfig({ cmd: 'sh', args }));
+      strict.equal(result.exitCode, code, `STDERR: ${result.stderr}`);
+      strict.equal(result.timedOut, false);
+      const piped = await runPipe(createConfig({ cmd: 'sh', args }), { stdout: null, stderr: null });
+      strict.equal(piped.exitCode, code);
+    });
+  }
+
+  it('should report an engine that was killed itself as a failure', () => {
+    strict.equal(engineExitCode(0, null, false), 0);
+    strict.equal(engineExitCode(137, null, false), 137);
+    strict.equal(engineExitCode(null, 'SIGKILL', false), 137);
+    strict.equal(engineExitCode(null, 'SIGKILL', true), 1);
   });
 
   it('should pass environment variables', async () => {

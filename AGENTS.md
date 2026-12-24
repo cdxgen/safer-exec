@@ -23,7 +23,7 @@ The Go engine binary is named **`safer-exec-rt`** (runtime). The name `safer-exe
 
 **Windows**: Probes the host (`wxc-exec --probe`) → starts the egress proxy if needed → translates the config into an MXC 1.0.0 request (`internal/mxc`) → starts an ETW session for `traceLibraries` (`internal/dlltrace`) → starts `wxc-exec.exe` suspended inside a job object carrying the resource limits (`internal/winjob`) → resumes it → filters MXC's stderr protocol → emits audit/learn/dry-run/diff, `lib-load` and crypto output (DLLs from ETW, TLS parameters from the proxy)
 
-**Linux**: Forks self with `--init` → unshares namespaces → sets MS_SLAVE on root → mounts tmpfs → creates cgroup v2 → bind-mounts paths (fd-based with TOCTTOU check) → enforces submount read-only flags → double pivot_root → sets up /proc (hidepid=2 + dangerous entry hardening) → sets up minimal /dev → applies Landlock network rules → applies Landlock filesystem rules → applies seccomp-bpf (base + stackable filters) → acquires file locks → seals the report channel and audit pipe in the reaper → forks PID 1 reaper → child closes leaked fds → child sets PR_SET_PDEATHSIG / setsid → child execves target
+**Linux**: Moves to a delegated systemd scope if a limit needs one (`cgroup_linux.go`) → runs itself through `unshare` with `--spawn-init`, which starts `--init` as PID 1 of a new PID namespace and passes on its exit code (`pidns_linux.go`) → sets MS_SLAVE on root → mounts tmpfs → creates cgroup v2 → bind-mounts paths (fd-based with TOCTTOU check) → enforces submount read-only flags → double pivot_root → sets up /proc (hidepid=2 + dangerous entry hardening) → sets up minimal /dev → applies Landlock network rules → applies Landlock filesystem rules → applies seccomp-bpf (base + stackable filters) → acquires file locks → seals the report channel and audit pipe in the reaper → forks PID 1 reaper → child closes leaked fds → child sets PR_SET_PDEATHSIG / setsid → child execves target
 
 ---
 
@@ -45,6 +45,8 @@ go/                           — Go engine (platform-specific sandboxing)
     links.go                  — Links in path grants, shared by macOS and Linux (linkFollower)
     engine_darwin.go          — macOS: Seatbelt + RLIMIT engine
     engine_linux.go           — Linux: namespaces + seccomp + Landlock (net + fs) + cgroup
+    cgroup_linux.go           (Linux) delegated systemd scope for resource limits, report of limits that were hit
+    pidns_linux.go            (Linux) --spawn-init, the parent of the inner process (PID namespace, exit code)
     engine_openbsd.go         — OpenBSD: unveil(2) + pledge(2) engine
     engine_windows.go         — Windows: MXC ProcessContainer (wxc-exec.exe) + job objects
     allowexec_unix.go         — allowExec: names, paths and #! interpreters to program files (Linux, macOS);
@@ -378,6 +380,7 @@ If nothing is found, `run()` fails with an error naming the missing package.
 - Integration and security tests live in `tests/`
 - Go tests live alongside engine files (`engine_*_test.go`)
 - Tests should verify actual sandbox behavior, not just config serialization
+- Limit tests skip themselves where no cgroup with the controllers is available. `SAFER_EXEC_TEST_LIMITS=1` makes them fail instead; it needs a systemd user manager (`loginctl enable-linger`)
 - Exhaustion tests should use `.timeout()` to prevent hanging
 - **NEVER use `sudo` to run tests or execute command verification.** If a test requires special capabilities, configure appropriate setcap or file permissions instead of using superuser privileges.
 

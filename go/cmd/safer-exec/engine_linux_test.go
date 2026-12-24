@@ -76,6 +76,9 @@ func captureRun(t *testing.T, cfg config.ExecConfig) string {
 // where it was when the test ends.
 func joinCgroup(t *testing.T, cfg config.ExecConfig) (string, error) {
 	t.Helper()
+	if err := prepareLimits(cfg); err != nil {
+		return "", err
+	}
 	before, err := os.ReadFile("/proc/self/cgroup")
 	if err != nil {
 		t.Skip("no cgroups")
@@ -192,7 +195,7 @@ func TestSetupCgroupV2_PIDs(t *testing.T) {
 	if val == "" {
 		t.Skip("pids controller not enabled in cgroup subtree_control")
 	}
-	if val != "12" {
+	if val != "10" {
 		t.Errorf("got %s", data)
 	}
 }
@@ -667,8 +670,8 @@ func TestSetupCgroupV2_NoIO(t *testing.T) {
 		t.Skip("cgroup v2 not available")
 	}
 	defer cleanupCgroup(path)
-	if _, err := os.Stat(filepath.Join(path, "io.max")); err == nil {
-		t.Error("io.max should not exist when no IO limits are set")
+	if data, _ := os.ReadFile(filepath.Join(path, "io.max")); len(data) > 0 {
+		t.Errorf("io.max = %q without IO limits", data)
 	}
 }
 
