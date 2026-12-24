@@ -1,0 +1,19 @@
+go/internal/httptrace/httptrace_linux.go
+  s_9788a004718a02::t_a6975ab27b518f 187-195
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e3f3b8ec4cdf8058e5dabcbef57c085ef33ccf19",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
