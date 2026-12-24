@@ -42,7 +42,7 @@ import (
 )
 
 // version is the engine's release, reported by --version and in the CBOM.
-const version = "1.4.4"
+const version = "1.4.5"
 
 type ExitError struct {
 	Code int
