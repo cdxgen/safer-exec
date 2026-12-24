@@ -687,6 +687,20 @@ From the first ClientHello the proxy also records what the client offered: the `
 - A SIGKILL of the engine skips its cleanup: a cgroup or temporary directory can be left behind.
 - On macOS nothing stops the command when the engine itself is killed with SIGKILL. The OpenBSD engine does not watch its parent, so a Node.js process ended by a signal it does not handle leaves its runs active there.
 
+### 3.23 The sandbox's /proc (Linux)
+
+**Threat:** `/proc` shows the memory, environment, open files and directories of processes.
+
+**Impact:** A command that can read the entries of another process learns its secrets and can reach files through its `root`, `cwd` and `fd` links.
+
+**How isolation works:** In full isolation `/proc` is a new mount of the sandbox's PID namespace with `hidepid=2,subset=pid`, and Landlock lets the command read it. It holds the command, the processes it starts and, with `useReaper`, the engine's reaper as PID 1. The engine's other processes are outside the namespace. The reaper was started for this run: its environment holds the few host variables that every sandboxed command gets and the engine's internal variables, and its memory holds the config of the run. The command nevertheless cannot read any of it, because it runs in a Landlock domain below the reaper's, and the kernel refuses to open the memory, environment, maps, descriptors, root or working directory of a process outside the caller's domain. Without `useReaper` the command is PID 1 and there is no process of the engine in there.
+
+In reduced isolation `/proc` is the host's. The only grant is the command's own `/proc/self/maps`, which tells it the addresses in its own process. It is not a grant of `/proc/self`, which would add the connection tables of the whole network namespace (`/proc/<pid>/net`) and the host's mount table. Landlock cannot express "each process its own entry", so programs that the command starts get nothing.
+
+**Residual risk:** `--read-path=/proc` in reduced isolation shows the host's `/proc` as far as the user may read it; the domain rule still protects the memory and environment of processes outside the sandbox. A process of the sandbox can read the others of the same sandbox. Where the kernel has no Landlock, or cannot enforce the file rules, `/proc` is as readable as everything else.
+
+---
+
 ## 4. Platform-Aware Policies
 
 Policies are resolved at runtime based on the operating system. The following platform differences affect policy behavior:

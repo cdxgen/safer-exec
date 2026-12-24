@@ -1817,6 +1817,10 @@ func runWithReaper(cfg config.ExecConfig) int {
 	// ever sees it; nothing is reported once the reaper is waiting.
 	sealReport()
 	sealAuditFd()
+	// The command can read /proc, and so could read the memory and the
+	// environment of the reaper. A process in a Landlock domain cannot look into
+	// one that is outside it, so the command enters a domain of its own.
+	barrier := newReaperBarrier()
 
 	pid, _, errno := syscall.RawSyscall(syscall.SYS_CLONE, uintptr(syscall.SIGCHLD), 0, 0)
 	if errno != 0 {
@@ -1828,6 +1832,9 @@ func runWithReaper(cfg config.ExecConfig) int {
 	}
 
 	if pid == 0 {
+		if barrier >= 0 {
+			syscall.RawSyscall(sysLandlockRestrictSelf, uintptr(barrier), 0, 0)
+		}
 		closeChildFds()
 		if workingDir != "" {
 			syscall.Chdir(workingDir)
@@ -1862,6 +1869,40 @@ func runWithReaper(cfg config.ExecConfig) int {
 		}
 	}
 	return exitCode
+}
+
+// newReaperBarrier returns a Landlock ruleset that restricts nothing that the
+// sandbox does not, or -1 where the kernel has none. Entering it puts a process
+// into a domain below that of the others, which the kernel then keeps it from
+// inspecting.
+//
+// A domain refuses to move files between directories unless it allows that, so
+// the ruleset handles that right and grants it everywhere. Before Landlock ABI
+// 2 every domain refuses it, the sandbox's too, and the ruleset handles a right
+// that seccomp and the user namespace already withhold.
+func newReaperBarrier() int {
+	abi := landlockABI()
+	if abi < 1 {
+		return -1
+	}
+	handled := uint64(landlockAccessFSMakeBlock)
+	if abi >= 2 {
+		handled = landlockAccessFSRefer
+	}
+	attr := landlockRulesetAttr{HandledAccessFS: handled}
+	rid, _, errno := syscall.RawSyscall(sysLandlockCreateRuleset, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0)
+	if errno != 0 {
+		warnf("landlock: the command can inspect the reaper: %v", errno)
+		return -1
+	}
+	if abi >= 2 {
+		if err := addLandlockPathBeneath(int(rid), landlockAccessFSRefer, "/"); err != nil {
+			syscall.Close(int(rid))
+			warnf("landlock: the command can inspect the reaper: %v", err)
+			return -1
+		}
+	}
+	return int(rid)
 }
 
 // provisionAuditHelperDir prepares a writable location for the precompiled
@@ -2863,6 +2904,8 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 		if err = syscall.Mount("proc", "/proc", "proc", procFlags, ""); err != nil {
 			warnf("/proc is empty in the sandbox, because it could not be mounted: %v", err)
 		}
+	} else {
+		ownProc = true
 	}
 
 	// Make old root private to break mount propagation before unmounting.
@@ -3225,6 +3268,27 @@ func warnLandlockLayers() {
 // left out before ABI 3: older versions refuse every rename between directories
 // or cannot restrict truncation. In reduced isolation nothing else protects the
 // files, so there every version is used, and the error says what stays open.
+// ownProc is set in the inner process once /proc is a mount of the sandbox's
+// own that holds nothing but the processes of its PID namespace.
+var ownProc bool
+
+// grantProc lets the command read what runtimes need of /proc to start: a
+// program built with GraalVM native-image reads /proc/self/maps.
+//
+// With ownProc that is all of /proc, which holds only the processes of the
+// sandbox. Otherwise /proc is the host's, or one with the files of the whole
+// system, and only the command's own memory map is granted. Landlock rules name
+// inodes: the rule covers the map of the process that applies it, which becomes
+// the command, and not those of the processes the command starts.
+func grantProc(rulesetFd int) {
+	path, access := "/proc/self/maps", uint64(landlockAccessFSReadFile)
+	if ownProc {
+		path, access = "/proc", uint64(landlockAccessFSReadFile|landlockAccessFSReadDir)
+	}
+	// A kernel or container without the file leaves nothing to grant.
+	_ = addLandlockPathBeneath(rulesetFd, access, path)
+}
+
 func applyLandlockFilesystem(cfg config.ExecConfig) error {
 	// Prevent unit tests from accidentally poisoning the Go test runner.
 	if os.Getenv("SAFER_EXEC_CONFIG_PATH") == "" && os.Getenv("SAFER_EXEC_CONFIG") == "" && strings.HasSuffix(os.Args[0], ".test") {
@@ -3302,6 +3366,8 @@ func applyLandlockFilesystem(cfg config.ExecConfig) error {
 			grant(readOnlyFileAccess, path)
 		}
 	}
+
+	grantProc(int(rid))
 
 	// /dev/null is a universal write sink (2>/dev/null, shell redirects).
 	// Grant write access unconditionally without opening the whole /dev tree.

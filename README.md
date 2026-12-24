@@ -791,6 +791,8 @@ Full mode requires the ability to create unprivileged user namespaces (`unshare 
 safer-exec: warning: user namespaces unavailable — running with reduced isolation (seccomp + landlock only; no filesystem, PID, or network namespace isolation). Install the safer-exec AppArmor profile for full isolation.
 ```
 
+In full mode the command can read the sandbox's own `/proc`, which holds only the processes of the sandbox. In reduced mode `/proc` is the host's and only `/proc/self/maps` of the command is readable; a program that it starts and that needs `/proc`, such as a GraalVM native image, needs `--read-path=/proc`.
+
 In reduced mode, seccomp and Landlock are all that restricts the command. Fork blocking and the syscall restrictions stay the same. How much of the rest is enforced depends on the kernel, and the engine warns about what is not:
 
 - Landlock (Linux 5.13 or later, enabled at boot) limits file access to the configured paths. Without it the command can read and write every file that the user can. Before Linux 6.2 the command can still empty files that the user can write to.
