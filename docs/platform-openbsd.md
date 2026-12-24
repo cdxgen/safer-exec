@@ -4,7 +4,7 @@ The OpenBSD engine is the smallest of the four and uses the platform's native pr
 
 ## Filesystem with unveil
 
-unveal paths are declared before the lock, in this order: every configured read path gets `rx` (read and execute), every write path gets `rwcx`, a fixed set of system paths (`/usr/lib`, `/usr/libexec`, `/usr/share`, `/usr/local/lib`, `/etc`, `/tmp`) gets `rx` when it exists, and `/tmp` gets `rwcx` by default. The list is then locked with `unveil(nil, nil)`, after which no path can be added and nothing outside the list is visible. Because unveil is deny-by-construction once locked, an analyst should note two things: the implicit `/tmp` write grant is part of the baseline, so a strict no-temp-write run needs an explicit policy, and read paths get `x`, which is generous but keeps dynamically linked programs working.
+unveal paths are declared before the lock, in this order: every configured read path gets `rx` (read and execute), every write path gets `rwcx`, a fixed set of system paths (`/usr/lib`, `/usr/libexec`, `/usr/share`, `/usr/local/lib`, `/etc`, `/tmp`) gets `rx` when it exists, and `/tmp` gets `rwcx` by default. The list is then locked with `unveil(nil, nil)`, after which no path can be added and nothing outside the list is visible. Because unveil is deny-by-construction once locked, an analyst should note two things: the implicit `/tmp` write grant is part of the baseline, so a strict no-temp-write run needs an explicit policy, and read paths get `x`, which is generous but keeps dynamically linked programs working. For the same reason `allowExec` is not enforced on OpenBSD: the engine warns, and a strict run fails.
 
 ## Syscall surface with pledge
 

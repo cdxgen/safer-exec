@@ -306,6 +306,30 @@ describe('Security Tests', () => {
       strict.ok(result.stdout.includes('allowed'), 'should have output');
     });
 
+    it('should stop programs that allowExec does not list', { skip: process.platform === 'win32' }, async () => {
+      const script = '/usr/bin/head -n 1 /dev/null && echo head-ran; /usr/bin/id && echo id-ran; :';
+      const result = await new SaferExec().allowExec('head').run('sh', ['-c', script]);
+
+      strict.equal(result.exitCode, 0, 'should exit with code 0');
+      strict.ok(result.stdout.includes('head-ran'), 'should start the listed program');
+      const unenforced = (result.messages || []).some((m) => JSON.stringify(m).includes('allowExec is not enforced'));
+      strict.equal(result.stdout.includes('id-ran'), unenforced, 'should stop the other program or warn');
+    });
+
+    it('should start a script and its interpreter with allowExec', { skip: process.platform === 'win32' }, async () => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), 'safer-exec-allow-')));
+      try {
+        const script = join(dir, 'tool');
+        writeFileSync(script, '#!/usr/bin/env bash\necho tool-ran\n', { mode: 0o755 });
+        const result = await new SaferExec().readPaths(dir).allowExec(script).run('sh', ['-c', script]);
+
+        strict.equal(result.exitCode, 0, result.stderr);
+        strict.ok(result.stdout.includes('tool-ran'));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it('should handle blockExec list', async () => {
       const result = await new SaferExec()
         .blockExec('cat')

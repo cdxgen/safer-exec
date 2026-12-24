@@ -163,7 +163,7 @@ Seatbelt profiles start with `(deny default)` then add allow rules. The profile 
 
 **How isolation works:**
 
-- **Linux:** A tmpfs root is mounted. Read paths are bind-mounted read-only. Write paths are bind-mounted read-write. The process only sees mounted paths plus `/proc` and `/sys`.
+- **Linux:** A tmpfs root is mounted. Read paths are bind-mounted read-only. Write paths are bind-mounted read-write. The process only sees mounted paths plus `/proc` and `/sys`. In reduced isolation nothing is mounted, and Landlock rules on the same paths restrict access. In both modes, a configured path that is a link, or that leads through a link inside a writable path or the working directory, is followed only into another configured path, and a writable path only into a writable one, so that a link planted by one run cannot widen the grants of the next. The engine warns about each path it leaves out. The few links that distributions ship, such as `/lib` and `/etc/resolv.conf`, are always followed.
 - **macOS:** The Seatbelt profile starts from `(deny default)` plus the imported `system.sb`, then adds per-path subpath rules for standard system directories, the working directory, temporary directories and any explicitly configured paths, with links in the configured paths and in blocked executables followed to the real path. A configured path that is a link, or that leads through a link inside a writable path, is followed only into another configured path, so that a link planted by one run cannot widen the grants of the next. It contains no blanket `file-read*` or `file-write*` allows.
 - **Windows:** The BaseContainer sees only granted paths plus the read-only `%SystemRoot%`; everything else, including Program Files and the user profile, is invisible. See §3.18.
 
@@ -346,7 +346,7 @@ the fork block.
 **How isolation works:**
 
 - **macOS:** Seatbelt rules restrict `process-exec` to specified binaries. The `blockFork` flag removes the `process-fork` allow rule. The `traceExec` flag adds `(trace process-exec "*")` to log all child processes.
-- **Linux:** Seccomp-bpf filters `fork`, `vfork`, and `clone` (flag-checked to allow `CLONE_THREAD`), and forces `clone3` to ENOSYS, when `blockFork` is set. The `allowExec`/`blockExec` flags filter exec by executable name.
+- **Linux:** Seccomp-bpf filters `fork`, `vfork`, and `clone` (flag-checked to allow `CLONE_THREAD`), and forces `clone3` to ENOSYS, when `blockFork` is set. `allowExec` is enforced with a Landlock ruleset that covers only execution (kernel 5.13 or later; otherwise the engine warns, and a strict run fails). `blockExec` stops the command itself, programs that `allowExec` would otherwise permit, and every program with `*`.
 
 **Exec-control limitation (important):** Stateless seccomp cannot allow the
 target's own initial `exec` while blocking every descendant — the launcher and
@@ -371,6 +371,12 @@ on this asymmetry, combine `blockExec: ['*']` with `blockFork`.
 
 **Residual risk:**
 
+- `allowExec` limits which program files the kernel starts, not what an allowed
+  program does. An allowed interpreter runs any script it can read, and native
+  code in an allowed program can run code from memory. On Linux the dynamic
+  loader of an allowed program is allowed too, and it can load any program the
+  command can read (`/lib64/ld-linux-x86-64.so.2 /usr/bin/id`), because Landlock
+  does not check files that are mapped rather than executed.
 - Wildcard blocking (`blockExec: ['*']`) without `blockFork` leaves the `execveat`
   syscall reachable by descendants, as described above.
 - The `traceExec` flag on Linux uses seccomp `SIGSYS` trapping on `execve`. This adds overhead to every child process spawn.
@@ -554,7 +560,7 @@ By default, the sandboxed process is prevented from listening on any network por
 
 **How isolation works:** When `bindUseFd` is enabled (**opt-in; off by default**), the source path is opened via `O_PATH` before mounting, mounted through `/proc/self/fd/N`, and then `fstat(fd)` is compared against `lstat(target)` to detect swaps. If the inode or device number differ, the mount is rolled back with `MNT_DETACH` and an error is returned.
 
-**Residual risk:** With `bindUseFd` enabled the race window is reduced to the interval between `fstat` and `mount` (microseconds). With the default (`bindUseFd` off), the plain `mount(source, target)` path is used and the full symlink-swap race window is present — enable `bindUseFd` for workloads where the bind-mount sources are attacker-influenced.
+**Residual risk:** With `bindUseFd` enabled the race window is reduced to the interval between `fstat` and `mount` (microseconds). With the default (`bindUseFd` off), the plain `mount(source, target)` path is used and the full symlink-swap race window is present — enable `bindUseFd` for workloads where the bind-mount sources are attacker-influenced. Neither setting covers the time between the check of the links in a path (section 3.2) and the moment the path is opened for the mount or, in reduced isolation, for the Landlock rule. A run that is still active and can write to a directory in that path can replace the directory with a link in between.
 
 ### 3.17 Pre-Sandbox Helper Resolution (Linux)
 
