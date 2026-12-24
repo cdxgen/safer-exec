@@ -1,0 +1,47 @@
+go/cmd/safer-exec/engine_darwin.go
+  s_0a951012ae4859::t_d05ccf3dfcc795 1067-1068
+README.md
+  s_0a951012ae4859::t_d05ccf3dfcc795 624
+go/cmd/safer-exec/engine_linux_test.go
+  s_0a951012ae4859::t_d05ccf3dfcc795 36-40,51
+  s_0a951012ae4859::t_7025cbac0a975e 35
+go/cmd/safer-exec/allowexec_linux.go
+  s_0a951012ae4859::t_857f5bd45ad106 58
+go/cmd/safer-exec/links.go
+  s_0a951012ae4859::t_d05ccf3dfcc795 1-161
+npm/src/visibility.test.js
+  s_0a951012ae4859::t_d05ccf3dfcc795 175-212
+  s_0a951012ae4859::t_9c64427ab643f3 213-214
+AGENTS.md
+  s_0a951012ae4859::t_d05ccf3dfcc795 45,477-478
+go/cmd/safer-exec/allowexec_unix.go
+  s_0a951012ae4859::t_857f5bd45ad106 118-133
+go/cmd/safer-exec/engine_linux.go
+  s_0a951012ae4859::t_d05ccf3dfcc795 1382-1383,1565,2308-2310,2341-2345,2347-2348,2391-2392,2414-2415,2419,2448-2449,2453,2484-2485,2488,3934-3953,3955-3984,3986,3988-3999,4002
+go/cmd/safer-exec/links_linux_test.go
+  s_0a951012ae4859::t_d05ccf3dfcc795 1-218
+npm/src/visibility.js
+  s_0a951012ae4859::t_d05ccf3dfcc795 18,178-262,290-300,312-317,339-340,344-345,347-348,350-352,365,387-394,489
+docs/platform-linux.md
+  s_0a951012ae4859::t_d05ccf3dfcc795 31-33
+go/cmd/safer-exec/links_test.go
+  s_0a951012ae4859::t_d05ccf3dfcc795 1-28
+THREAT-MODEL.md
+  s_0a951012ae4859::t_d05ccf3dfcc795 166,563
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "dd1c50516a6b19aa130386dec712b35b97dda73c",
+  "prompts": {},
+  "sessions": {
+    "s_0a951012ae4859": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2df1b134-bf0b-4387-8baf-e7ba7cda9bb1",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
