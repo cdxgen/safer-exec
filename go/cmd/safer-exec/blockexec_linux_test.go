@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -59,6 +60,28 @@ func TestBlockExecStopsChildren(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestBlockedLastProgram checks that the exit code 126, which a shell returns for
+// a blocked program, does not make the engine run the command once more in
+// reduced isolation.
+func TestBlockedLastProgram(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		stdout, stderr, err := runSandbox(t, config.ExecConfig{
+			Cmd: "/bin/sh", Args: []string{"-c", "echo started; /usr/bin/id"},
+			ReadPaths: baseReadPaths(), BlockExec: []string{"id"}, Strict: strict,
+		})
+		if strings.Contains(stderr, "reduced isolation") || err != nil && strings.Contains(err.Error(), "unavailable") {
+			t.Skip("needs a mount namespace")
+		}
+		var exit *ExitError
+		if !errors.As(err, &exit) || exit.Code != 126 {
+			t.Errorf("strict %v: got %v, want exit code 126", strict, err)
+		}
+		if stdout != "started\n" {
+			t.Errorf("strict %v: got output %q", strict, stdout)
+		}
 	}
 }
 
