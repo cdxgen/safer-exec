@@ -1,0 +1,45 @@
+npm/src/cli.js
+  s_9788a004718a02::t_0a481f1655f605 128
+docs/platform-matrix.md
+  s_9788a004718a02::t_0a481f1655f605 48,78
+docs/crypto-tracing.md
+  s_9788a004718a02::t_0a481f1655f605 34
+README.md
+  s_9788a004718a02::t_0a481f1655f605 418,423,483,512,535-536,1222,1227,1230,1279-1280,1307,1366,1699
+go/internal/httptrace/httptrace.go
+  s_9788a004718a02::t_6573478d47369b 15
+go/internal/config/config.go
+  s_9788a004718a02::t_6573478d47369b 262-263,273-274,771-772
+  s_9788a004718a02::t_0a481f1655f605 611-612,747
+AGENTS.md
+  s_9788a004718a02::t_0a481f1655f605 463-466
+go/internal/httptrace/httptrace_stub.go
+  s_9788a004718a02::t_6573478d47369b 6
+tests/debug_httptrace.js
+  s_9788a004718a02::t_6573478d47369b 16
+npm/src/index.js
+  s_9788a004718a02::t_0a481f1655f605 2009,2034
+USE-CASES.md
+  s_9788a004718a02::t_0a481f1655f605 360,520-521
+go/internal/httptrace/httptrace_linux.go
+  s_9788a004718a02::t_0a481f1655f605 273-278
+  s_9788a004718a02::t_6573478d47369b 120,167-168
+go/cmd/safer-exec/engine_linux.go
+  s_9788a004718a02::t_6573478d47369b 4299
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "34d498a1ddbb430361c4eb3e415f7ce56e624aa5",
+  "prompts": {},
+  "sessions": {
+    "s_9788a004718a02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a783e512-a94e-4f41-96ab-da973cd5eb79",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
