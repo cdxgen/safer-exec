@@ -58,6 +58,15 @@ describe('run', () => {
     });
   }
 
+  // `unshare` uses 126 and 127 for a program it cannot run.
+  for (const code of [126, 127]) {
+    it(`should run a command that exits with ${code} only once`, async () => {
+      const result = await run(createConfig({ cmd: 'sh', args: ['-c', `echo ran; exit ${code}`] }));
+      strict.equal(result.exitCode, code, `STDERR: ${result.stderr}`);
+      strict.equal(result.stdout, 'ran\n');
+    });
+  }
+
   it('should report an engine that was killed itself as a failure', () => {
     strict.equal(engineExitCode(0, null, false), 0);
     strict.equal(engineExitCode(137, null, false), 137);

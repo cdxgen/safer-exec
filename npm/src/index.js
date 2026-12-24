@@ -1390,7 +1390,9 @@ export class SaferExec extends EventEmitter {
    * Block specific executables from running.
    *
    * Takes precedence over allowExec. An executable in the block list
-   * cannot run even if it is in the allow list.
+   * cannot run even if it is in the allow list. On Linux this needs user
+   * namespaces; without them only the command itself is checked, and the
+   * engine warns.
    *
    * @param {...string} cmds - Executable names to block (e.g. "sh", "bash")
    * @returns {SaferExec} This instance for chaining

@@ -251,7 +251,7 @@ func run(cfg config.ExecConfig) error {
 		return fmt.Errorf("marshaling config: %w", err)
 	}
 
-	selfPath, err := os.Executable()
+	selfPath, err := engineExecutable()
 	if err != nil {
 		return fmt.Errorf("finding self: %w", err)
 	}
@@ -386,6 +386,11 @@ func run(cfg config.ExecConfig) error {
 	} else {
 		envVar = fmt.Sprintf("SAFER_EXEC_CONFIG=%s", string(cfgJSON))
 	}
+	startPipe, err := newStartedPipe()
+	if err != nil {
+		return err
+	}
+	defer startPipe.close()
 	cmd := exec.Command(unshareTool(), unshareArgs...)
 	cmd.Env = append(config.FilteredEnviron(), envVar)
 	if cfg.EnableAudit {
@@ -399,6 +404,7 @@ func run(cfg config.ExecConfig) error {
 	defer libPipe.finish()
 	cgWatch, egress := attachDetections(cfg, cmd, proxy)
 	attachReportToInner(cmd)
+	startPipe.attach(cmd)
 
 	if cfg.WorkingDir != "" {
 		cmd.Dir = cfg.WorkingDir
@@ -478,11 +484,16 @@ func run(cfg config.ExecConfig) error {
 				collectAuditLog(auditR)
 			}
 			code := exitCodeOf(exitErr.ProcessState)
-			if code == 126 || code == 127 {
-				// unshare failed to execute the binary (126) or command not found (127).
+			if (code == 126 || code == 127) && !startPipe.started() {
+				// unshare could not execute the engine (126) or did not find it (127).
 				// This can happen on systems where user+mount namespaces block exec
 				// (e.g. OrbStack VMs, certain container runtimes). Fall back to
-				// reduced isolation mode instead of failing.
+				// reduced isolation mode instead of failing. A command that ends
+				// with one of these codes itself has run, and must not run again.
+				if cfg.Strict {
+					closeHTTPTracer()
+					return fmt.Errorf("the engine could not run in new namespaces (unshare exit code %d)", code)
+				}
 				warnf("unshare namespace exec failed (exit %d) — falling back to reduced isolation mode", code)
 				// Clean up the audit pipe created for this attempt; runReduced creates its own.
 				if auditR != nil {
@@ -1391,6 +1402,8 @@ func runInitReduced(cfg config.ExecConfig) error {
 
 	cfg = resolvedGrants(cfg)
 
+	warnUnenforcedBlockExec(cfg)
+
 	// Landlock restrict_self requires no_new_privs when the process is
 	// unprivileged (reduced-isolation mode has no user namespace / CAP_SYS_ADMIN),
 	// so it must be set before any Landlock call rather than later in applySeccomp.
@@ -1547,6 +1560,7 @@ func runInit(cfg config.ExecConfig) error {
 	// Landlock restrict_self and seccomp without TSYNC apply to the calling
 	// thread only, so everything up to the exec must stay on one thread.
 	runtime.LockOSThread()
+	reportStarted()
 	adoptAuditFd()
 	adoptLibPipeFd()
 	adoptDetectionEnv()
@@ -1581,6 +1595,13 @@ func runInit(cfg config.ExecConfig) error {
 		if err := setupFilesystem(cfg); err != nil {
 			return fmt.Errorf("setting up filesystem: %w", err)
 		}
+	}
+
+	if err := applyBlockExec(cfg); err != nil {
+		if cfg.Strict {
+			return fmt.Errorf("blockExec cannot be enforced: %w", err)
+		}
+		warnf("blockExec is not enforced for child processes: %v", err)
 	}
 
 	// MapToTargetUid: map UID 0 inside namespace to caller's real UID.
@@ -3292,6 +3313,9 @@ func resolveHosts(hosts []string) []string {
 func buildSeccompProgram(cfg config.ExecConfig) []syscall.SockFilter {
 	blockCalls := []int{
 		syscall.SYS_PTRACE, sysKCMP, sysPIDFD_GETFD, syscall.SYS_UNSHARE, syscall.SYS_MOUNT, syscall.SYS_PIVOT_ROOT, sysSYSCALL,
+		// Block the other ways to change mounts, which would undo the read-only
+		// and noexec ones of the sandbox
+		syscall.SYS_UMOUNT2, sysOPEN_TREE, sysMOVE_MOUNT, sysFSOPEN, sysFSPICK, sysMOUNT_SETATTR,
 		// Block execution domain changes and kernel profiling
 		syscall.SYS_PERSONALITY, sysLOOKUP_DCOOKIE,
 		// Block privilege elevation (sudo/user/group changes)

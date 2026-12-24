@@ -330,6 +330,16 @@ describe('Security Tests', () => {
       }
     });
 
+    it('should stop child programs that blockExec names', { skip: process.platform === 'win32' }, async () => {
+      const script = '/usr/bin/head -n 1 /dev/null && echo head-ran; /usr/bin/id && echo id-ran; :';
+      const result = await new SaferExec().blockExec('id').run('sh', ['-c', script]);
+
+      strict.equal(result.exitCode, 0, 'should exit with code 0');
+      strict.ok(result.stdout.includes('head-ran'), 'should start other programs');
+      const unenforced = (result.messages || []).some((m) => JSON.stringify(m).includes('blockExec is not enforced'));
+      strict.equal(result.stdout.includes('id-ran'), unenforced, 'should stop the blocked program or warn');
+    });
+
     it('should handle blockExec list', async () => {
       const result = await new SaferExec()
         .blockExec('cat')
