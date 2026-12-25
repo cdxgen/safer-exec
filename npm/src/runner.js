@@ -274,7 +274,11 @@ async function requireContract(binaryPath) {
     let out = '';
     probe.stdout.on('data', (chunk) => { out += chunk; });
     probe.on('error', reject);
-    probe.on('close', (code) => {
+    probe.on('close', (code, signal) => {
+      if (signal) {
+        reject(new Error(`safer-exec: ${binaryPath} did not say which contracts it has (${signal}), so nothing was run`));
+        return;
+      }
       try {
         resolve(code === 0 ? JSON.parse(out) : null);
       } catch {

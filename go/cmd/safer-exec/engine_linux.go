@@ -3012,6 +3012,18 @@ func setupFilesystemDiff(cfg config.ExecConfig) error {
 	return finalizeFilesystem(newRoot, cfg)
 }
 
+// dropOldRoot takes the host's root, which pivot_root left at old, out of the
+// sandbox. While it is mounted there the command could reach every file of the
+// host, so a failure ends the run, and the directory is only ever removed as an
+// empty one.
+func dropOldRoot(old string) error {
+	if err := syscall.Unmount(old, syscall.MNT_DETACH); err != nil {
+		return fmt.Errorf("unmounting the host's root: %w", err)
+	}
+	_ = os.Remove(old)
+	return nil
+}
+
 func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 	putOld := filepath.Join(newRoot, ".oldroot")
 	_ = os.Mkdir(putOld, 0o755)
@@ -3029,7 +3041,8 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 		_ = syscall.Chroot(".")
 		_ = os.Chdir("/")
 		_ = syscall.Unmount(newRoot, syscall.MNT_DETACH)
-		_ = os.RemoveAll(newRoot)
+		// Only the empty mount point: the directory is one of the host's.
+		_ = os.Remove(newRoot)
 		contract2.miss("pivot-root", "pivot_root failed and the chroot that replaces it can be escaped")
 		for name, asked := range map[string]bool{
 			"private-tmp": cfg.PrivateTmp, "protect-home": cfg.ProtectHome == "tmpfs",
@@ -3063,8 +3076,9 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 	syscall.Mount("", "/.oldroot", "", syscall.MS_PRIVATE|syscall.MS_REC, "")
 	// The directory on which the new root was mounted is empty and no longer used.
 	_ = os.Remove(filepath.Join("/.oldroot", newRoot))
-	_ = syscall.Unmount("/.oldroot", syscall.MNT_DETACH)
-	_ = os.RemoveAll("/.oldroot")
+	if err := dropOldRoot("/.oldroot"); err != nil {
+		return err
+	}
 
 	// PrivateTmp: replace /tmp and /var/tmp with fresh tmpfs mounts so
 	// temporary files are not shared with the host or other sandbox instances.
