@@ -1922,6 +1922,7 @@ func runWithReaper(cfg config.ExecConfig) int {
 		// channel is already sealed.
 		fmt.Fprintf(os.Stderr, "safer-exec: fork failed: %v; falling back to direct exec\n", errno)
 		_ = execCommand(cfg)
+		writeStatus(statusFd, "F")
 		return 1
 	}
 

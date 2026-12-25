@@ -5,6 +5,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -57,6 +58,12 @@ func TestContract2ExitRecord(t *testing.T) {
 			c["useReaper"] = tc.reaper
 			report := r.run(c)
 			wantIsolation(t, report)
+			// In a PID namespace of its own the command is PID 1, which ignores
+			// the signals that it has no handler for.
+			if runtime.GOOS == "linux" && name == "signal" && report.Isolation != nil &&
+				!slices.Contains(report.Isolation.Missing, "pid-namespace") {
+				t.Skip("the command is PID 1")
+			}
 			// The PID 1 reaper holds no channel, so behind it a signal shows
 			// only in the exit code. In reduced isolation there is no reaper's
 			// parent to tell either.
