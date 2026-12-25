@@ -1,0 +1,185 @@
+contract/README.md
+  s_a473f3fa4e8177::t_0ee30df39c5033 1-91
+contract/cases/accept-unknown.json
+  s_a473f3fa4e8177::t_63af7e19a83d1f 1-14
+contract/cases/allow-hidden.json
+  s_a473f3fa4e8177::t_26175661b1a97f 1-17
+contract/cases/block-engine-darwin.json
+  s_a473f3fa4e8177::t_6dd6570a8fbafa 1-14
+contract/cases/block-engine-linux.json
+  s_a473f3fa4e8177::t_2cf54c038d892e 1-14
+contract/cases/block-engine-openbsd.json
+  s_a473f3fa4e8177::t_c60a5a6acb56ba 1-14
+contract/cases/contract-case.json
+  s_a473f3fa4e8177::t_4d8510f6dc33c9 1-8
+contract/cases/contract-string.json
+  s_a473f3fa4e8177::t_a9cf8970928dac 1-11
+contract/cases/contract-unknown.json
+  s_a473f3fa4e8177::t_2307630c4a298d 1-11
+contract/cases/dropped-hidden.json
+  s_a473f3fa4e8177::t_9875425bcc6551 1-16
+contract/cases/dropped-missing.json
+  s_a473f3fa4e8177::t_f0dae107630921 1-28
+contract/cases/duplicate-contract.json
+  s_a473f3fa4e8177::t_f9c78d04f76922 1-8
+contract/cases/duplicate-env.json
+  s_a473f3fa4e8177::t_4257b59c288890 1-8
+contract/cases/duplicate.json
+  s_a473f3fa4e8177::t_710678949096c5 1-8
+contract/cases/empty-cmd.json
+  s_a473f3fa4e8177::t_2a1aef0c6e34cf 1-11
+contract/cases/engine-field.json
+  s_a473f3fa4e8177::t_f18191d12b387d 1-12
+contract/cases/env-name.json
+  s_a473f3fa4e8177::t_f9bf409bebf5e6 1-14
+contract/cases/environment-allowed.json
+  s_a473f3fa4e8177::t_cb893a804915dc 1-19
+contract/cases/environment.json
+  s_a473f3fa4e8177::t_4491833dcbc267 1-24
+contract/cases/fraction.json
+  s_a473f3fa4e8177::t_8d4fd269a1799a 1-12
+contract/cases/hidden-read.json
+  s_a473f3fa4e8177::t_db8c7e81c274b9 1-16
+contract/cases/linux-base-offline.json
+  s_a473f3fa4e8177::t_a6f86e49543147 1-20
+contract/cases/linux-base.json
+  s_a473f3fa4e8177::t_fb9a0a7d84dac1 1-15
+contract/cases/minimal.json
+  s_a473f3fa4e8177::t_d68441dfd0c15b 1-20
+contract/cases/name-case-nested.json
+  s_a473f3fa4e8177::t_faa046533fdc5b 1-16
+contract/cases/name-case.json
+  s_a473f3fa4e8177::t_e1481bfee3d75b 1-12
+contract/cases/negative.json
+  s_a473f3fa4e8177::t_933f0fe2097732 1-12
+contract/cases/nul.json
+  s_a473f3fa4e8177::t_88449dbf7abad5 1-14
+contract/cases/null-element.json
+  s_a473f3fa4e8177::t_6d2af7d843aef4 1-14
+contract/cases/null-list.json
+  s_a473f3fa4e8177::t_94cd6503cede86 1-12
+contract/cases/null-switch.json
+  s_a473f3fa4e8177::t_63985b28c106fd 1-12
+contract/cases/openbsd-base.json
+  s_a473f3fa4e8177::t_6fe8714be99d72 1-14
+contract/cases/protect-home-mode.json
+  s_a473f3fa4e8177::t_4d7757f96e0004 1-12
+contract/cases/protect-system-mode.json
+  s_a473f3fa4e8177::t_f0d119f79dae86 1-12
+contract/cases/relative-cmd.json
+  s_a473f3fa4e8177::t_7853d76a310852 1-11
+contract/cases/relative-cwd.json
+  s_a473f3fa4e8177::t_60cf8829ebdfc5 1-12
+contract/cases/relative-read.json
+  s_a473f3fa4e8177::t_ba2e5eac8d948e 1-14
+contract/cases/relative-report.json
+  s_a473f3fa4e8177::t_7df5dd990ea710 1-12
+contract/cases/relative-write.json
+  s_a473f3fa4e8177::t_eb9df52a453b30 1-14
+contract/cases/report-content.json
+  s_a473f3fa4e8177::t_2b2a9bee4d3773 1-12
+contract/cases/report-missing.json
+  s_a473f3fa4e8177::t_0116d8214c0295 1-12
+contract/cases/report-twice.json
+  s_a473f3fa4e8177::t_6c1d3a8f0c672e 1-13
+contract/cases/report-writable.json
+  s_a473f3fa4e8177::t_833e59c0cc927b 1-15
+contract/cases/settings.json
+  s_a473f3fa4e8177::t_87d94ee6ed4226 1-19
+contract/cases/stdin-mode.json
+  s_a473f3fa4e8177::t_09b23df15472d6 1-12
+contract/cases/surrogate.json
+  s_a473f3fa4e8177::t_12a46705c91dbe 1-8
+contract/cases/trailing-data.json
+  s_a473f3fa4e8177::t_ac18e192e855a1 1-8
+contract/cases/unknown-field.json
+  s_a473f3fa4e8177::t_6ebaf0c2a60e12 1-12
+contract/cases/unknown-nested.json
+  s_a473f3fa4e8177::t_f7a567ca50528d 1-17
+contract/cases/wrong-type.json
+  s_a473f3fa4e8177::t_24ad09df00e8f5 1-12
+contract/config.schema.json
+  s_a473f3fa4e8177::t_c6b10fd081212a 1-468
+contract/reports/after-exit.json
+  s_a473f3fa4e8177::t_73002772300c4b 1-12
+contract/reports/after-exit.jsonl
+  s_a473f3fa4e8177::t_4aae92e9d53ba4 1-4
+contract/reports/contract-1.json
+  s_a473f3fa4e8177::t_9f2e2f98d589f0 1-4
+contract/reports/contract-1.jsonl
+  s_a473f3fa4e8177::t_7d84ef1bf2b00e 1-2
+contract/reports/cut-off.json
+  s_a473f3fa4e8177::t_e4590875f02a15 1-7
+contract/reports/cut-off.jsonl
+  s_a473f3fa4e8177::t_36c09407a7bea6 1-3
+contract/reports/empty.json
+  s_a473f3fa4e8177::t_8153b6a7fd9bdd 1-4
+contract/reports/no-exit.json
+  s_a473f3fa4e8177::t_b6ffdf1623c4c0 1-7
+contract/reports/no-exit.jsonl
+  s_a473f3fa4e8177::t_a31ece0b030a2f 1-3
+contract/reports/no-header.json
+  s_a473f3fa4e8177::t_eb024d90fb8edd 1-4
+contract/reports/no-header.jsonl
+  s_a473f3fa4e8177::t_cf391c0cfa9c0a 1-2
+contract/reports/no-isolation.json
+  s_a473f3fa4e8177::t_e721ee41b6a5f5 1-4
+contract/reports/no-isolation.jsonl
+  s_a473f3fa4e8177::t_f50986d3303f5e 1-2
+contract/reports/not-found.json
+  s_a473f3fa4e8177::t_54f0695de84dfc 1-12
+contract/reports/not-found.jsonl
+  s_a473f3fa4e8177::t_1d893772248626 1-4
+contract/reports/own-125.json
+  s_a473f3fa4e8177::t_abd58d829676d0 1-12
+contract/reports/own-125.jsonl
+  s_a473f3fa4e8177::t_40eb43e60a019a 1-3
+contract/reports/reduced-dropped.json
+  s_a473f3fa4e8177::t_644dddbd3ecf20 1-25
+contract/reports/reduced-dropped.jsonl
+  s_a473f3fa4e8177::t_fb58007365ea96 1-5
+contract/reports/refused-config.json
+  s_a473f3fa4e8177::t_3d332e21742583 1-12
+contract/reports/refused-config.jsonl
+  s_a473f3fa4e8177::t_47d8f0212c2814 1-3
+contract/reports/signal.json
+  s_a473f3fa4e8177::t_a8d81c5ea1f820 1-12
+contract/reports/signal.jsonl
+  s_a473f3fa4e8177::t_91802dd29c6805 1-3
+contract/reports/success.json
+  s_a473f3fa4e8177::t_7bc8a09d261d6b 1-12
+contract/reports/success.jsonl
+  s_a473f3fa4e8177::t_93163c3212e54c 1-3
+contract/reports/timeout.json
+  s_a473f3fa4e8177::t_960db387d5d43f 1-12
+contract/reports/timeout.jsonl
+  s_a473f3fa4e8177::t_88865108244c51 1-3
+contract/reports/two-isolations.json
+  s_a473f3fa4e8177::t_1fa2a09a0c107c 1-4
+contract/reports/two-isolations.jsonl
+  s_a473f3fa4e8177::t_6f6909203646d9 1-4
+contract/reports/unknown-record.json
+  s_a473f3fa4e8177::t_96957b6e29c6f3 1-12
+contract/reports/unknown-record.jsonl
+  s_a473f3fa4e8177::t_a0e5e4833ccfcf 1-5
+go/cmd/safer-exec/contract2_cases_test.go
+  s_a473f3fa4e8177::t_69e3e3439b0255 1-202
+go/internal/contract/schema_test.go
+  s_a473f3fa4e8177::t_357b8d35cba351 1-99
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d421b3b3d4e6619a26a71efae291a70f0a8c4cc8",
+  "prompts": {},
+  "sessions": {
+    "s_a473f3fa4e8177": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a855ae9b-7763-4e23-b52c-85544dd8dd8e",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
