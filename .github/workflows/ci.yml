@@ -396,7 +396,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cd npm
-          node --test src/windows.test.js src/crypto.test.js src/env.test.js src/hardening.test.js src/net.test.js
+          node --test src/windows.test.js src/contract.test.js src/crypto.test.js src/env.test.js src/hardening.test.js src/net.test.js src/outputs.test.js
 
   # The one check that branch protection on main requires, so that a job or a
   # matrix entry can change without a change of the settings. Add every new job
