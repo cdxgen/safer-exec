@@ -30,11 +30,11 @@ The Go engine binary is named **`safer-exec-rt`** (runtime). The name `safer-exe
 ## Directory Structure
 
 ```
-contract/                     — The engine contract: README, config schema, test cases and reports
+contract/                     : The engine contract: README, config schema, test cases and reports
 go/                           — Go engine (platform-specific sandboxing)
   cmd/safer-exec/             — Entry point + platform engines
     main.go                   — Reads JSON config from stdin, dispatches
-    contract2*.go             — Contract 2: --describe, --config-file, --check-config, the isolation
+    contract2*.go             : Contract 2: --describe, --config-file, --check-config, the isolation
                                 and exit records, the status pipe of the inner processes
     report.go                 — Report channel to the Node runner (audit entries, structured results)
     proxy.go                  — Egress proxy (hostname allowlist; TLS handshake observation for traceCrypto;
@@ -69,7 +69,7 @@ go/                           — Go engine (platform-specific sandboxing)
     engine_windows_test.go    — Windows engine tests (re-exec the test binary as engine and workload)
    internal/
     config/                   — ExecConfig JSON contract (shared by all layers)
-    contract/                 — Contract 2: strict reading of the config, what the engine adds, report records
+    contract/                 : Contract 2: strict reading of the config, what the engine adds, report records
     learner/                  — Linux strace-based behavioral learner
     learnermac/               — macOS Seatbelt trace parser (learning mode)
     fsdiff/                   — Filesystem snapshot + SHA-256 diff utilities
