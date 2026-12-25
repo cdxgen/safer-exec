@@ -1,0 +1,29 @@
+go/internal/contract/config.go
+  s_a473f3fa4e8177::t_e1629023e6f58b 1-201
+go/internal/contract/contract_test.go
+  s_a473f3fa4e8177::t_e30838d4f4c20f 1-212
+go/internal/contract/decode.go
+  s_a473f3fa4e8177::t_944a309765e864 1-331
+go/internal/contract/effective.go
+  s_a473f3fa4e8177::t_2c237b7318e581 1-181
+go/internal/contract/report.go
+  s_a473f3fa4e8177::t_27561a8e8049df 1-107
+go/internal/contract/within.go
+  s_a473f3fa4e8177::t_fa481eca44bdd0 1-43
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "521e5153cd6e8a3b086caa072bce08c01308c274",
+  "prompts": {},
+  "sessions": {
+    "s_a473f3fa4e8177": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a855ae9b-7763-4e23-b52c-85544dd8dd8e",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
