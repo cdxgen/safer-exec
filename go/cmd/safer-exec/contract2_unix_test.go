@@ -20,6 +20,20 @@ func (r *contractRun) sh(script string) map[string]any {
 	return r.config("/bin/sh", "-c", script)
 }
 
+// restrictedRun is newContractRun for a test that needs the command to run
+// with a report file. Where neither a mount namespace nor Landlock can be had,
+// the engine has to refuse such a run, and the test is skipped.
+func restrictedRun(t *testing.T) *contractRun {
+	t.Helper()
+	r := newContractRun(t)
+	report := r.run(r.sh("true"))
+	if strings.Contains(messages(report), "could write the report file") {
+		r.wantExit(report, contract.ByEngine, contract.EngineFailureCode, 0, false)
+		t.Skip("this host cannot keep the command from the report file, and the engine refused the run")
+	}
+	return r
+}
+
 // wantIsolation checks that the record is there and agrees with itself.
 func wantIsolation(t *testing.T, report contract.Report) {
 	t.Helper()
@@ -33,7 +47,7 @@ func wantIsolation(t *testing.T, report contract.Report) {
 }
 
 func TestContract2ExitRecord(t *testing.T) {
-	r := newContractRun(t)
+	r := restrictedRun(t)
 	for name, tc := range map[string]struct {
 		script       string
 		code, signal int
@@ -132,7 +146,7 @@ func TestContract2StrictRefusal(t *testing.T) {
 }
 
 func TestContract2Stdin(t *testing.T) {
-	r := newContractRun(t)
+	r := restrictedRun(t)
 	for mode, want := range map[string]string{"": "", "null": "", "inherit": "typed\n"} {
 		c := r.sh("cat")
 		if mode != "" {
@@ -148,7 +162,7 @@ func TestContract2Stdin(t *testing.T) {
 }
 
 func TestContract2ReportOutOfReach(t *testing.T) {
-	r := newContractRun(t)
+	r := restrictedRun(t)
 	for _, reaper := range []bool{false, true} {
 		c := r.sh(`echo '{"exit":{"by":"command","code":0}}' >> "$1"; rm -f "$1"; for fd in 3 4 5 6 7 8 9; do (eval "echo forged >&$fd") 2>/dev/null && echo "fd $fd is open"; done; exit 7`)
 		c["args"] = append(c["args"].([]string), "sh", r.report)
@@ -167,7 +181,7 @@ func TestContract2ReportOutOfReach(t *testing.T) {
 }
 
 func TestContract2DroppedGrants(t *testing.T) {
-	r := newContractRun(t)
+	r := restrictedRun(t)
 	hidden := filepath.Join(r.work, ".hidden")
 	r.write(hidden, "x")
 	missing := filepath.Join(r.work, "missing")
@@ -183,7 +197,7 @@ func TestContract2DroppedGrants(t *testing.T) {
 
 // The engine told to end reports that the result is its own.
 func TestContract2EngineStopped(t *testing.T) {
-	r := newContractRun(t)
+	r := restrictedRun(t)
 	c := r.sh(`kill -TERM "$PPID"; sleep 30`)
 	c["dieWithParent"] = true
 	report := r.run(c)
@@ -204,7 +218,7 @@ func TestContract2DryRun(t *testing.T) {
 	if runtime.GOOS == "openbsd" {
 		t.Skip("OpenBSD has no dry run")
 	}
-	r := newContractRun(t)
+	r := restrictedRun(t)
 	c := r.sh("exit 3")
 	c["enableDryRun"] = true
 	report := r.run(c)
