@@ -93,6 +93,9 @@ type Options struct {
 	// hold requests and denial reports, MXC's ACL-recovery state) that no
 	// workload may touch. Each is denied whenever a grant covers it.
 	ProtectedPaths []string
+	// ReadOnlyPaths cannot be written inside a write grant that covers them,
+	// and DeniedPaths cannot be reached. Both have to exist.
+	ReadOnlyPaths, DeniedPaths []string
 	// CascadingGrants is set when MXC runs on its ACL-modifying tier, where
 	// a grant is an inheritable ACE on the target and so covers the whole
 	// tree below it, volume roots included.
@@ -342,8 +345,32 @@ func Translate(cfg config.ExecConfig, host Host, opts Options) (*Plan, error) {
 		}
 	}
 
+	// deeper reports whether path has a folder between it and a write grant.
+	deeper := func(path string) bool {
+		return coveredBy(WinDir(path), writePaths) && !containsPath(writePaths, WinDir(path))
+	}
+	for _, raw := range opts.ReadOnlyPaths {
+		if path, ok := norm(raw); ok && coveredBy(path, writePaths) {
+			writePaths = slices.DeleteFunc(writePaths, func(w string) bool { return coveredBy(w, []string{path}) })
+			readPaths = appendUniquePath(readPaths, path)
+			if opts.CascadingGrants {
+				p.Broadened = append(p.Broadened, fmt.Sprintf("read-only path %s is inside a write grant, so the workload can modify it", raw))
+			} else if deeper(path) {
+				p.Broadened = append(p.Broadened, fmt.Sprintf("read-only path %s is deeper inside a write grant, so the workload can move the folder above it and make another", raw))
+			}
+		}
+	}
+	for _, raw := range opts.DeniedPaths {
+		if path, ok := norm(raw); ok {
+			deniedPaths = appendUniquePath(deniedPaths, path)
+			if deeper(path) {
+				p.Broadened = append(p.Broadened, fmt.Sprintf("denied path %s is deeper inside a write grant, so the workload can move the folder above it and read it there", raw))
+			}
+		}
+	}
+
 	p.ReadPaths, p.WritePaths = readPaths, writePaths
-	// A grant cannot be narrowed below a write grant that contains it.
+	// Settings files are readable, and a write grant that covers them stands.
 	for _, raw := range cfg.SettingsPaths {
 		if WinIsAbs(raw) && host.Exists(WinClean(raw)) && coveredBy(canon(WinClean(raw)), writePaths) {
 			p.Broadened = append(p.Broadened, fmt.Sprintf("registry settings path %s is inside a write grant, so the workload can modify it", raw))

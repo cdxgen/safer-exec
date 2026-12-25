@@ -28,7 +28,8 @@
 import { parseArgs } from 'node:util';
 import { SaferExec } from './index.js';
 import { runPipe, resolveBinaryPath } from './runner.js';
-import { fstatSync, ftruncateSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { openOutput, writeOutput } from './outputs.js';
+import { openSync, readFileSync, writeFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -1442,25 +1443,10 @@ const OUTPUT_OPTIONS = ['audit-output-file', 'denials-output-file', 'learn-outpu
  */
 function openOutputs(values) {
   const wanted = OUTPUT_OPTIONS.filter((name) => values[name] && (name !== 'learn-output' || values.learn));
-  return Object.fromEntries(wanted.map((name) => [name, { path: values[name], fd: openSync(values[name], 'a') }]));
-}
-
-/**
- * Replaces the content of an open output file.
- *
- * @param {{ path: string, fd: number }} file - The file from {@link openOutputs}
- * @param {string} text - The new content
- */
-function writeOutput(file, text) {
-  const opened = fstatSync(file.fd);
-  if (opened.isFile()) {
-    ftruncateSync(file.fd);
-  }
-  writeFileSync(file.fd, text);
-  const named = statSync(file.path, { throwIfNoEntry: false });
-  if (opened.isFile() && (named?.ino !== opened.ino || named?.dev !== opened.dev)) {
-    process.stderr.write(`[safer-exec] Warning: ${file.path} was replaced during the run and is not the report\n`);
-  }
+  return Object.fromEntries(wanted.map((name) => [name, name === 'audit-output-file'
+    // Entries are added as they arrive.
+    ? { path: values[name], fd: openSync(values[name], 'a') }
+    : openOutput(values[name])]));
 }
 
 /**

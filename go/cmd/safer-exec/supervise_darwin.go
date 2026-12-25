@@ -85,6 +85,9 @@ type commandEnd struct {
 	signal   syscall.Signal // signal that asked the engine to end, or 0
 	timedOut bool           // the engine's timeout stopped the command
 	running  bool           // the command was left running
+	// executed says whether sandbox-exec executed the command. It is set under
+	// contract 2.
+	executed <-chan bool
 }
 
 // err returns the result of the run: an ExitError with the engine's exit code
@@ -118,6 +121,9 @@ func (w signalWatch) supervise(cmd *exec.Cmd, cfg config.ExecConfig) (commandEnd
 		return commandEnd{}, fmt.Errorf("running command: %w", err)
 	}
 	end := commandEnd{pid: cmd.Process.Pid}
+	if contract2.enabled() {
+		end.executed = watchExec(end.pid)
+	}
 
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()

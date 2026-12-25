@@ -58,13 +58,12 @@ import { tmpdir } from 'node:os';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { resolveHosts } from './net.js';
-import { stripDangerousEnv } from './env.js';
 import {
   APPENDED_SETTINGS,
   parseRegistrySetting,
   resolveRegistrySettings,
 } from './policies/registrySettings.js';
-import { run as runBinary, runPipe as runBinaryPipe } from './runner.js';
+import { run as runBinary, runPipe as runBinaryPipe, resolveBinaryPath } from './runner.js';
 import { buildFilesystemView, resolveVisiblePathInView } from './visibility.js';
 import { npmPolicy } from './policies/npm.js';
 import { pnpmPolicy } from './policies/pnpm.js';
@@ -113,6 +112,48 @@ function findInPath(cmd) {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const __packageRoot = dirname(__dirname); // npm/src/index.js -> npm/ -> package root
+
+// The members of the list settings that the engine knows. Contract 2 refuses
+// any other.
+const URL_RULE_FIELDS = ['protocol', 'host', 'port', 'pathPrefix', 'methods'];
+const LOCK_FIELDS = ['path', 'exclusive'];
+const FILTER_FIELDS = ['program', 'path', 'policy'];
+const BIND_FIELDS = ['fd', 'target', 'readOnly'];
+
+/** The members of `object` that are named in `fields`. */
+function pick(object, fields) {
+  return Object.fromEntries(fields.filter((f) => object?.[f] !== undefined).map((f) => [f, object[f]]));
+}
+
+/** `path` as an absolute path, or as it is when it is empty or not set. */
+function absolutePath(path) {
+  return path ? resolve(path) : path;
+}
+
+/** The folders of the Node.js installation, under its path and its real path. */
+function nodeRuntimeDirs() {
+  const dirs = new Set();
+  for (const locate of [() => process.execPath, () => realpathSync(process.execPath)]) {
+    try {
+      const bin = dirname(locate());
+      dirs.add(bin);
+      dirs.add(bin.replace(/bin$/, 'lib'));
+    } catch {}
+  }
+  return Array.from(dirs);
+}
+
+/** Whether a component of `path` starts with a dot. */
+function isHiddenPath(path) {
+  // Windows paths use either separator.
+  return (process.platform === 'win32' ? /(^|[\\/])\.[^\\/]+/ : /(^|\/)\.[^/]+/).test(path);
+}
+
+/** Whether `path` is one of `dirs` or below one. */
+function isWithin(path, dirs) {
+  return dirs.some((dir) => path === dir || path.startsWith(dir + '/') ||
+    (process.platform === 'win32' && path.toLowerCase().startsWith(dir.toLowerCase() + '\\')));
+}
 
 /** How much longer than the command the engine may take to end. */
 const GRACE_MS = 2000;
@@ -2341,7 +2382,44 @@ export class SaferExec extends EventEmitter {
   }
 
   /**
-   * Compute the read and write paths sent to the engine: the configured paths
+   * The grants that are sent to the engine: the configured paths and the
+   * folders of the Node.js installation, which the engine does not add on its
+   * own. Those of them that are hidden are named, so that the engine keeps
+   * them.
+   *
+   * @param {object|null} settings - The registry settings of the run
+   * @returns {{ readPaths: string[], writePaths: string[], hiddenReadPaths: string[], settingsPaths: string[] }}
+   */
+  _engineGrants(settings) {
+    const absolute = (paths) => paths.filter(Boolean).map(absolutePath);
+    const nodeDirs = nodeRuntimeDirs();
+    const readPaths = Array.from(new Set([...absolute(this._readPaths), ...nodeDirs.filter((d) => existsSync(d))]));
+    const hiddenReadPaths = this._allowHidden
+      ? []
+      : readPaths.filter((p) => isHiddenPath(p) && isWithin(p, nodeDirs) && existsSync(p));
+    return {
+      readPaths,
+      writePaths: Array.from(new Set(absolute(this._writePaths))),
+      hiddenReadPaths,
+      settingsPaths: settings?.paths ?? [],
+    };
+  }
+
+  /**
+   * A path that is written relative is meant from the command's working
+   * directory. A name without a separator is left alone.
+   *
+   * @param {string} entry - A program name, a path or "*"
+   * @returns {string}
+   */
+  _fromWorkingDir(entry) {
+    const separator = process.platform === 'win32' ? /[\\/:]/ : /\//;
+    return typeof entry === 'string' && separator.test(entry) ? resolve(this._workingDir, entry) : entry;
+  }
+
+  /**
+   * Compute the read and write paths that the engine makes of the grants, for
+   * {@link filesystemView}: the configured paths
    * plus the working directory, the Linux system directories and the Node.js
    * runtime directories, without paths that do not exist and, unless hidden
    * paths are allowed, without hidden ones.
@@ -2370,6 +2448,9 @@ export class SaferExec extends EventEmitter {
         // Public SSL/TLS root certificates (required for secure outgoing requests)
         '/etc/ssl',
         '/etc/pki',
+
+        // Included by the OpenSSL configuration of Fedora, RHEL and their relatives
+        '/etc/crypto-policies',
 
         // System runtime configs and system release identifiers
         '/etc/alternatives',
@@ -2418,59 +2499,22 @@ export class SaferExec extends EventEmitter {
       }
     }
 
-    // Always ensure the Node.js runtime directories (raw and resolved realpath) are readable
-    // to allow executing Node.js under the sandbox.
-    try {
-      const nodeBinDir = dirname(process.execPath);
-      const nodeLibDir = nodeBinDir.replace(/bin$/, 'lib');
-      if (!effectiveReadPaths.includes(nodeBinDir)) {
-        effectiveReadPaths.push(nodeBinDir);
+    for (const dir of nodeRuntimeDirs()) {
+      if (!effectiveReadPaths.includes(dir)) {
+        effectiveReadPaths.push(dir);
       }
-      if (!effectiveReadPaths.includes(nodeLibDir)) {
-        effectiveReadPaths.push(nodeLibDir);
-      }
-    } catch {}
+    }
 
-    try {
-      const nodeRealBinDir = dirname(realpathSync(process.execPath));
-      const nodeRealLibDir = nodeRealBinDir.replace(/bin$/, 'lib');
-      if (!effectiveReadPaths.includes(nodeRealBinDir)) {
-        effectiveReadPaths.push(nodeRealBinDir);
-      }
-      if (!effectiveReadPaths.includes(nodeRealLibDir)) {
-        effectiveReadPaths.push(nodeRealLibDir);
-      }
-    } catch {}
-
-    // Leave out paths that do not exist, which the engine would warn about,
+    // Leave out paths that do not exist, which the engine drops,
     // and make the others absolute, as rules and mounts need them.
     const existing = (paths) => paths.filter(p => p && existsSync(p)).map(p => isAbsolute(p) ? p : resolve(p));
     effectiveReadPaths = existing(effectiveReadPaths);
     let effectiveWritePaths = existing(this._writePaths);
 
     if (!this._allowHidden) {
-      // Windows paths use either separator.
-      const hiddenRegex = process.platform === 'win32' ? /(^|[\\/])\.[^\\/]+/ : /(^|\/)\.[^\/]+/;
-      const nodeDirs = new Set();
-      try {
-        const rawBin = dirname(process.execPath);
-        nodeDirs.add(rawBin);
-        nodeDirs.add(rawBin.replace(/bin$/, 'lib'));
-      } catch {}
-      try {
-        const realBin = dirname(realpathSync(process.execPath));
-        nodeDirs.add(realBin);
-        nodeDirs.add(realBin.replace(/bin$/, 'lib'));
-      } catch {}
-
-      effectiveReadPaths = effectiveReadPaths.filter(p => {
-        const isNodeDir = Array.from(nodeDirs).some(nd => p === nd || p.startsWith(nd + '/') || (process.platform === 'win32' && p.toLowerCase().startsWith(nd.toLowerCase() + '\\')));
-        if (isNodeDir) {
-          return true;
-        }
-        return !hiddenRegex.test(p);
-      });
-      effectiveWritePaths = effectiveWritePaths.filter(p => !hiddenRegex.test(p));
+      const nodeDirs = nodeRuntimeDirs();
+      effectiveReadPaths = effectiveReadPaths.filter((p) => isWithin(p, nodeDirs) || !isHiddenPath(p));
+      effectiveWritePaths = effectiveWritePaths.filter((p) => !isHiddenPath(p));
     }
 
     // Registry configuration files are granted after the hidden-path filter,
@@ -2561,44 +2605,15 @@ export class SaferExec extends EventEmitter {
         );
       }
     }
-    const {
-      readPaths: effectiveReadPaths,
-      writePaths: effectiveWritePaths,
-      settingsPaths,
-    } = this._effectivePaths();
+    const grants = this._engineGrants(settings);
 
-    const effectiveBlockExec = [...this._blockExec];
-    // Forbid the sandboxed command from re-running safer-exec itself. Not on
-    // Windows: a container cannot create another container (the OS refuses
-    // to make a security environment from inside one), and a container can
-    // start any program it can read, so these entries would only be reported
-    // as unenforceable and fail every strict run.
-    const blockSelf = process.platform !== 'win32';
-    if (blockSelf) {
-      try {
-        const { resolveBinaryPath } = await import('./runner.js');
-        const binPath = resolveBinaryPath();
-        if (binPath && !effectiveBlockExec.includes(binPath)) {
-          effectiveBlockExec.push(binPath);
-        }
-      } catch {}
-    }
-
-    const pathEnv = blockSelf ? process.env.PATH || '' : '';
-    for (const p of pathEnv.split(':')) {
-      if (!p) continue;
-      for (const name of ['safer-exec', 'safer-exec-rt']) {
-        try {
-          const fullPath = join(p, name);
-          if (existsSync(fullPath) && !effectiveBlockExec.includes(fullPath)) {
-            effectiveBlockExec.push(fullPath);
-          }
-        } catch {}
-      }
-    }
-    for (const name of blockSelf ? ['safer-exec', 'safer-exec-rt'] : []) {
-      if (!effectiveBlockExec.includes(name)) {
-        effectiveBlockExec.push(name);
+    // The engine blocks itself and safer-exec by name. With another engine in
+    // use, the one of this package is blocked too.
+    const blockExec = this._blockExec.filter(Boolean).map((entry) => this._fromWorkingDir(entry));
+    if (this._binaryPath && process.platform !== 'win32') {
+      const packaged = resolveBinaryPath();
+      if (packaged && isAbsolute(packaged) && !blockExec.includes(packaged)) {
+        blockExec.push(packaged);
       }
     }
 
@@ -2609,6 +2624,7 @@ export class SaferExec extends EventEmitter {
         executionCmd = realpathSync(located);
       } catch {}
     }
+    executionCmd = this._fromWorkingDir(executionCmd);
 
     const finalEnv = {
       ...this._env,
@@ -2640,25 +2656,17 @@ export class SaferExec extends EventEmitter {
         settingsEnvs.push(name);
       }
     }
-    // Strip loader-control variables (DYLD_*, LD_*, NODE_OPTIONS, ...) before
-    // they reach the sandboxed process; naming one in allowEnvs is the
-    // explicit opt-in. The Go engine repeats this filtering as a backstop.
-    const sanitizedEnv = stripDangerousEnv(finalEnv, this._allowEnvs);
-    for (const k of Object.keys(finalEnv)) {
-      if (!(k in sanitizedEnv)) {
-        delete finalEnv[k];
-      }
-    }
-    finalEnv.RUNNING_IN_SAFER_EXEC_SANDBOX = 'true';
-
-    // Build the config object
+    // The engine adds what every client needs: the working directory and the
+    // system's base paths, the filtering of the environment, the block on
+    // itself, and it leaves out missing and hidden grants (contract/README.md).
     const config = {
       cmd: executionCmd,
       args,
       env: finalEnv,
-      readPaths: effectiveReadPaths,
-      writePaths: effectiveWritePaths,
-      settingsPaths,
+      readPaths: grants.readPaths,
+      writePaths: grants.writePaths,
+      hiddenReadPaths: grants.hiddenReadPaths,
+      settingsPaths: grants.settingsPaths,
       settingsEnvs,
       allowHosts,
       allowIPs: this._allowIPs,
@@ -2673,19 +2681,19 @@ export class SaferExec extends EventEmitter {
       maxReadBps: this._maxReadBps,
       maxWriteBps: this._maxWriteBps,
       timeoutMs: this._timeoutMs,
-      workingDir: this._workingDir,
+      workingDir: resolve(this._workingDir),
       enableAudit: this._enableAudit || this._traceLibraries || this._traceHTTPURLs || this._traceCrypto,
       enableDiff: this._enableDiff,
       enableLearn: this._enableLearn,
       enableDryRun: this._enableDryRun,
-      allowExec: this._allowExec,
-      blockExec: effectiveBlockExec,
+      allowExec: this._allowExec.filter(Boolean).map((entry) => this._fromWorkingDir(entry)),
+      blockExec,
       blockFork: this._blockFork,
       traceExec: this._traceExec,
       dumpProfile: this._dumpProfile,
       validateProfile: this._validateProfile,
       strict: this._strict,
-      policyFilePath: this._policyFilePath,
+      policyFilePath: absolutePath(this._policyFilePath),
       allowCrypto: this._allowCrypto,
       blockCrypto: this._blockCrypto,
       blockCryptoEntropy: this._blockCryptoEntropy,
@@ -2695,14 +2703,14 @@ export class SaferExec extends EventEmitter {
       blockTPM: this._blockTPM,
       spoofAntiVM: this._spoofAntiVM,
       traceLibraries: this._traceLibraries,
-      traceTempDir: this._traceTempDir,
+      traceTempDir: absolutePath(this._traceTempDir),
       traceHTTPURLs: this._traceHTTPURLs,
       traceCrypto: this._traceCrypto,
       allowCiphers: this._allowCiphers,
-      cbomOutputPath: this._cbomOutputPath,
+      cbomOutputPath: absolutePath(this._cbomOutputPath),
       fetchTLS13Chains: this._fetchTLS13Chains,
       cryptoProbeMode: this._cryptoProbeMode,
-      allowURLRules: this._allowURLRules,
+      allowURLRules: this._allowURLRules.map((rule) => pick(rule, URL_RULE_FIELDS)),
       allowEnvs: this._allowEnvs,
       blockInterpreters: this._blockInterpreters,
       denyPersistenceWrites: this._denyPersistenceWrites,
@@ -2716,17 +2724,20 @@ export class SaferExec extends EventEmitter {
       setUpDev: this._setUpDev,
       dieWithParent: this._dieWithParent,
       newSession: this._newSession,
-      tmpOverlayPaths: this._tmpOverlayPaths,
-      lockFiles: this._lockFiles,
+      tmpOverlayPaths: this._tmpOverlayPaths.filter(Boolean).map(absolutePath),
+      lockFiles: this._lockFiles.map((lock) => ({ ...pick(lock, LOCK_FIELDS), path: absolutePath(lock.path) })),
       bindUseFd: this._bindUseFd,
-      seccompFilters: this._seccompFilters,
+      seccompFilters: this._seccompFilters.map((filter) => ({
+        ...pick(filter, FILTER_FIELDS),
+        ...(filter.path && { path: absolutePath(filter.path) }),
+      })),
       useReaper: this._useReaper,
       procHardening: this._procHardening,
       submountEnforce: this._submountEnforce,
       protectSystem: this._protectSystem,
       protectHome: this._protectHome,
       privateTmp: this._privateTmp,
-      bindFds: this._bindFds,
+      bindFds: this._bindFds.map((bind) => ({ ...pick(bind, BIND_FIELDS), target: absolutePath(bind.target) })),
       mapToTargetUid: this._mapToTargetUid,
       allowUserns: this._allowUserns,
       allowChrootFallback: this._allowChrootFallback,
@@ -2737,8 +2748,9 @@ export class SaferExec extends EventEmitter {
 
     // Recorded before the engine starts, so the workload cannot influence how
     // the roots resolve.
+    const effective = this._effectivePaths();
     this._lastFilesystemView = buildFilesystemView(
-      this._filesystemViewInput(config.readPaths, config.writePaths, config.cmd, config.settingsPaths)
+      this._filesystemViewInput(effective.readPaths, effective.writePaths, config.cmd, effective.settingsPaths)
     );
 
     const effectiveTimeout = this._timeoutMs;

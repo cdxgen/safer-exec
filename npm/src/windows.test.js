@@ -302,8 +302,8 @@ describe('Windows engine (MXC)', { skip: !isWindows && 'Windows only' }, () => {
     try {
       const res = await new SaferExec().workingDir(dir).blockJIT().strict().run('cmd.exe', ['/c', 'echo x']);
       strict.notEqual(res.exitCode, 0);
-      strict.ok(res.messages?.some((m) => m.level === 'error' && /not enforceable on Windows/.test(m.text)), JSON.stringify(res.messages));
-      strict.doesNotMatch(res.stderr, /not enforceable on Windows/);
+      strict.ok(res.messages?.some((m) => m.level === 'error' && /cannot be applied in full, missing: block-jit/.test(m.text)), JSON.stringify(res.messages));
+      strict.doesNotMatch(res.stderr, /cannot be applied in full/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

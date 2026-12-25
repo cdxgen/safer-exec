@@ -199,5 +199,9 @@ func dedupeStrings(in []string) []string {
 // wrapper adds such entries to every run.
 func namesEngine(entry string) bool {
 	base := filepath.Base(entry)
-	return base == "safer-exec" || strings.HasPrefix(base, "safer-exec-rt")
+	if base == "safer-exec" || strings.HasPrefix(base, "safer-exec-rt") {
+		return true
+	}
+	self, err := os.Executable()
+	return err == nil && filepath.IsAbs(entry) && resolvePath(entry) == resolvePath(self)
 }

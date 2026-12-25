@@ -90,6 +90,7 @@ func run(cfg config.ExecConfig) error {
 		}
 
 		if cfg.StrictFIPS && fipsVal != "1" {
+			contract2.note("strictFIPS: the host does not run in FIPS mode")
 			emitFIPSViolation("macOS host is not running in FIPS-compliant mode")
 			if cfg.Strict {
 				return fmt.Errorf("FIPS strict enforcement failed: macOS has FIPSMode disabled")
@@ -101,11 +102,18 @@ func run(cfg config.ExecConfig) error {
 
 	// Handle learning mode separately
 	if cfg.EnableLearn {
+		contract2.miss("sandbox", "a learning run allows what it records")
+		if err := publishBeforeStart(cfg); err != nil {
+			return err
+		}
 		return runLearn(cfg, signals)
 	}
 
 	// Handle dry-run mode
 	if cfg.EnableDryRun {
+		if err := publishBeforeStart(cfg); err != nil {
+			return err
+		}
 		return runDryRun(cfg, signals)
 	}
 
@@ -128,6 +136,7 @@ func run(cfg config.ExecConfig) error {
 			if cfg.Strict {
 				return fmt.Errorf("egress proxy unavailable: %w", err)
 			}
+			contract2.miss("egress-proxy", "the egress proxy could not be started")
 			warnf("egress proxy unavailable (%v); falling back to port-only egress confinement", err)
 		} else {
 			proxy = p
@@ -244,11 +253,17 @@ func run(cfg config.ExecConfig) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
+	noteNetworkGaps(cfg, proxy != nil, true)
+	if err := publishBeforeStart(cfg); err != nil {
+		return err
+	}
+
 	auditStartedAt := time.Now()
 	end, err := signals.supervise(cmd, cfg)
 	if err != nil {
 		return err
 	}
+	noteCommandEnd(end, true)
 	if end.pid == 0 {
 		return end.err()
 	}
@@ -320,10 +335,14 @@ func checkUnsupported(cfg config.ExecConfig) error {
 	note(&others, "allowChrootFallback", cfg.AllowChrootFallback)
 	note(&others, "jsonStatusFd", cfg.JsonStatusFd > 0)
 
+	for _, name := range restrictions {
+		contract2.miss(protectionNames[name], "macOS cannot apply "+name)
+	}
+
 	// allowURLRules has a warning of its own.
 	if cfg.Strict {
 		refused := restrictions
-		note(&refused, "allowURLRules", len(cfg.AllowURLRules) > 0)
+		note(&refused, "allowURLRules", len(cfg.AllowURLRules) > 0 && !contract2.accepts("url-rules"))
 		if len(refused) > 0 {
 			return fmt.Errorf("strict mode: macOS cannot apply %s", strings.Join(refused, ", "))
 		}
@@ -334,6 +353,39 @@ func checkUnsupported(cfg config.ExecConfig) error {
 	return nil
 }
 
+// protectionNames are the names in the isolation record of the settings that
+// restrict a command and that macOS cannot apply.
+var protectionNames = map[string]string{
+	"maxReadIOPS": "resource-limits", "maxWriteIOPS": "resource-limits",
+	"maxReadBps": "resource-limits", "maxWriteBps": "resource-limits",
+	"blockJIT": "block-jit", "seccompFilters": "seccomp-filters",
+	"protectSystem": "protect-system", "protectHome": "protect-home",
+	"privateTmp": "private-tmp", "procHardening": "proc-hardening",
+	"submountEnforce": "submount-readonly", "tmpOverlayPaths": "tmp-overlay",
+	"lockFiles": "lock-files", "bindFds": "bind-fds",
+}
+
+// publishBeforeStart writes the isolation record. Under contract 2 the command
+// has to be there first: sandbox-exec would end with a status of its own for
+// one that is missing.
+func publishBeforeStart(cfg config.ExecConfig) error {
+	if !contract2.enabled() {
+		return nil
+	}
+	if _, err := exec.LookPath(cfg.Cmd); err != nil {
+		return fmt.Errorf("finding the command: %w", err)
+	}
+	for _, entry := range cfg.AllowListen {
+		if _, exact := seatbeltListenAddress(entry); !exact {
+			contract2.miss("listen-address", fmt.Sprintf("macOS cannot limit listening to the address in %q", entry))
+		}
+	}
+	if !hasWildcard(cfg.BlockExec) && len(blockedShared) > 0 {
+		contract2.miss("block-exec", "blockExec cannot stop programs that share their file with other commands")
+	}
+	return publishIsolation(cfg)
+}
+
 // checkEnforceable refuses a strict run whose profile would be weaker than cfg
 // asks for.
 func checkEnforceable(cfg config.ExecConfig) error {
@@ -341,7 +393,7 @@ func checkEnforceable(cfg config.ExecConfig) error {
 		return nil
 	}
 	for _, entry := range cfg.AllowListen {
-		if _, exact := seatbeltListenAddress(entry); !exact {
+		if _, exact := seatbeltListenAddress(entry); !exact && !contract2.accepts("listen-address") {
 			return fmt.Errorf("strict mode: macOS cannot limit listening to the address in %q, only to localhost", entry)
 		}
 	}
@@ -559,6 +611,7 @@ func runLearn(cfg config.ExecConfig, signals signalWatch) error {
 	if err != nil {
 		return err
 	}
+	noteCommandEnd(end, false)
 	if end.signal != 0 {
 		return end.err()
 	}
@@ -656,6 +709,7 @@ func runDryRun(cfg config.ExecConfig, signals signalWatch) error {
 	if err != nil {
 		return fmt.Errorf("starting dry-run: %w", err)
 	}
+	noteCommandEnd(end, false)
 	if end.signal != 0 {
 		return end.err()
 	}
@@ -945,6 +999,7 @@ func setResourceLimits(cfg config.ExecConfig) error {
 		return errors.Join(failures...)
 	}
 	for _, err := range failures {
+		contract2.miss("resource-limits", err.Error())
 		warnf("%v", err)
 	}
 	return nil
@@ -1149,9 +1204,14 @@ func blockExecPrograms(cfg config.ExecConfig) (programs, shared []string) {
 	return programs, shared
 }
 
+// blockedShared are the programs of the profile's blockExec that cannot be
+// blocked, for the isolation record.
+var blockedShared []string
+
 // writeBlockExec blocks the programs that the blockExec entries of cfg stand for.
 func writeBlockExec(sb *strings.Builder, cfg config.ExecConfig, resolvedCmd string) {
 	programs, shared := blockExecPrograms(cfg)
+	blockedShared = shared
 	warnUnknownBlocked(cfg)
 	for _, path := range shared {
 		warnf("blockExec: %s shares its file with other commands and can still be started", path)
@@ -1200,7 +1260,7 @@ func withResolved(paths []string) []string {
 
 // pathGrants are the path grants of a run, as given and resolved.
 type pathGrants struct {
-	workingDir, read, write, settings []string
+	workingDir, read, write, settings, hidden []string
 }
 
 // systemReadPaths can be read in every run.
@@ -1227,6 +1287,7 @@ func resolveGrants(cfg config.ExecConfig) pathGrants {
 		read:       f.resolve("read path", cfg.ReadPaths, f.readable),
 		write:      f.resolve("write path", cfg.WritePaths, f.writable),
 		settings:   f.resolve("settings path", cfg.SettingsPaths, f.readable),
+		hidden:     f.resolve("hidden read path", contract2.limits.HiddenRead, f.readable),
 	}
 }
 
@@ -1490,12 +1551,14 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 	if !cfg.AllowHidden {
 		sb.WriteString("(deny file-read* (regex #\"/\\.[^/]+\"))\n")
 		sb.WriteString("(deny file-write* (regex #\"/\\.[^/]+\"))\n")
+		writeHiddenRules(&sb, cfg, grants)
 	}
 
 	// Registry configuration files are usually hidden, so these allows come
 	// after the hidden-path denies. The write denies keep them read-only even
 	// inside a write grant. The sensitive-location denies below still win.
 	writeSettingsRules(&sb, grants.settings)
+	writeProtectedRules(&sb, writableOnDarwin(cfg, grants))
 
 	// The default system read paths above (/Library, /private/var, /private/etc)
 	// are broad so that ordinary tooling can resolve DNS, load frameworks, and
@@ -1621,6 +1684,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 			sb.WriteString("(trace file-read*)\n")
 			sb.WriteString("(trace file-write*)\n")
 		}
+		writeSocketRules(&sb)
 		return sb.String()
 	}
 
@@ -1682,6 +1746,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 		sb.WriteString("(trace file-write*)\n")
 		sb.WriteString("(trace network-outbound)\n")
 	}
+	writeSocketRules(&sb)
 
 	return sb.String()
 }
@@ -1690,16 +1755,85 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 // a whole subtree for a directory, the single file otherwise. Tools resolve
 // these paths component by component, so their parents stay visible to stat.
 func writeSettingsRules(sb *strings.Builder, paths []string) {
+	writeReadRules(sb, paths)
 	for _, p := range paths {
-		filter := "literal"
-		if info, err := os.Stat(p); err == nil && info.IsDir() {
-			filter = "subpath"
-		}
-		sb.WriteString(fmt.Sprintf("(allow file-read* (%s %q))\n", filter, p))
-		sb.WriteString(fmt.Sprintf("(deny file-write* (%s %q))\n", filter, p))
+		fmt.Fprintf(sb, "(deny file-write* (%s %q))\n", pathFilter(p), p)
+	}
+}
+
+// writeReadRules lets the command read each path, and see its parents.
+func writeReadRules(sb *strings.Builder, paths []string) {
+	for _, p := range paths {
+		fmt.Fprintf(sb, "(allow file-read* (%s %q))\n", pathFilter(p), p)
 		for dir := filepath.Dir(p); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-			sb.WriteString(fmt.Sprintf("(allow file-read-metadata (literal %q))\n", dir))
+			fmt.Fprintf(sb, "(allow file-read-metadata (literal %q))\n", dir)
 		}
+	}
+}
+
+// pathFilter is the filter that matches all of path.
+func pathFilter(path string) string {
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return "subpath"
+	}
+	return "literal"
+}
+
+// writeHiddenRules opens the hidden paths that contract 2 exempts, after the
+// rules that deny all of them: those of hiddenReadPaths for reading, and below
+// the folders of allowHiddenBelow whatever a grant covers.
+func writeHiddenRules(sb *strings.Builder, cfg config.ExecConfig, grants pathGrants) {
+	writeReadRules(sb, grants.hidden)
+	write := writableOnDarwin(cfg, grants)
+	read := slices.Concat(grants.workingDir, grants.read, write)
+	// common returns the paths that lie both in a grant and in a folder.
+	common := func(granted []string) []string {
+		var out []string
+		for _, dir := range withResolved(contract2.limits.HiddenBelow) {
+			for _, grant := range granted {
+				if withinAny(grant, []string{dir}) {
+					out = append(out, grant)
+				} else if withinAny(dir, []string{grant}) {
+					out = append(out, dir)
+				}
+			}
+		}
+		return dedupeStrings(out)
+	}
+	writeReadRules(sb, common(read))
+	for _, p := range common(write) {
+		fmt.Fprintf(sb, "(allow file-write* (%s %q))\n", pathFilter(p), p)
+	}
+}
+
+// writableOnDarwin returns the write grants with the temporary folders.
+func writableOnDarwin(cfg config.ExecConfig, grants pathGrants) []string {
+	if cfg.NoDefaultTmp {
+		return grants.write
+	}
+	return slices.Concat(grants.write, withResolved([]string{"/private/tmp", "/tmp", os.TempDir()}))
+}
+
+// writeProtectedRules keeps the readOnlyPaths and deniedPaths of contract 2 as
+// they are inside a grant. The folders between a path and the grant cannot be
+// moved away either, since the rules go by the path.
+func writeProtectedRules(sb *strings.Builder, write []string) {
+	readOnly, denied := withResolved(contract2.limits.ReadOnly), withResolved(contract2.limits.Denied)
+	for _, p := range slices.Concat(readOnly, denied) {
+		fmt.Fprintf(sb, "(deny file-write* (%s %q))\n", pathFilter(p), p)
+		for dir := filepath.Dir(p); withinAny(dir, write); dir = filepath.Dir(dir) {
+			fmt.Fprintf(sb, "(deny file-write-unlink (literal %q))\n", dir)
+		}
+	}
+	for _, p := range denied {
+		fmt.Fprintf(sb, "(deny file-read* (%s %q))\n", pathFilter(p), p)
+	}
+}
+
+// writeSocketRules lets the command connect to the unixSockets of contract 2.
+func writeSocketRules(sb *strings.Builder) {
+	for _, p := range withResolved(contract2.limits.Sockets) {
+		fmt.Fprintf(sb, "(allow network-outbound (literal %q))\n", p)
 	}
 }
 

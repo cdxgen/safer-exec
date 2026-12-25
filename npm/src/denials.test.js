@@ -76,6 +76,22 @@ describe('reportDenials', () => {
     assert.deepEqual([entry.operation, entry.host, entry.port], ['network-connect', 'refused.invalid', 443]);
   });
 
+  it('writes the report to a file and keeps the exit status on Windows', {
+    skip: platform() !== 'win32' ? 'Windows only' : !existsSync(resolveBinaryPath() ?? '') && 'no engine binary',
+  }, (t) => {
+    const out = join(folder(t), 'denials.json');
+    const plain = spawnSync(process.execPath, [cli, '--', 'cmd.exe', '/c', 'exit 7'], { encoding: 'utf-8' });
+    if (plain.status !== 7) {
+      // No container can be made on this host.
+      t.skip(plain.stderr);
+      return;
+    }
+    const run = spawnSync(process.execPath,
+      [cli, `--denials-output-file=${out}`, '--', 'cmd.exe', '/c', 'exit 7'], { encoding: 'utf-8' });
+    assert.equal(run.status, 7, run.stderr);
+    assert.ok(JSON.parse(readFileSync(out, 'utf-8')).coverage);
+  });
+
   it('writes the report to a file from the CLI', { skip }, (t) => {
     const dir = folder(t);
     const out = join(dir, 'denials.json');

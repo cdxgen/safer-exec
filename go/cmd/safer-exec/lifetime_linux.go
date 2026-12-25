@@ -18,11 +18,16 @@ import (
 	"runtime"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
 )
+
+// timeoutExitCode is the engine's exit code of a run that it stopped at the
+// timeout, as on macOS.
+const timeoutExitCode = 124
 
 // envLifelineFd names the descriptor on which a supervisor reads the lifeline.
 const envLifelineFd = "SAFER_EXEC_LIFELINE_FD"
@@ -38,13 +43,21 @@ type lifetime struct {
 	signals chan os.Signal
 	pipes   chan os.Signal
 	done    chan struct{}
+	// timer stops a run of contract 2 at its timeout, and expired is set when
+	// it did.
+	timer   *time.Timer
+	expired atomic.Bool
 }
 
 // newLifetime has SIGTERM, SIGINT and SIGHUP stop the run instead of ending
 // the engine, and has the kernel send SIGUSR1 when the engine's parent
 // dies, which counts as SIGTERM.
+//
+// Under contract 2 it also stops a run at cfg's timeout, with or without
+// dieWithParent.
 func newLifetime(cfg config.ExecConfig) (*lifetime, error) {
-	if !cfg.DieWithParent {
+	timeout := contract2.enabled() && cfg.TimeoutMs > 0
+	if !cfg.DieWithParent && !timeout {
 		return nil, nil
 	}
 	r, w, err := os.Pipe()
@@ -56,6 +69,14 @@ func newLifetime(cfg config.ExecConfig) (*lifetime, error) {
 		signals: make(chan os.Signal, 4),
 		pipes:   make(chan os.Signal, 1),
 		done:    make(chan struct{}),
+	}
+	if timeout {
+		l.timer = time.AfterFunc(time.Duration(cfg.TimeoutMs)*time.Millisecond, l.expire)
+	}
+	if !cfg.DieWithParent {
+		l.signals = nil
+		close(l.done)
+		return l, nil
 	}
 	// A caller that ignores SIGINT or SIGHUP, as nohup does, keeps doing so.
 	signal.Notify(l.signals, syscall.SIGTERM, syscall.SIGUSR1)
@@ -93,6 +114,31 @@ func newLifetime(cfg config.ExecConfig) (*lifetime, error) {
 	return l, nil
 }
 
+// expire stops the run because its time is up.
+func (l *lifetime) expire() {
+	if l.signal.CompareAndSwap(0, int32(syscall.SIGKILL)) {
+		l.expired.Store(true)
+		l.w.Close()
+	}
+}
+
+// disarm keeps the timeout from stopping a run that has ended.
+func (l *lifetime) disarm() {
+	if l != nil && l.timer != nil {
+		l.timer.Stop()
+	}
+}
+
+// note records for the report why the run was stopped.
+func (l *lifetime) note() {
+	if l.expired.Load() {
+		commandTimedOut()
+		commandSignal(int(syscall.SIGKILL))
+		return
+	}
+	engineStopped()
+}
+
 // stop ends the lifeline, once.
 func (l *lifetime) stop(s syscall.Signal) {
 	if l.signal.CompareAndSwap(0, int32(s)) {
@@ -110,6 +156,9 @@ func (l *lifetime) stopped() syscall.Signal {
 
 // err returns the result of a stopped run: 128 plus the signal, else nil.
 func (l *lifetime) err() error {
+	if l != nil && l.expired.Load() {
+		return &ExitError{Code: timeoutExitCode}
+	}
 	if s := l.stopped(); s != 0 {
 		return &ExitError{Code: 128 + int(s)}
 	}
@@ -146,6 +195,12 @@ func (l *lifetime) supervise(cmd *exec.Cmd) {
 
 func (l *lifetime) close() {
 	if l == nil {
+		return
+	}
+	l.disarm()
+	if l.signals == nil {
+		l.w.Close()
+		l.r.Close()
 		return
 	}
 	_ = unix.Prctl(unix.PR_SET_PDEATHSIG, 0, 0, 0, 0)

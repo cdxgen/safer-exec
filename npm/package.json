@@ -9,12 +9,15 @@
   "exports": {
     ".": "./src/index.js",
     "./hooks": "./src/hooks.js",
-    "./harnesses": "./src/harnesses/index.js"
+    "./harnesses": "./src/harnesses/index.js",
+    "./contract/*": "./contract/*"
   },
   "files": [
-    "src/"
+    "src/",
+    "contract/"
   ],
   "scripts": {
+    "prepack": "node -e \"const fs = require('node:fs'); fs.rmSync('contract', { recursive: true, force: true }); fs.cpSync('../contract', 'contract', { recursive: true })\"",
     "test": "node --test src/**/*.test.js",
     "test:unit": "node --test src/**/*.test.js",
     "test:integration": "node --test ../tests/integration.test.js",

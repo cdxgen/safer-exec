@@ -1,7 +1,7 @@
 // Package main is the entrypoint for the safer-exec Go binary.
-// It reads a JSON ExecConfig from stdin and delegates to the
-// platform-specific engine (darwin or linux) to execute the
-// sandboxed command.
+// It reads a JSON config from stdin, a descriptor or a file and delegates to
+// the platform-specific engine to execute the sandboxed command.
+// contract/README.md describes the config and the report.
 //
 // Usage:
 //
@@ -45,6 +45,7 @@ import (
 	"syscall"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
+	"github.com/cdxgen/safer-exec/go/internal/contract"
 )
 
 // version is the engine's release, reported by --version and in the CBOM.
@@ -142,13 +143,40 @@ func main() {
 		return
 	}
 
+	if len(os.Args) > 1 && os.Args[1] == describeArg {
+		if err := describe(os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "safer-exec: %v\n", err)
+			os.Exit(contract.EngineFailureCode)
+		}
+		return
+	}
+
+	if req, ok, err := configFileRequest(os.Args[1:]); ok {
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "safer-exec: invalid config: %v\n", err)
+			os.Exit(contract.EngineFailureCode)
+		}
+		os.Exit(runContract2(req))
+	}
+
 	// The config comes on stdin, or on an inherited descriptor, which leaves
 	// stdin to the command.
-	cfg, err := loadConfig(os.Args[1:])
+	raw, fromFd, err := configBytes(os.Args[1:])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "safer-exec: invalid config: %v\n", err)
 		os.Exit(1)
 	}
+	// A config that asks for contract 2, or for a contract that this engine
+	// does not have, is read by the rules of contract 2.
+	if sel, selErr := contract.Select(raw); sel.Version == 2 || selErr != nil {
+		os.Exit(runContract2(invocation{raw: raw, stdinTaken: !fromFd}))
+	}
+	cfg, err := parseConfig(raw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "safer-exec: invalid config: %v\n", err)
+		os.Exit(1)
+	}
+	cfg.InheritStdin = fromFd
 
 	if err := openReport(cfg.ReportFd); err != nil {
 		fmt.Fprintf(os.Stderr, "safer-exec: %v\n", reportOpenError(err))
@@ -201,27 +229,33 @@ func checkSensitiveEnv(env map[string]string) {
 // configFdArg names the descriptor to read the config from.
 const configFdArg = "--config-fd="
 
-// loadConfig reads the config from the descriptor that args name, and then the
-// command gets the engine's stdin, or from stdin.
-func loadConfig(args []string) (config.ExecConfig, error) {
+// configBytes reads the config from the descriptor that args name, and then
+// fromFd is set and the command gets the engine's stdin, or from stdin.
+func configBytes(args []string) (raw []byte, fromFd bool, err error) {
 	if len(args) == 0 || !strings.HasPrefix(args[0], configFdArg) {
-		cfg, err := readConfig(os.Stdin)
-		cfg.InheritStdin = false
-		return cfg, err
+		raw, err = readConfigBytes(os.Stdin)
+		return raw, false, err
 	}
 	fd, err := strconv.Atoi(strings.TrimPrefix(args[0], configFdArg))
 	if err != nil || fd < 3 {
-		return config.ExecConfig{}, fmt.Errorf("invalid argument %s", args[0])
+		return nil, false, fmt.Errorf("invalid argument %s", args[0])
 	}
 	f, err := inheritedFile(fd, "config")
 	if err != nil {
-		return config.ExecConfig{}, err
+		return nil, false, err
 	}
 	// Closed before anything is started, so nothing inherits it.
 	defer f.Close()
-	cfg, err := readConfig(f)
-	cfg.InheritStdin = true
-	return cfg, err
+	raw, err = readConfigBytes(f)
+	return raw, true, err
+}
+
+func readConfigBytes(r io.Reader) ([]byte, error) {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("reading the config: %w", err)
+	}
+	return raw, nil
 }
 
 // giveStdin passes the engine's stdin on to cmd when the config did not come
@@ -232,14 +266,18 @@ func giveStdin(cmd *exec.Cmd, cfg config.ExecConfig) {
 	}
 }
 
-// readConfig parses the JSON ExecConfig.
-// It validates required fields and returns a populated config struct.
+// readConfig reads and parses a config of contract 1.
 func readConfig(r io.Reader) (config.ExecConfig, error) {
-	raw, err := io.ReadAll(r)
+	raw, err := readConfigBytes(r)
 	if err != nil {
-		return config.ExecConfig{}, fmt.Errorf("reading the config: %w", err)
+		return config.ExecConfig{}, err
 	}
+	return parseConfig(raw)
+}
 
+// parseConfig parses the JSON ExecConfig of contract 1.
+// It validates required fields and returns a populated config struct.
+func parseConfig(raw []byte) (config.ExecConfig, error) {
 	if len(raw) == 0 {
 		return config.ExecConfig{}, fmt.Errorf("empty config provided")
 	}
@@ -289,6 +327,7 @@ func reportInitFailure(stage string, err error) {
 // (or SAFER_EXEC_CONFIG as fallback), sets up namespaces, and executes
 // the target command.
 func initMain() {
+	adoptInner()
 	adoptReportFd()
 	cfgPath := os.Getenv("SAFER_EXEC_CONFIG_PATH")
 	var cfgJSON string
@@ -327,6 +366,7 @@ func initMain() {
 // It applies only seccomp-bpf and Landlock (no namespace or filesystem isolation)
 // and executes the target command directly.
 func initReducedMain() {
+	adoptInner()
 	adoptReportFd()
 	cfgPath := os.Getenv("SAFER_EXEC_CONFIG_PATH")
 	var cfgJSON string
@@ -363,6 +403,7 @@ func initReducedMain() {
 
 // initDryRunMain is called when the binary re-executes itself with --init-dryrun.
 func initDryRunMain() {
+	adoptInner()
 	adoptReportFd()
 	configData := os.Getenv("SAFER_EXEC_CONFIG")
 	if configData == "" {

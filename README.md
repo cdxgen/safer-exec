@@ -622,7 +622,16 @@ Use `.runPipe()` for a program that answers while it runs: it passes the output 
 
 With `'inherit'` the command gets the descriptor itself. If that is a terminal, the command can read from it, write to it and change its settings, whatever its output streams are redirected to; if it is a file, the command can read it although no read path covers it. Do not read `process.stdin` in the calling process before the run, or the command misses what Node.js has already buffered.
 
-The config then reaches the engine on a descriptor of its own, so none of the command's input passes through the engine or its report channel. An engine older than this option would read the input as its config, so the wrapper asks the engine first (`safer-exec-rt --features`) and refuses the run when it cannot do it. Standard input is not a policy setting and cannot be turned on by a policy file. On Windows the engine hands the stream to the MXC executor; whether the container receives it has not been tested.
+The config then reaches the engine on a descriptor of its own, so none of the command's input passes through the engine or its report channel. An engine older than this package would read the input as its config, so the wrapper asks the engine first (`safer-exec-rt --describe`) and refuses the run when it does not have [contract 2](contract/README.md). Standard input is not a policy setting and cannot be turned on by a policy file. On Windows the engine hands the stream to the MXC executor; whether the container receives it has not been tested.
+
+### Engine contract
+
+The package and the engine talk under contract 2, described in [contract/README.md](contract/README.md) with its schema and test cases. The engine refuses a config that it does not understand in full, says in its report which protections the command really runs with, and ends with 125 when it fails itself. The package still reports such a failure as exit code 1, and a command's own 125 as 125. Two things differ from earlier versions:
+
+- `strict` is refused when any protection that the run asks for is not applied, also one that earlier versions only warned about or left out without a warning, such as limiting which ports a command can listen on before Linux 6.7, or `lockFiles` without `useReaper`. Limits on host filtering, on the listen address and on URL rules are accepted as before.
+- On macOS, a command that does not exist ends with exit code 1 instead of 71. On Linux, `timeoutMs` is also enforced by the engine.
+
+A `binaryPath` engine or an engine on `PATH` that is older than the package is refused, and nothing is run.
 
 ### Refused operations
 
@@ -711,7 +720,7 @@ The check covers which file a path names, not what the file contains or how larg
 
 ## Architecture
 
-The Node.js layer handles policy resolution, DNS lookups, and config serialization. It pipes a JSON `ExecConfig` to the Go binary over stdin, or over an extra descriptor (`--config-fd=4`) when [stdin belongs to the command](#standard-input). The Go binary reads the config and delegates to a platform-specific engine.
+The Node.js layer handles policy resolution, DNS lookups, and config serialization. It talks to the engine under [contract 2](contract/README.md), which another program can use directly: it pipes a JSON config to the Go binary over stdin, or over an extra descriptor (`--config-fd=4`) when [stdin belongs to the command](#standard-input). The Go binary reads the config and delegates to a platform-specific engine.
 
 **macOS path:**
 

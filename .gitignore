@@ -5,6 +5,9 @@ go/bin/
 mxc-src/
 mxc-bin/
 
+# Copied from contract/ when the npm package is packed
+npm/contract/
+
 # Node modules
 node_modules/
 

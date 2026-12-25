@@ -43,7 +43,7 @@ Several properties of this text are worth reading closely.
 
 **The engine denies itself.** The resolved binary path, plus any `safer-exec-rt` found on PATH, is denied for exec, so a sandboxed process cannot start a second engine with a different configuration. Linux does the same in full isolation, except for a copy in a writable path, which has to stay replaceable for package managers. A nested engine there stays inside the sandbox of the first one.
 
-**Metadata travels with subpaths.** For each granted directory the profile adds `file-read-metadata` rules for the parent chain (`/`, `/private`, `/private/tmp`), because path resolution fails without the ability to stat the ancestors. Hidden files are denied by regex (`/\.[^/]+`) unless `allowHidden` is set, so a broad `/tmp` grant still hides dotfiles.
+**Metadata travels with subpaths.** For each granted directory the profile adds `file-read-metadata` rules for the parent chain (`/`, `/private`, `/private/tmp`), because path resolution fails without the ability to stat the ancestors. Hidden files are denied by regex (`/\.[^/]+`) unless `allowHidden` is set, so a broad `/tmp` grant still hides dotfiles. Rules after it open the paths of `hiddenReadPaths` and what lies below the folders of `allowHiddenBelow` again, and rules after those close `readOnlyPaths` and `deniedPaths`; the last rule that matches decides ([contract](../contract/README.md)).
 
 **Sensitive locations are denied explicitly.** Even inside an allowed subpath, Keychains, the TCC database, browser profiles, cookies, `master.passwd`, sudo state and the directory service database get explicit read and write denies. The persistence-write option denies LaunchAgents, plugin loaders and `/usr/local/bin` the same way.
 

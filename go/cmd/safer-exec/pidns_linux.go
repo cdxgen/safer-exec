@@ -54,6 +54,7 @@ func spawnInit(argv []string) int {
 	if lifeline != nil && ended(lifeline) {
 		return 128 + int(syscall.SIGKILL)
 	}
+	status := supervisorStatusFd()
 	inherited := inheritedFds()
 
 	var cmd *exec.Cmd
@@ -100,30 +101,38 @@ func spawnInit(argv []string) int {
 	}
 	if len(argv) == 0 {
 		_ = cmd.Wait()
+		if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			writeStatus(status, fmt.Sprintf("S %d", ws.Signal()))
+		}
 		return exitCodeOf(cmd.ProcessState)
 	}
-	return reap(cmd.Process.Pid, &broken)
+	code, signal := reap(cmd.Process.Pid, &broken)
+	if signal != 0 {
+		writeStatus(status, fmt.Sprintf("S %d", signal))
+	}
+	return code
 }
 
 // reap waits for the process pid, reaping the orphans that end meanwhile, and
-// returns its exit code. When the run is being stopped it waits for all of the
-// descendants.
-func reap(pid int, stopping *atomic.Bool) int {
-	code := 1
+// returns its exit code, and the signal that ended it or 0. When the run is
+// being stopped it waits for all of the descendants.
+func reap(pid int, stopping *atomic.Bool) (code, signal int) {
+	code = 1
 	for {
 		var status syscall.WaitStatus
 		ended, err := syscall.Wait4(-1, &status, 0, nil)
 		switch {
 		case err == syscall.EINTR:
 		case err != nil:
-			return code
+			return code, signal
 		case ended == pid:
 			code = status.ExitStatus()
 			if status.Signaled() {
-				code = 128 + int(status.Signal())
+				signal = int(status.Signal())
+				code = 128 + signal
 			}
 			if !stopping.Load() {
-				return code
+				return code, signal
 			}
 		}
 	}
