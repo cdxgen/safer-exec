@@ -33,6 +33,19 @@ type Config struct {
 	// and allowHidden is off, such as the folder of a runtime below the home
 	// directory.
 	HiddenReadPaths []string `json:"hiddenReadPaths,omitempty"`
+
+	// AllowHiddenBelow names folders in which hidden files are treated as any
+	// other: a grant that covers them opens them. It grants nothing itself.
+	AllowHiddenBelow []string `json:"allowHiddenBelow,omitempty"`
+	// ReadOnlyPaths stay read-only and DeniedPaths out of reach inside a grant
+	// that covers them. They have to exist.
+	ReadOnlyPaths []string `json:"readOnlyPaths,omitempty"`
+	DeniedPaths   []string `json:"deniedPaths,omitempty"`
+	// UnixSockets are the Unix sockets that the command can connect to.
+	UnixSockets []string `json:"unixSockets,omitempty"`
+	// ProxyPorts are the ports that the egress proxy connects to, which the
+	// command itself cannot reach. Without them it is 80 and 443.
+	ProxyPorts []int `json:"proxyPorts,omitempty"`
 }
 
 // engineOnly are fields of ExecConfig that the engine sets itself.
@@ -41,7 +54,11 @@ var engineOnly = []string{"inheritStdin", "configFilePath"}
 // Acceptable are the names that acceptReduced can hold: limits of a platform
 // that a caller can decide to live with. Every other missing protection makes a
 // strict run end.
-var Acceptable = []string{"host-filtering", "listen-address", "url-rules"}
+var Acceptable = []string{
+	"host-filtering", "listen-address", "url-rules",
+	"user-namespaces", "mount-namespace", "pid-namespace", "ipc-namespace", "network-namespace",
+	"read-only-paths", "denied-paths", "unix-sockets",
+}
 
 // The closed sets of the fields that name a mode. The empty string is the
 // field's default.
@@ -102,6 +119,8 @@ func (c *Config) validate() error {
 	}{
 		{"readPaths", c.ReadPaths}, {"writePaths", c.WritePaths}, {"settingsPaths", c.SettingsPaths},
 		{"hiddenReadPaths", c.HiddenReadPaths}, {"tmpOverlayPaths", c.TmpOverlayPaths},
+		{"allowHiddenBelow", c.AllowHiddenBelow}, {"readOnlyPaths", c.ReadOnlyPaths},
+		{"deniedPaths", c.DeniedPaths}, {"unixSockets", c.UnixSockets},
 	} {
 		for i, p := range list.paths {
 			if !filepath.IsAbs(p) {
@@ -159,6 +178,14 @@ func (c *Config) validate() error {
 		if p > 65535 {
 			return refuse(index("allowPorts", i), "a port is expected")
 		}
+	}
+	for i, p := range c.ProxyPorts {
+		if p < 1 || p > 65535 {
+			return refuse(index("proxyPorts", i), "a port is expected")
+		}
+	}
+	if len(c.ProxyPorts) > 0 && !c.ProxyEgress {
+		return refuse("proxyPorts", "needs proxyEgress")
 	}
 	for i, r := range c.AllowURLRules {
 		if r.Port > 65535 {

@@ -361,7 +361,10 @@ func run(cfg config.ExecConfig) error {
 		proxy = &egressProxy{port: 1}
 	}
 
-	opts := mxc.Options{Mode: mode, ProtectedPaths: protected}
+	opts := mxc.Options{
+		Mode: mode, ProtectedPaths: protected,
+		ReadOnlyPaths: contract2.limits.ReadOnly, DeniedPaths: contract2.limits.Denied,
+	}
 	if probe.MutatesHost() {
 		opts.CascadingGrants = true
 	}
@@ -695,6 +698,8 @@ func run(cfg config.ExecConfig) error {
 var gapNames = []struct{ start, name string }{
 	{"denyPersistenceWrites", "persistence-writes"},
 	{"registry settings path", "filesystem-grants"},
+	{"read-only path", "read-only-paths"},
+	{"denied path", "denied-paths"},
 	{"allowURLRules", "url-rules"},
 	{"private-network destinations", "network-rules"},
 	{"allowListen", "listen-rules"},

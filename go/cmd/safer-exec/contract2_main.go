@@ -179,6 +179,9 @@ func runContract2(req invocation) int {
 	if err != nil {
 		return refuseContract2(req, contract.Selection{}, err)
 	}
+	if err := contract.CheckHost(c, host.GOOS); err != nil {
+		return refuseContract2(req, sel, err)
+	}
 	dropped := contract.Apply(c, host)
 
 	report, err := openRequestReport(req, c)
@@ -204,6 +207,10 @@ func runContract2(req invocation) int {
 	}
 	reportDropped(dropped)
 	contract2.accept = c.AcceptReduced
+	contract2.limits = limits{
+		HiddenRead: c.HiddenReadPaths, HiddenBelow: c.AllowHiddenBelow, ReadOnly: c.ReadOnlyPaths,
+		Denied: c.DeniedPaths, Sockets: c.UnixSockets, ProxyPorts: c.ProxyPorts,
+	}
 
 	runErr := startRun(c)
 	record := contract2.exitRecord(runErr)

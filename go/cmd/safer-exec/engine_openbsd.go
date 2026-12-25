@@ -191,6 +191,7 @@ func run(cfg config.ExecConfig) error {
 	argv := append([]string{cfg.Cmd}, cfg.Args...)
 	env := config.BuildEnv(cfg.Env)
 
+	notePathGaps(cfg, "it is not taken out of the grant on OpenBSD")
 	if err := publishIsolation(cfg); err != nil {
 		return err
 	}

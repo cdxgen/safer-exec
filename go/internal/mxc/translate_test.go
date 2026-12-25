@@ -677,6 +677,27 @@ func TestTranslatePersistenceUsesDocumentsKnownFolder(t *testing.T) {
 
 // Engine-owned directories are denied whenever a grant reaches them, from
 // above or from inside, and left alone otherwise.
+// More specific paths take a part out of a write grant.
+func TestTranslateCallerPaths(t *testing.T) {
+	cfg := config.ExecConfig{Cmd: "cmd", WritePaths: []string{`C:\work\proj`, `C:\work\proj\node_modules`}}
+	opts := Options{ReadOnlyPaths: []string{`C:\work\proj\node_modules`}, DeniedPaths: []string{`C:\tools`}}
+	p := mustTranslate(t, cfg, opts)
+	if !slices.Contains(p.ReadPaths, `C:\work\proj\node_modules`) || slices.Contains(p.WritePaths, `C:\work\proj\node_modules`) || len(p.Broadened) > 0 {
+		t.Errorf("read %v, write %v, broadened %v", p.ReadPaths, p.WritePaths, p.Broadened)
+	}
+	if !slices.Contains(p.Request.Filesystem.DeniedPaths, `C:\tools`) {
+		t.Errorf("denied %v", p.Request.Filesystem.DeniedPaths)
+	}
+	deeper := Options{ReadOnlyPaths: []string{`C:\tools\bin\gcc.exe`}}
+	if p := mustTranslate(t, config.ExecConfig{Cmd: "cmd", WritePaths: []string{`C:\tools`}}, deeper); !hasSubstring(p.Broadened, "move the folder") {
+		t.Errorf("broadened %v", p.Broadened)
+	}
+	opts.CascadingGrants = true
+	if p := mustTranslate(t, cfg, opts); !hasSubstring(p.Broadened, "read-only path") {
+		t.Errorf("broadened %v", p.Broadened)
+	}
+}
+
 func TestTranslateProtectedPaths(t *testing.T) {
 	protected := []string{`C:\Users\u\AppData\Local\Temp\safer-exec-mxc`, `C:\Users\u\AppData\Local\Microsoft\MXC`}
 	cases := []struct {

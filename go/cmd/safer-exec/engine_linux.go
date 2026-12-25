@@ -391,7 +391,7 @@ func run(cfg config.ExecConfig) (err error) {
 		if auditW != nil {
 			auditW.Close()
 		}
-		if cfg.Strict {
+		if cfg.Strict && !acceptsNoNamespaces() {
 			if httpTracer != nil {
 				httpTracer.Close()
 			}
@@ -435,6 +435,9 @@ func run(cfg config.ExecConfig) (err error) {
 	}
 	defer startPipe.close()
 	cmd := exec.Command(unshareTool(), unshareArgs...)
+	// A process group goes across PID namespaces, and before Landlock ABI 6 the
+	// command can signal its own, which would be the caller's too.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: ownProcessGroup(cfg)}
 	cmd.Env = append(config.FilteredEnviron(), envVar)
 	if cfg.EnableAudit {
 		cmd.Env = append(cmd.Env, "SAFER_EXEC_AUDIT_FD=3")
@@ -1097,6 +1100,8 @@ func runDryRun(cfg config.ExecConfig, life *lifetime) error {
 		for _, name := range []string{"user-namespaces", "mount-namespace", "pid-namespace"} {
 			contract2.miss(name, "a dry run uses Landlock and seccomp only")
 		}
+		notePathGaps(cfg, "Landlock cannot take away a part of a grant")
+		noteSocketGap(true)
 		if landlockABI() < 1 {
 			contract2.miss("landlock-filesystem", "the kernel does not provide Landlock")
 		}
@@ -1377,7 +1382,7 @@ func runReduced(cfg config.ExecConfig, life *lifetime, cfgJSON []byte, selfPath 
 	// dieWithParent it has to outlive that kill to find the command's other
 	// processes. With a controlling terminal and without newSession it stays:
 	// the command would be in the background and stop when it reads.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: cfg.DieWithParent && (cfg.NewSession || !hasTerminal())}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: ownProcessGroup(cfg)}
 	cmd.Env = append(config.FilteredEnviron(), envVar)
 	if cfg.EnableAudit {
 		cmd.Env = append(cmd.Env, "SAFER_EXEC_AUDIT_FD=3")
@@ -2758,6 +2763,10 @@ func setupFilesystem(cfg config.ExecConfig) error {
 		}
 	}
 
+	if err := protectPaths(newRoot, cfg, sources); err != nil {
+		return err
+	}
+
 	// Bind pre-opened FDs into the sandbox.
 	for _, spec := range cfg.BindFds {
 		target := pathInRoot(newRoot, spec.Target)
@@ -3862,10 +3871,17 @@ func buildSeccompProgram(cfg config.ExecConfig) []syscall.SockFilter {
 
 		retKillOrTrapSocket := uint32(seccompRetErrno) | uint32(syscall.EACCES)
 
+		// The filter cannot see which socket a program connects to. The mounts
+		// show the command no others than those of unixSockets.
+		unixTo := uint8(4)
+		if len(contract2.limits.Sockets) > 0 {
+			unixTo = 5
+		}
+
 		insts = append(insts,
 			syscall.SockFilter{Code: bpfJmpEq, Jf: 7, K: uint32(syscall.SYS_SOCKET)},
 			syscall.SockFilter{Code: bpfLoadWordAbsolute, K: 16}, // args[0] (domain)
-			syscall.SockFilter{Code: bpfJmpEq, Jt: 4, K: afUnix},
+			syscall.SockFilter{Code: bpfJmpEq, Jt: unixTo, K: afUnix},
 			syscall.SockFilter{Code: bpfJmpEq, Jt: 3, K: afNetlink},
 			syscall.SockFilter{Code: bpfLoadWordAbsolute, K: 24}, // args[1] (type)
 			syscall.SockFilter{Code: bpfAluAnd, K: sockTypeMask},

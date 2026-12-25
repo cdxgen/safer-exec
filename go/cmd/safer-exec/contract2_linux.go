@@ -6,6 +6,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -120,6 +121,7 @@ func noteReducedGaps(cfg config.ExecConfig) {
 	miss(cfg.ProcHardening, "proc-hardening")
 	miss(cfg.SubmountEnforce, "submount-readonly")
 	miss(len(cfg.BindFds) > 0, "bind-fds")
+	notePathGaps(cfg, "Landlock cannot take away a part of a grant")
 	if cfg.DisableNetwork && cfg.AllowLoopback {
 		contract2.miss("network-namespace", "with allowLoopback only TCP connections are stopped")
 	}
@@ -139,7 +141,119 @@ func noteKernelGaps(cfg config.ExecConfig) {
 	}
 	if landlockABI() < 6 {
 		contract2.note("the kernel cannot scope signals and abstract Unix sockets to the sandbox (it needs Linux 6.12)")
+		if !cfg.NewSession && !cfg.DieWithParent {
+			contract2.note("the command can signal the processes of the engine's process group (newSession or dieWithParent prevents it)")
+		}
 	}
+	noteSocketGap(reducedIsolation || landlockABI() < 6 && !ownNetwork)
+}
+
+// noteSocketGap records that a run with unixSockets reaches others as well.
+func noteSocketGap(open bool) {
+	if open && len(contract2.limits.Sockets) > 0 {
+		contract2.miss("unix-sockets", "the command can connect to other Unix sockets of the host too, those that its user can reach")
+	}
+}
+
+// platformFeatures are the features that not every platform has.
+var platformFeatures = []string{"unix-sockets"}
+
+// acceptsNoNamespaces reports whether a strict run goes ahead in reduced
+// isolation. What else is missing there is judged when the isolation record is
+// written.
+func acceptsNoNamespaces() bool {
+	return contract2.accepts("user-namespaces") && contract2.accepts("mount-namespace") && contract2.accepts("pid-namespace")
+}
+
+// ownProcessGroup reports whether the command gets a process group of its own.
+// A terminal would then keep its input from the command, and without
+// dieWithParent a caller that stops the engine's group would miss the command.
+func ownProcessGroup(cfg config.ExecConfig) bool {
+	return cfg.DieWithParent && (cfg.NewSession || !hasTerminal())
+}
+
+// shownAt is a place in the new root where a grant shows a path, with the grant.
+type shownAt struct{ place, grant string }
+
+// protectPaths mounts the readOnlyPaths and deniedPaths of contract 2 over
+// every place in newRoot where a grant shows them. sources has the real path of
+// each grant.
+func protectPaths(newRoot string, cfg config.ExecConfig, sources map[string]string) error {
+	places := func(path string, grants []string) []shownAt {
+		real := resolvePath(path)
+		var out []shownAt
+		for _, grant := range grants {
+			source, ok := sources[grant]
+			if !ok || !withinAny(real, []string{source}) {
+				continue
+			}
+			rel, err := filepath.Rel(source, real)
+			if err != nil {
+				continue
+			}
+			root := pathInRoot(newRoot, grant)
+			at := shownAt{filepath.Join(root, rel), root}
+			if _, err := os.Lstat(at.place); err == nil && !slices.Contains(out, at) {
+				out = append(out, at)
+			}
+		}
+		return out
+	}
+	// A folder above a protected path could be moved away, and another put in
+	// its place. A mount point cannot.
+	pinned := map[string]bool{}
+	pin := func(at shownAt) error {
+		var dirs []string
+		for dir := filepath.Dir(at.place); dir != at.grant && withinAny(dir, []string{at.grant}); dir = filepath.Dir(dir) {
+			dirs = append(dirs, dir)
+		}
+		slices.Reverse(dirs)
+		for _, dir := range dirs {
+			if pinned[dir] {
+				continue
+			}
+			if err := bindMount(dir, dir, false); err != nil {
+				return err
+			}
+			pinned[dir] = true
+		}
+		return nil
+	}
+	for _, path := range slices.Concat(contract2.limits.ReadOnly, contract2.limits.Denied) {
+		for _, at := range places(path, cfg.WritePaths) {
+			if err := pin(at); err != nil {
+				return fmt.Errorf("protecting %s: %w", path, err)
+			}
+		}
+	}
+	for _, path := range contract2.limits.ReadOnly {
+		for _, at := range places(path, cfg.WritePaths) {
+			if err := bindMount(at.place, at.place, false); err != nil {
+				return fmt.Errorf("readOnlyPaths: %s: %w", path, err)
+			}
+			if err := remountReadOnly(at.place); err != nil {
+				return fmt.Errorf("readOnlyPaths: %s: %w", path, err)
+			}
+			enforceAllSubmountsReadOnly([]string{at.place})
+		}
+	}
+	for _, path := range contract2.limits.Denied {
+		for _, at := range places(path, slices.Concat(cfg.ReadPaths, cfg.WritePaths)) {
+			fi, err := os.Lstat(at.place)
+			if err != nil {
+				continue // it lies below a path that is denied already
+			}
+			if fi.IsDir() {
+				err = unix.Mount("tmpfs", at.place, "tmpfs", unix.MS_NODEV|unix.MS_NOSUID|unix.MS_NOEXEC|unix.MS_RDONLY, "size=4k,mode=0")
+			} else {
+				err = bindMount("/dev/null", at.place, false)
+			}
+			if err != nil {
+				return fmt.Errorf("deniedPaths: %s: %w", path, err)
+			}
+		}
+	}
+	return nil
 }
 
 // execWithSync makes the reaper's child wait until the reaper has let go of the

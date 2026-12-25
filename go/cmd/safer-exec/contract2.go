@@ -18,7 +18,20 @@ import (
 )
 
 // features lists what --describe names besides the contracts.
-var features = []string{"config-file", "config-fd", "report-file", "check-config", "stdin", "accept-reduced", "hidden-read-paths"}
+var features = append([]string{
+	"config-file", "config-fd", "report-file", "check-config", "stdin", "accept-reduced", "hidden-read-paths",
+	"accept-namespaces", "allow-hidden-below", "read-only-paths", "denied-paths", "proxy-ports",
+}, platformFeatures...)
+
+// limits are the fields of contract 2 that a platform's engine applies itself.
+type limits struct {
+	HiddenRead  []string `json:"hiddenRead,omitempty"`
+	HiddenBelow []string `json:"hiddenBelow,omitempty"`
+	ReadOnly    []string `json:"readOnly,omitempty"`
+	Denied      []string `json:"denied,omitempty"`
+	Sockets     []string `json:"sockets,omitempty"`
+	ProxyPorts  []int    `json:"proxyPorts,omitempty"`
+}
 
 // session is what a run under contract 2 has to remember until its report is
 // complete.
@@ -27,6 +40,7 @@ type session struct {
 	active bool
 	// accept names the missing protections that a strict run goes ahead with.
 	accept  []string
+	limits  limits
 	missing []string
 	notes   []string
 	// published is set once the isolation record has been written.

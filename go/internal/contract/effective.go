@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
 )
@@ -69,6 +70,37 @@ var (
 	hiddenWindowsPath = regexp.MustCompile(`(^|[\\/])\.[^\\/]+`)
 )
 
+// CheckHost refuses what c asks for and this host cannot give: a path to
+// protect that does not exist, which the command could then make itself, and a
+// socket that is none.
+func CheckHost(c *Config, goos string) error {
+	for _, list := range []struct {
+		field string
+		paths []string
+	}{{"readOnlyPaths", c.ReadOnlyPaths}, {"deniedPaths", c.DeniedPaths}} {
+		for i, p := range list.paths {
+			if !exists(p) {
+				return refuse(index(list.field, i), "an existing path is expected")
+			}
+		}
+	}
+	if len(c.UnixSockets) > 0 && goos != "linux" && goos != "darwin" {
+		return refuse("unixSockets", "cannot be granted on this platform")
+	}
+	for i, p := range c.UnixSockets {
+		if fi, err := os.Stat(p); err == nil && fi.Mode()&os.ModeSocket == 0 {
+			return refuse(index("unixSockets", i), "a socket is expected")
+		}
+	}
+	return nil
+}
+
+// below reports whether path is dir or lies in it, going by the names.
+func below(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 // Apply adds to a parsed config what contract 2 has the engine do for every
 // client, and returns the grants of the caller that it left out.
 //
@@ -108,7 +140,9 @@ func Apply(c *Config, h Host) []Dropped {
 				}
 				continue
 			}
-			if !c.AllowHidden && hidden.MatchString(p) && !slices.Contains(keepHidden, p) {
+			exempt := slices.Contains(keepHidden, p) ||
+				slices.ContainsFunc(c.AllowHiddenBelow, func(dir string) bool { return below(p, dir) })
+			if !c.AllowHidden && hidden.MatchString(p) && !exempt {
 				if report {
 					drop(p, "hidden")
 				}
@@ -146,6 +180,8 @@ func Apply(c *Config, h Host) []Dropped {
 	// read-only.
 	c.SettingsPaths = filter(c.SettingsPaths, c.SettingsPaths, true)
 	add(c.SettingsPaths)
+	c.UnixSockets = filter(c.UnixSockets, c.UnixSockets, true)
+	add(c.UnixSockets)
 	c.ReadPaths = reads
 	c.WritePaths = filter(c.WritePaths, nil, true)
 

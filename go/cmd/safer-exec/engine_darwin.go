@@ -1260,7 +1260,7 @@ func withResolved(paths []string) []string {
 
 // pathGrants are the path grants of a run, as given and resolved.
 type pathGrants struct {
-	workingDir, read, write, settings []string
+	workingDir, read, write, settings, hidden []string
 }
 
 // systemReadPaths can be read in every run.
@@ -1287,6 +1287,7 @@ func resolveGrants(cfg config.ExecConfig) pathGrants {
 		read:       f.resolve("read path", cfg.ReadPaths, f.readable),
 		write:      f.resolve("write path", cfg.WritePaths, f.writable),
 		settings:   f.resolve("settings path", cfg.SettingsPaths, f.readable),
+		hidden:     f.resolve("hidden read path", contract2.limits.HiddenRead, f.readable),
 	}
 }
 
@@ -1550,12 +1551,14 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 	if !cfg.AllowHidden {
 		sb.WriteString("(deny file-read* (regex #\"/\\.[^/]+\"))\n")
 		sb.WriteString("(deny file-write* (regex #\"/\\.[^/]+\"))\n")
+		writeHiddenRules(&sb, cfg, grants)
 	}
 
 	// Registry configuration files are usually hidden, so these allows come
 	// after the hidden-path denies. The write denies keep them read-only even
 	// inside a write grant. The sensitive-location denies below still win.
 	writeSettingsRules(&sb, grants.settings)
+	writeProtectedRules(&sb, writableOnDarwin(cfg, grants))
 
 	// The default system read paths above (/Library, /private/var, /private/etc)
 	// are broad so that ordinary tooling can resolve DNS, load frameworks, and
@@ -1681,6 +1684,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 			sb.WriteString("(trace file-read*)\n")
 			sb.WriteString("(trace file-write*)\n")
 		}
+		writeSocketRules(&sb)
 		return sb.String()
 	}
 
@@ -1742,6 +1746,7 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 		sb.WriteString("(trace file-write*)\n")
 		sb.WriteString("(trace network-outbound)\n")
 	}
+	writeSocketRules(&sb)
 
 	return sb.String()
 }
@@ -1750,16 +1755,85 @@ func buildSeatbeltProfile(cfg config.ExecConfig, proxyPort int) string {
 // a whole subtree for a directory, the single file otherwise. Tools resolve
 // these paths component by component, so their parents stay visible to stat.
 func writeSettingsRules(sb *strings.Builder, paths []string) {
+	writeReadRules(sb, paths)
 	for _, p := range paths {
-		filter := "literal"
-		if info, err := os.Stat(p); err == nil && info.IsDir() {
-			filter = "subpath"
-		}
-		sb.WriteString(fmt.Sprintf("(allow file-read* (%s %q))\n", filter, p))
-		sb.WriteString(fmt.Sprintf("(deny file-write* (%s %q))\n", filter, p))
+		fmt.Fprintf(sb, "(deny file-write* (%s %q))\n", pathFilter(p), p)
+	}
+}
+
+// writeReadRules lets the command read each path, and see its parents.
+func writeReadRules(sb *strings.Builder, paths []string) {
+	for _, p := range paths {
+		fmt.Fprintf(sb, "(allow file-read* (%s %q))\n", pathFilter(p), p)
 		for dir := filepath.Dir(p); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
-			sb.WriteString(fmt.Sprintf("(allow file-read-metadata (literal %q))\n", dir))
+			fmt.Fprintf(sb, "(allow file-read-metadata (literal %q))\n", dir)
 		}
+	}
+}
+
+// pathFilter is the filter that matches all of path.
+func pathFilter(path string) string {
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return "subpath"
+	}
+	return "literal"
+}
+
+// writeHiddenRules opens the hidden paths that contract 2 exempts, after the
+// rules that deny all of them: those of hiddenReadPaths for reading, and below
+// the folders of allowHiddenBelow whatever a grant covers.
+func writeHiddenRules(sb *strings.Builder, cfg config.ExecConfig, grants pathGrants) {
+	writeReadRules(sb, grants.hidden)
+	write := writableOnDarwin(cfg, grants)
+	read := slices.Concat(grants.workingDir, grants.read, write)
+	// common returns the paths that lie both in a grant and in a folder.
+	common := func(granted []string) []string {
+		var out []string
+		for _, dir := range withResolved(contract2.limits.HiddenBelow) {
+			for _, grant := range granted {
+				if withinAny(grant, []string{dir}) {
+					out = append(out, grant)
+				} else if withinAny(dir, []string{grant}) {
+					out = append(out, dir)
+				}
+			}
+		}
+		return dedupeStrings(out)
+	}
+	writeReadRules(sb, common(read))
+	for _, p := range common(write) {
+		fmt.Fprintf(sb, "(allow file-write* (%s %q))\n", pathFilter(p), p)
+	}
+}
+
+// writableOnDarwin returns the write grants with the temporary folders.
+func writableOnDarwin(cfg config.ExecConfig, grants pathGrants) []string {
+	if cfg.NoDefaultTmp {
+		return grants.write
+	}
+	return slices.Concat(grants.write, withResolved([]string{"/private/tmp", "/tmp", os.TempDir()}))
+}
+
+// writeProtectedRules keeps the readOnlyPaths and deniedPaths of contract 2 as
+// they are inside a grant. The folders between a path and the grant cannot be
+// moved away either, since the rules go by the path.
+func writeProtectedRules(sb *strings.Builder, write []string) {
+	readOnly, denied := withResolved(contract2.limits.ReadOnly), withResolved(contract2.limits.Denied)
+	for _, p := range slices.Concat(readOnly, denied) {
+		fmt.Fprintf(sb, "(deny file-write* (%s %q))\n", pathFilter(p), p)
+		for dir := filepath.Dir(p); withinAny(dir, write); dir = filepath.Dir(dir) {
+			fmt.Fprintf(sb, "(deny file-write-unlink (literal %q))\n", dir)
+		}
+	}
+	for _, p := range denied {
+		fmt.Fprintf(sb, "(deny file-read* (%s %q))\n", pathFilter(p), p)
+	}
+}
+
+// writeSocketRules lets the command connect to the unixSockets of contract 2.
+func writeSocketRules(sb *strings.Builder) {
+	for _, p := range withResolved(contract2.limits.Sockets) {
+		fmt.Fprintf(sb, "(allow network-outbound (literal %q))\n", p)
 	}
 }
 

@@ -207,9 +207,9 @@ func startEgressProxy(cfg config.ExecConfig) (*egressProxy, error) {
 	for _, ip := range cfg.AllowIPs {
 		addIP(ip)
 	}
-	if len(cfg.AllowPorts) > 0 {
-		p.ports = make(map[int]bool, len(cfg.AllowPorts))
-		for _, port := range cfg.AllowPorts {
+	if ports := slices.Concat(cfg.AllowPorts, contract2.limits.ProxyPorts); len(ports) > 0 {
+		p.ports = make(map[int]bool, len(ports))
+		for _, port := range ports {
 			if port > 0 {
 				p.ports[port] = true
 			}

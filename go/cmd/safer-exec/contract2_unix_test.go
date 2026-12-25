@@ -54,10 +54,17 @@ func TestContract2ExitRecord(t *testing.T) {
 		timeoutMs    int
 		reaper       bool
 	}{
-		"success":       {script: "exit 0"},
-		"failure":       {script: "exit 3", code: 3},
-		"its own 125":   {script: "exit 125", code: 125},
-		"its own 71":    {script: "exit 71", code: 71},
+		"success":     {script: "exit 0"},
+		"failure":     {script: "exit 3", code: 3},
+		"its own 125": {script: "exit 125", code: 125},
+		"its own 71":  {script: "exit 71", code: 71},
+		// The codes of a command that SIGILL, SIGKILL or SIGXFSZ ended.
+		"its own 132":   {script: "exit 132", code: 132},
+		"its own 137":   {script: "exit 137", code: 137},
+		"its own 153":   {script: "exit 153", code: 153},
+		"SIGILL":        {script: "kill -ILL $$; sleep 5", code: 132, signal: 4, reaper: true},
+		"SIGKILL":       {script: "kill -KILL $$; sleep 5", code: 137, signal: 9, reaper: true},
+		"SIGXFSZ":       {script: "kill -XFSZ $$; sleep 5", code: 153, signal: 25, reaper: true},
 		"signal":        {script: "kill -TERM $$; sleep 5", code: 143, signal: 15},
 		"timeout":       {script: "sleep 30", code: 124, signal: 9, timeoutMs: 700},
 		"reaper":        {script: "exit 4", code: 4, reaper: true},
@@ -198,7 +205,9 @@ func TestContract2DroppedGrants(t *testing.T) {
 // The engine told to end reports that the result is its own.
 func TestContract2EngineStopped(t *testing.T) {
 	r := restrictedRun(t)
-	c := r.sh(`kill -TERM "$PPID"; sleep 30`)
+	// The first process of a PID namespace has 0 for its parent, and 0 names the
+	// process group to kill.
+	c := r.sh(`[ "$PPID" -gt 1 ] || exit 0; kill -TERM "$PPID"; sleep 30`)
 	c["dieWithParent"] = true
 	report := r.run(c)
 	switch {

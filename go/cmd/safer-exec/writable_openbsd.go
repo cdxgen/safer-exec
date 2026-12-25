@@ -59,3 +59,6 @@ func noteGaps(missing []string) {
 		contract2.miss(name, "not enforced on OpenBSD: "+text)
 	}
 }
+
+// platformFeatures are the features that not every platform has.
+var platformFeatures []string

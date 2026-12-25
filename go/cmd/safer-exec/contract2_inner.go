@@ -41,6 +41,7 @@ func identify(path string) (fileID, bool) {
 // innerState is what the engine tells the inner process.
 type innerState struct {
 	Accept   []string `json:"accept,omitempty"`
+	Limits   limits   `json:"limits"`
 	Missing  []string `json:"missing,omitempty"`
 	Notes    []string `json:"notes,omitempty"`
 	StatusFd int      `json:"statusFd,omitempty"`
@@ -87,7 +88,7 @@ func newStatusPipe(cmd *exec.Cmd) (*statusPipe, error) {
 	state := reportPath
 	contract2.mu.Lock()
 	state.Accept, state.Missing, state.Notes = contract2.accept, slices.Clone(contract2.missing), slices.Clone(contract2.notes)
-	state.Published = contract2.published
+	state.Published, state.Limits = contract2.published, contract2.limits
 	contract2.mu.Unlock()
 	state.StatusFd = 2 + len(cmd.ExtraFiles)
 	data, err := json.Marshal(state)
@@ -171,7 +172,7 @@ func adoptInner() {
 	contract2.active = true
 	innerProcess = true
 	contract2.accept, contract2.missing, contract2.notes = state.Accept, state.Missing, state.Notes
-	contract2.published = state.Published
+	contract2.published, contract2.limits = state.Published, state.Limits
 	reportPath = state
 	if state.StatusFd > 2 {
 		syscall.CloseOnExec(state.StatusFd)
