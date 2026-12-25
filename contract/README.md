@@ -45,7 +45,7 @@ Contract 2 fails closed. A config is refused, and nothing is started, when it ha
 A client gives the grants that its command needs, and the engine adds what every client would have to add:
 
 * The working directory of the config, or of the engine when the config names none, is readable. `/` is not granted.
-* On Linux, the paths that a program needs to start are readable: `/bin`, `/sbin`, `/usr`, `/lib`, `/lib64`, the dynamic linker's configuration, the public certificates, a few files of `/etc` and the standard devices. `/etc/resolv.conf` and `/etc/hosts` are added when the network is not disabled. OpenBSD has its own list.
+* On Linux, the paths that a program needs to start are readable: `/bin`, `/sbin`, `/usr`, `/lib`, `/lib64`, the dynamic linker's configuration, the public certificates, the system's cryptographic policy, a few files of `/etc` and the standard devices. `/etc/resolv.conf` and `/etc/hosts` are added when the network is not disabled. OpenBSD has its own list.
 * Grants of paths that do not exist are left out. Hidden paths (with a component that starts with a dot) are left out unless `allowHidden` is set, the path is listed in `hiddenReadPaths`, or it is one of the `settingsPaths`.
 * The command cannot start `safer-exec`, `safer-exec-rt` or the engine itself, by name or by path. Windows has no such rule, because a container cannot make another one.
 * Variables that control the dynamic loader or an interpreter, and variables that look like credentials, are removed from `env` unless `allowEnvs` or `settingsEnvs` names them.

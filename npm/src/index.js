@@ -2449,6 +2449,9 @@ export class SaferExec extends EventEmitter {
         '/etc/ssl',
         '/etc/pki',
 
+        // Included by the OpenSSL configuration of Fedora, RHEL and their relatives
+        '/etc/crypto-policies',
+
         // System runtime configs and system release identifiers
         '/etc/alternatives',
         '/etc/os-release',

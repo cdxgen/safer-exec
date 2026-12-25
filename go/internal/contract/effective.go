@@ -40,6 +40,9 @@ var linuxReadPaths = []string{
 	"/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d",
 	// public certificates
 	"/etc/ssl", "/etc/pki",
+	// what OpenSSL and others may use, which their configuration includes on
+	// Fedora, RHEL and their relatives; Node.js does not start without it
+	"/etc/crypto-policies",
 	// configuration of the system
 	"/etc/alternatives", "/etc/os-release", "/etc/nsswitch.conf",
 	// the standard devices
