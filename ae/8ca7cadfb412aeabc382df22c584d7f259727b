@@ -1,0 +1,25 @@
+go/cmd/safer-exec/contract2_inner.go
+  s_a473f3fa4e8177::t_48316fc85fa3f5 70-73,75-77,79
+go/cmd/safer-exec/contract2_inner_test.go
+  s_a473f3fa4e8177::t_d23021a1d2a660 1-21
+go/cmd/safer-exec/contract2_unix_test.go
+  s_a473f3fa4e8177::t_e56049007988d2 202-214
+npm/src/effective-config.testing.js
+  s_a473f3fa4e8177::t_50f500ee10dba0 10-11,26-29,32
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ae8ca7cadfb412aeabc382df22c584d7f259727b",
+  "prompts": {},
+  "sessions": {
+    "s_a473f3fa4e8177": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a855ae9b-7763-4e23-b52c-85544dd8dd8e",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}

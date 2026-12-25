@@ -1,0 +1,35 @@
+npm/src/contract.test.js
+  s_a473f3fa4e8177::t_420d98d984f2f4 1-167
+npm/src/crypto.test.js
+  s_a473f3fa4e8177::t_32f203509b6ed8 11,174
+npm/src/effective-config.testing.js
+  s_a473f3fa4e8177::t_6a89bb15474e13 1-39
+npm/src/env.test.js
+  s_a473f3fa4e8177::t_57d86b569cc3f0 10,66,70,72
+npm/src/index.js
+  s_a473f3fa4e8177::t_3cb78bbb953ef8 66,116-157,2385-2422,2499-2501,2503,2505,2512-2514,2605,2607-2613,2624,2656-2658,2663-2666,2681,2686-2687,2693,2703,2707,2710,2724-2725,2727-2730,2737,2748,2750
+npm/src/index.test.js
+  s_a473f3fa4e8177::t_64062dfc06bca3 13,185,206-207,434-435
+npm/src/lifetime.test.js
+  s_a473f3fa4e8177::t_88c9cf8e548eb8 28-33,46,160
+npm/src/next-improvements.test.js
+  s_a473f3fa4e8177::t_07a6c2e084c7f2 14,451-452
+npm/src/runner.js
+  s_a473f3fa4e8177::t_42126a4b20b2f9 244-245,248-262,266-268,270-287,289-315,332,353-355,363,376,379-381,418-421,637-649,667,715,926,998
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0427426836d7cec5036543959615b4348b51cfde",
+  "prompts": {},
+  "sessions": {
+    "s_a473f3fa4e8177": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a855ae9b-7763-4e23-b52c-85544dd8dd8e",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
