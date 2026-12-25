@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -170,8 +171,8 @@ func (w *cgroupWatch) finish(cfg config.ExecConfig) []config.AuditEntry {
 		// A process that outlived the run (reduced isolation has no PID
 		// namespace) keeps the cgroup busy; give it a moment, then leave it.
 		for i := 0; i < 5; i++ {
-			if err := os.Remove(d); err == nil || os.IsNotExist(err) {
-				break
+			if err := os.Remove(d); !errors.Is(err, unix.EBUSY) {
+				break // it is gone, or cannot be removed at all
 			}
 			time.Sleep(20 * time.Millisecond)
 		}

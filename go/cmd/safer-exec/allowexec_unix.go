@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/cdxgen/safer-exec/go/internal/config"
@@ -108,14 +109,17 @@ func newProgramResolver(cfg config.ExecConfig, links *linkFollower) *programReso
 
 // installedProgramDirs returns directories that Homebrew and nvm install
 // programs in. An app that was not started from a shell often has none of them
-// in PATH, but its command can still start the programs there by their path.
+// in PATH, but its command can still start the programs there by their path. Not
+// all of them exist.
 func installedProgramDirs() []string {
 	dirs := []string{"/sbin", "/usr/sbin", "/usr/local/sbin"}
 	for _, prefix := range []string{"/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew"} {
 		// A formula that is not linked, such as node@22, is only below opt.
-		kegs, _ := filepath.Glob(prefix + "/opt/*/bin")
+		kegs, _ := os.ReadDir(prefix + "/opt")
 		dirs = append(dirs, prefix+"/bin", prefix+"/sbin")
-		dirs = append(dirs, kegs...)
+		for _, keg := range kegs {
+			dirs = append(dirs, filepath.Join(prefix, "opt", keg.Name(), "bin"))
+		}
 	}
 	nvm := []string{os.Getenv("NVM_DIR")}
 	if home, err := os.UserHomeDir(); err == nil {
@@ -158,13 +162,31 @@ func (r *programResolver) lookupBlocked(entry string) []string {
 	for _, dir := range dirs {
 		paths = append(paths, filepath.Join(dir, entry))
 	}
-	for _, dir := range r.installed {
-		path := filepath.Join(dir, entry)
-		if _, err := os.Lstat(path); err == nil {
-			paths = append(paths, path)
+	return dedupeStrings(append(paths, present(r.installed, entry)...))
+}
+
+// present returns the path of name in each of dirs that has it. There can be
+// hundreds, so several are asked at a time.
+func present(dirs []string, name string) []string {
+	const workers = 8
+	has := make([]bool, len(dirs))
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Go(func() {
+			for i := w; i < len(dirs); i += workers {
+				_, err := os.Lstat(filepath.Join(dirs[i], name))
+				has[i] = err == nil
+			}
+		})
+	}
+	wg.Wait()
+	var paths []string
+	for i, dir := range dirs {
+		if has[i] {
+			paths = append(paths, filepath.Join(dir, name))
 		}
 	}
-	return dedupeStrings(paths)
+	return paths
 }
 
 // command returns the real path of the command, found as the engine finds it.

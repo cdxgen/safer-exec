@@ -380,10 +380,8 @@ func publishBeforeStart(cfg config.ExecConfig) error {
 			contract2.miss("listen-address", fmt.Sprintf("macOS cannot limit listening to the address in %q", entry))
 		}
 	}
-	if len(cfg.BlockExec) > 0 && !hasWildcard(cfg.BlockExec) {
-		if _, shared := blockExecPrograms(cfg); len(shared) > 0 {
-			contract2.miss("block-exec", "blockExec cannot stop programs that share their file with other commands")
-		}
+	if !hasWildcard(cfg.BlockExec) && len(blockedShared) > 0 {
+		contract2.miss("block-exec", "blockExec cannot stop programs that share their file with other commands")
 	}
 	return publishIsolation(cfg)
 }
@@ -1206,9 +1204,14 @@ func blockExecPrograms(cfg config.ExecConfig) (programs, shared []string) {
 	return programs, shared
 }
 
+// blockedShared are the programs of the profile's blockExec that cannot be
+// blocked, for the isolation record.
+var blockedShared []string
+
 // writeBlockExec blocks the programs that the blockExec entries of cfg stand for.
 func writeBlockExec(sb *strings.Builder, cfg config.ExecConfig, resolvedCmd string) {
 	programs, shared := blockExecPrograms(cfg)
+	blockedShared = shared
 	warnUnknownBlocked(cfg)
 	for _, path := range shared {
 		warnf("blockExec: %s shares its file with other commands and can still be started", path)
