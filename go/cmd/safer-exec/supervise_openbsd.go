@@ -76,6 +76,12 @@ func supervise(cfg config.ExecConfig) error {
 	pipes := make(chan os.Signal, 1)
 	signal.Notify(pipes, syscall.SIGPIPE)
 
+	status, err := newStatusPipe(cmd)
+	if err != nil {
+		return err
+	}
+	defer status.close()
+
 	relay, err := newRelay(cmd, cfg)
 	if err != nil {
 		return fmt.Errorf("relaying the standard streams: %w", err)
@@ -134,6 +140,18 @@ func supervise(cfg config.ExecConfig) error {
 		stop(128 + int(s))
 		return false
 	}
+	// finish records for the report how the command ended.
+	finish := func() {
+		if running {
+			engineStopped()
+		}
+		status.collect()
+		if !running && cmd.ProcessState != nil {
+			if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				commandSignal(int(ws.Signal()))
+			}
+		}
+	}
 	for !finished() {
 		select {
 		case waitErr = <-exited:
@@ -143,7 +161,9 @@ func supervise(cfg config.ExecConfig) error {
 			// is delivered.
 			select {
 			case s := <-signals:
+				engineStopped()
 				if ask(s.(syscall.Signal)) {
+					finish()
 					return &ExitError{Code: 128 + int(s.(syscall.Signal))}
 				}
 			case <-time.After(20 * time.Millisecond):
@@ -151,19 +171,25 @@ func supervise(cfg config.ExecConfig) error {
 		case <-drained:
 			drained = nil
 		case s := <-signals:
+			engineStopped()
 			if ask(s.(syscall.Signal)) {
+				finish()
 				return &ExitError{Code: 128 + int(s.(syscall.Signal))}
 			}
 		case <-orphaned:
 			orphaned = nil
+			engineStopped()
 			infof("the engine's parent is gone, stopping the command")
 			stop(128 + int(syscall.SIGTERM))
 		case <-expired:
+			commandTimedOut()
+			commandSignal(int(syscall.SIGKILL))
 			stop(124)
 		case <-giveUp:
 			drained = nil
 		}
 	}
+	finish()
 	if code != 0 {
 		return &ExitError{Code: code}
 	}

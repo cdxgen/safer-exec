@@ -39,6 +39,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -307,6 +308,7 @@ func run(cfg config.ExecConfig) error {
 					"update Windows (11 24H2 build 26100.9278 / 25H2 build 26200.9278 or later) or consent with windowsAllowDaclMutation", p.Tier)
 			}
 			if p.Tier != mxc.TierBaseContainer {
+				contract2.note("MXC's " + p.Tier + " containment tier is used")
 				warnf("running in MXC's %s containment tier (BaseContainer unavailable)", p.Tier)
 			}
 		}
@@ -348,6 +350,7 @@ func run(cfg config.ExecConfig) error {
 			if cfg.Strict {
 				return fmt.Errorf("egress proxy unavailable: %w", perr)
 			}
+			contract2.miss("egress-proxy", "the egress proxy could not be started")
 			warnf("egress proxy unavailable (%v)", perr)
 			proxy = nil
 		} else {
@@ -380,8 +383,12 @@ func run(cfg config.ExecConfig) error {
 	for _, w := range plan.Warnings {
 		warnf("%s", w)
 	}
+	noteWindowsGaps(cfg, plan, proxy != nil)
+	// Contract 2 refuses when the isolation record is written, and only for
+	// what the config does not accept.
+	strict := cfg.Strict && !contract2.enabled()
 	if len(plan.Unenforced) > 0 {
-		if cfg.Strict {
+		if strict {
 			return fmt.Errorf("strict mode: not enforceable on Windows: %s", strings.Join(plan.Unenforced, "; "))
 		}
 		for _, u := range plan.Unenforced {
@@ -389,7 +396,7 @@ func run(cfg config.ExecConfig) error {
 		}
 	}
 	if len(plan.Broadened) > 0 {
-		if cfg.Strict {
+		if strict {
 			return fmt.Errorf("strict mode: Windows would grant more than requested: %s", strings.Join(plan.Broadened, "; "))
 		}
 		for _, b := range plan.Broadened {
@@ -443,6 +450,7 @@ func run(cfg config.ExecConfig) error {
 		if cfg.Strict || limits != (winjob.Limits{}) {
 			return fmt.Errorf("create job object: %w", err)
 		}
+		contract2.miss("process-tree", "no job object could be created")
 		warnf("create job object: %v; the workload will not be killed if safer-exec exits abnormally", err)
 		job = nil
 	}
@@ -493,6 +501,9 @@ func run(cfg config.ExecConfig) error {
 		}
 	}()
 
+	if err := publishIsolation(cfg); err != nil {
+		return err
+	}
 	if job != nil {
 		err = job.Start(cmd)
 	} else {
@@ -629,6 +640,14 @@ func run(cfg config.ExecConfig) error {
 		}
 	}
 
+	// An envelope of MXC's is a failure of the sandbox, not of the workload.
+	if (workloadStarted.Load() || exitCode == 0) && (timedOut || envelope == nil || memoryKilled.Load()) {
+		commandStarted()
+		if timedOut {
+			commandTimedOut()
+		}
+	}
+
 	switch {
 	case !workloadStarted.Load() && exitCode != 0:
 		// wxc-exec failed before any workload process existed: a request
@@ -669,6 +688,49 @@ func run(cfg config.ExecConfig) error {
 		return &ExitError{Code: exitCode}
 	}
 	return nil
+}
+
+// gapNames are the names in the isolation record of what the translator says
+// it cannot enforce, or grants beyond the request, by the start of its text.
+var gapNames = []struct{ start, name string }{
+	{"denyPersistenceWrites", "persistence-writes"},
+	{"registry settings path", "filesystem-grants"},
+	{"allowURLRules", "url-rules"},
+	{"private-network destinations", "network-rules"},
+	{"allowListen", "listen-rules"},
+	{"host loopback", "network-rules"},
+	{"I/O rate limits", "resource-limits"},
+	{"blockJIT", "block-jit"},
+	{"seccompFilters", "seccomp-filters"},
+	{"blockCrypto", "block-crypto"},
+	{"blockFork", "block-fork"},
+	{"allowExec", "allow-exec"},
+	{"blockExec", "block-exec"},
+	{"blockTPM", "block-tpm"},
+	{"protectHome", "protect-home"},
+	{"privateTmp", "private-tmp"},
+}
+
+func noteWindowsGaps(cfg config.ExecConfig, plan *mxc.Plan, proxied bool) {
+	for _, text := range slices.Concat(plan.Unenforced, plan.Broadened) {
+		name := "other"
+		for _, gap := range gapNames {
+			if strings.HasPrefix(text, gap.start) {
+				name = gap.name
+				break
+			}
+		}
+		contract2.miss(name, "Windows: "+text)
+	}
+	if len(cfg.AllowURLRules) > 0 && !proxied && !cfg.DisableNetwork {
+		contract2.miss("url-rules", "Windows: allowURLRules are enforced only by the egress proxy")
+	}
+	if len(cfg.TmpOverlayPaths) > 0 {
+		contract2.miss("tmp-overlay", "tmpOverlayPaths are not supported on Windows")
+	}
+	if len(cfg.BindFds) > 0 {
+		contract2.miss("bind-fds", "bindFds is not supported on Windows")
+	}
 }
 
 // mxcTimeoutExitCode is wxc-exec's exit status when MXC's own timer stopped

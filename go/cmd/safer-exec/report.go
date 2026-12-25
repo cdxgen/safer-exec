@@ -38,13 +38,27 @@ func openReport(fd int) error {
 	if err != nil {
 		return err
 	}
+	openReportStream(f)
+	return nil
+}
+
+// openReportStream makes f the report channel.
+func openReportStream(f *os.File) {
+	protectReportFd()
 	reportOut = f
-	// The first line tells the runner the channel is live; without it the
-	// runner knows it is talking to an engine that predates the channel.
+	// The first line tells the reader that the channel is live; without it the
+	// runner knows it is talking to an engine that predates the channel. It
+	// names the contract under which the records are to be read.
+	if contract2.enabled() {
+		reportLine(struct {
+			Report int    `json:"report"`
+			Engine string `json:"engine"`
+		}{2, version})
+		return
+	}
 	reportLine(struct {
 		Report int `json:"report"`
 	}{1})
-	return nil
 }
 
 // sealReport closes the report channel in this process. The Linux PID 1

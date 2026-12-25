@@ -92,14 +92,19 @@ func run(cfg config.ExecConfig) error {
 	case cfg.DumpProfile, cfg.ValidateProfile:
 		return errors.New("OpenBSD has no sandbox profile to print or validate, the command was not run")
 	}
-	if needsSupervisor(cfg) {
+	// Under contract 2 the command is always supervised, so that its result is
+	// known.
+	if needsSupervisor(cfg) || contract2.enabled() && !innerProcess {
 		return supervise(cfg)
 	}
 
 	readPaths, writePaths := checkGrants(cfg)
 
 	if missing := unenforced(cfg, readPaths, writePaths); len(missing) > 0 {
-		if cfg.Strict {
+		noteGaps(missing)
+		// Contract 2 refuses when the record is written, and only for what
+		// the config does not accept.
+		if cfg.Strict && !contract2.enabled() {
 			return fmt.Errorf("strict mode: not enforceable on OpenBSD: %s", strings.Join(missing, "; "))
 		}
 		for _, m := range missing {
@@ -186,6 +191,10 @@ func run(cfg config.ExecConfig) error {
 	argv := append([]string{cfg.Cmd}, cfg.Args...)
 	env := config.BuildEnv(cfg.Env)
 
+	if err := publishIsolation(cfg); err != nil {
+		return err
+	}
+
 	// The limits come last: the engine's own memory counts against
 	// RLIMIT_DATA, so it must not need more once that is set.
 	if err := setResourceLimitsOpenBSD(cfg, processLimit); err != nil {
@@ -198,7 +207,9 @@ func run(cfg config.ExecConfig) error {
 		return fmt.Errorf("pledge(%s): %w", promiseStr, err)
 	}
 
+	writeStatus(statusFd, "R")
 	err = syscall.Exec(cmdPath, argv, env)
+	writeStatus(statusFd, "F")
 	if errors.Is(err, syscall.ENOENT) {
 		return fmt.Errorf("starting %s: %w (a program outside the read paths is hidden)", cmdPath, err)
 	}

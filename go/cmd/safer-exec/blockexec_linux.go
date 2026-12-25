@@ -197,6 +197,7 @@ func warnUnenforcedBlockExec(cfg config.ExecConfig) {
 		return
 	}
 	if programs, shared := blockedPrograms(cfg); len(programs)+len(shared) > 0 {
+		contract2.miss("block-exec", "blockExec is not enforced for child processes in reduced isolation")
 		warnf("blockExec is not enforced for child processes in reduced isolation, they can start: %s. Use allowExec to list the programs that may run.", strings.Join(append(programs, shared...), ", "))
 	}
 }

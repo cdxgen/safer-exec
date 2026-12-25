@@ -195,6 +195,7 @@ func run(cfg config.ExecConfig) (err error) {
 	defer func() {
 		if stopped := life.err(); stopped != nil {
 			err = stopped
+			life.note()
 		}
 		life.close()
 	}()
@@ -205,7 +206,20 @@ func run(cfg config.ExecConfig) (err error) {
 		defer func() { emitDetections(reg.check()) }()
 	}
 	if cfg.EnableLearn {
-		return runLearn(cfg, life)
+		if contract2.enabled() {
+			contract2.miss("sandbox", "a learning run allows what it records")
+			if _, err := exec.LookPath(cfg.Cmd); err != nil {
+				return fmt.Errorf("finding the command: %w", err)
+			}
+			if err := publishIsolation(cfg); err != nil {
+				return err
+			}
+		}
+		err := runLearn(cfg, life)
+		if err == nil {
+			commandStarted()
+		}
+		return err
 	}
 	if err := prepareLimits(cfg); err != nil {
 		return err
@@ -213,6 +227,7 @@ func run(cfg config.ExecConfig) (err error) {
 	if err := checkCgroupGrants(cfg); err != nil {
 		return err
 	}
+	noteRequested(cfg)
 	// Handle dry-run mode
 	if cfg.EnableDryRun {
 		return runDryRun(cfg, life)
@@ -231,6 +246,7 @@ func run(cfg config.ExecConfig) (err error) {
 	// for proxy-aware clients. It needs the sandbox to share the host network
 	// namespace, so it is skipped when DisableNetwork created an isolated one.
 	var proxy *egressProxy
+	givenPorts := len(cfg.AllowPorts)
 	if cfg.ProxyEgress {
 		if cfg.DisableNetwork {
 			warnf("proxy egress requires a shared network namespace; skipping (network namespace isolation is stronger)")
@@ -238,6 +254,7 @@ func run(cfg config.ExecConfig) (err error) {
 				warnf("fetch-tls13-chains: chains are fetched for targets the egress proxy observed; network namespace isolation leaves no proxy to observe them")
 			}
 		} else if p, pErr := startEgressProxy(cfg); pErr != nil {
+			contract2.miss("egress-proxy", "the egress proxy could not be started")
 			warnf("egress proxy unavailable (%v); continuing with Landlock port confinement only", pErr)
 		} else {
 			proxy = p
@@ -263,6 +280,10 @@ func run(cfg config.ExecConfig) (err error) {
 			infof("egress proxy listening on 127.0.0.1:%d; HTTP(S)_PROXY injected and hostname allowlist enforced at CONNECT time", p.port)
 		}
 	}
+
+	// Landlock filters ports only, so only a proxy that the command cannot go
+	// around keeps a host list.
+	noteNetworkGaps(cfg, proxy != nil, givenPorts == 0)
 
 	cfgJSON, err := json.Marshal(cfg)
 	if err != nil {
@@ -385,9 +406,13 @@ func run(cfg config.ExecConfig) (err error) {
 	unshareArgs := []string{"-U", "-m", "--fork", "-u", "-r"}
 	if isUnshareFlagSupported("-T") {
 		unshareArgs = append(unshareArgs, "-T")
+	} else {
+		contract2.note("the kernel has no time namespaces")
 	}
 	if isUnshareFlagSupported("-i") {
 		unshareArgs = append(unshareArgs, "-i")
+	} else {
+		contract2.miss("ipc-namespace", "the kernel has no IPC namespaces")
 	}
 	if cfg.DisableNetwork {
 		unshareArgs = append(unshareArgs, "-n")
@@ -425,6 +450,11 @@ func run(cfg config.ExecConfig) (err error) {
 	attachReportToInner(cmd)
 	startPipe.attach(cmd)
 	life.attach(cmd)
+	status, err := newStatusPipe(cmd)
+	if err != nil {
+		return err
+	}
+	defer status.close()
 
 	if cfg.WorkingDir != "" {
 		cmd.Dir = cfg.WorkingDir
@@ -498,6 +528,8 @@ func run(cfg config.ExecConfig) (err error) {
 	}
 
 	err = cmd.Wait()
+	life.disarm()
+	status.collect()
 	if stopPIDRefresh != nil {
 		close(stopPIDRefresh)
 	}
@@ -1061,10 +1093,30 @@ func runDryRun(cfg config.ExecConfig, life *lifetime) error {
 		attachReportToInner(cmd)
 	}
 
+	if contract2.enabled() {
+		for _, name := range []string{"user-namespaces", "mount-namespace", "pid-namespace"} {
+			contract2.miss(name, "a dry run uses Landlock and seccomp only")
+		}
+		if landlockABI() < 1 {
+			contract2.miss("landlock-filesystem", "the kernel does not provide Landlock")
+		}
+		if _, err := exec.LookPath(cfg.Cmd); err != nil {
+			return fmt.Errorf("finding the command: %w", err)
+		}
+		if err := publishIsolation(cfg); err != nil {
+			return err
+		}
+	}
+
 	life.supervise(cmd)
 	if life.stopped() != 0 {
 		return life.err()
 	}
+	status, err := newStatusPipe(cmd)
+	if err != nil {
+		return err
+	}
+	defer status.close()
 
 	if err := cmd.Start(); err == nil {
 		defer func() { emitDetections(cg.finish(cfg)) }()
@@ -1072,6 +1124,15 @@ func runDryRun(cfg config.ExecConfig, life *lifetime) error {
 			cmd.ExtraFiles[0].Close()
 		}
 		_ = cmd.Wait() // ignore real exit code
+		life.disarm()
+		status.collect()
+	}
+	if contract2.enabled() {
+		if !contract2.started {
+			return errors.New("the dry run did not start the command")
+		}
+		// The exit code of a dry run does not depend on the command's.
+		commandSignal(0)
 	}
 	if auditR != nil {
 		collectAuditLog(auditR)
@@ -1271,6 +1332,7 @@ func deduplicateHTTPAccess(entries []config.HTTPAccessEntry) []config.HTTPAccess
 // are unavailable. It spawns self with --init-reduced, which applies seccomp-bpf and
 // Landlock network confinement without any namespace or filesystem isolation.
 func runReduced(cfg config.ExecConfig, life *lifetime, cfgJSON []byte, selfPath string, proxy *egressProxy, httpTracer httptrace.Tracer, followed bool, httpEvents *[]config.HTTPAccessEntry, httpEventsDone *<-chan struct{}, stopPIDRefresh *chan struct{}) error {
+	noteReducedGaps(cfg)
 	// Filesystem diffing requires OverlayFS (mount namespace). Skip and warn.
 	if cfg.EnableDiff {
 		warnf("--diff requires mount namespace isolation; skipped in reduced isolation mode")
@@ -1330,6 +1392,11 @@ func runReduced(cfg config.ExecConfig, life *lifetime, cfgJSON []byte, selfPath 
 	cgWatch, egress := attachDetections(cfg, cmd, proxy)
 	attachReportToInner(cmd)
 	life.attach(cmd)
+	status, err := newStatusPipe(cmd)
+	if err != nil {
+		return err
+	}
+	defer status.close()
 
 	if cfg.WorkingDir != "" {
 		cmd.Dir = cfg.WorkingDir
@@ -1398,6 +1465,8 @@ func runReduced(cfg config.ExecConfig, life *lifetime, cfgJSON []byte, selfPath 
 	}
 
 	waitErr := cmd.Wait()
+	life.disarm()
+	status.collect()
 	if stopPIDRefresh != nil && *stopPIDRefresh != nil {
 		close(*stopPIDRefresh)
 	}
@@ -1473,6 +1542,7 @@ func runInitReduced(cfg config.ExecConfig) error {
 		if cfg.Strict {
 			return fmt.Errorf("landlock network: %w", err)
 		}
+		contract2.miss("network-rules", err.Error())
 		warnf("landlock network: %v", err)
 	}
 
@@ -1480,6 +1550,7 @@ func runInitReduced(cfg config.ExecConfig) error {
 		if cfg.Strict {
 			return fmt.Errorf("landlock filesystem: %w", err)
 		}
+		contract2.miss("landlock-filesystem", err.Error())
 		warnf("landlock filesystem: %v", err)
 	}
 
@@ -1487,6 +1558,7 @@ func runInitReduced(cfg config.ExecConfig) error {
 		if cfg.Strict {
 			return fmt.Errorf("allowExec cannot be enforced: %w", err)
 		}
+		contract2.miss("allow-exec", "allowExec: "+err.Error())
 		warnf("allowExec is not enforced, every program can be started: %v", err)
 	}
 
@@ -1494,6 +1566,7 @@ func runInitReduced(cfg config.ExecConfig) error {
 		if cfg.Strict {
 			return fmt.Errorf("landlock scoped: %w", err)
 		}
+		contract2.miss("landlock-scope", err.Error())
 		warnf("landlock scoped: %v", err)
 	}
 
@@ -1502,11 +1575,15 @@ func runInitReduced(cfg config.ExecConfig) error {
 		if cfg.Strict {
 			return fmt.Errorf("seccomp: %w", err)
 		}
+		contract2.miss("seccomp", err.Error())
 		warnf("seccomp: %v", err)
 	}
 
 	if cfg.TraceExec && cfg.EnableAudit {
 		logAuditEntry("process-exec", cfg.Cmd)
+	}
+	if err := beforeExec(cfg); err != nil {
+		return err
 	}
 	return execCommand(cfg)
 }
@@ -1659,6 +1736,7 @@ func runInit(cfg config.ExecConfig) error {
 		if cfg.Strict {
 			return fmt.Errorf("blockExec cannot be enforced: %w", err)
 		}
+		contract2.miss("block-exec", "blockExec: "+err.Error())
 		warnf("blockExec is not enforced for child processes: %v", err)
 	}
 
@@ -1715,6 +1793,7 @@ func runInit(cfg config.ExecConfig) error {
 		if cfg.Strict {
 			return fmt.Errorf("landlock network: %w", err)
 		}
+		contract2.miss("network-rules", err.Error())
 		warnf("landlock network: %v", err)
 	}
 
@@ -1722,6 +1801,7 @@ func runInit(cfg config.ExecConfig) error {
 		if cfg.Strict {
 			return fmt.Errorf("landlock filesystem: %w", err)
 		}
+		contract2.miss("landlock-filesystem", err.Error())
 		warnf("landlock filesystem: %v", err)
 	}
 
@@ -1729,6 +1809,7 @@ func runInit(cfg config.ExecConfig) error {
 		if cfg.Strict {
 			return fmt.Errorf("allowExec cannot be enforced: %w", err)
 		}
+		contract2.miss("allow-exec", "allowExec: "+err.Error())
 		warnf("allowExec is not enforced, every program can be started: %v", err)
 	}
 
@@ -1736,6 +1817,7 @@ func runInit(cfg config.ExecConfig) error {
 		if cfg.Strict {
 			return fmt.Errorf("landlock scoped: %w", err)
 		}
+		contract2.miss("landlock-scope", err.Error())
 		warnf("landlock scoped: %v", err)
 	}
 
@@ -1744,6 +1826,7 @@ func runInit(cfg config.ExecConfig) error {
 		if cfg.Strict {
 			return fmt.Errorf("seccomp: %w", err)
 		}
+		contract2.miss("seccomp", err.Error())
 		warnf("seccomp: %v", err)
 	}
 
@@ -1751,6 +1834,10 @@ func runInit(cfg config.ExecConfig) error {
 	// kills the process before it can log natively.
 	if cfg.TraceExec && cfg.EnableAudit {
 		logAuditEntry("process-exec", cfg.Cmd)
+	}
+
+	if err := beforeExec(cfg); err != nil {
+		return err
 	}
 
 	// Use the legacy direct-exec path by default. The new reaper-based
@@ -1767,6 +1854,7 @@ func runInit(cfg config.ExecConfig) error {
 			return lockErr
 		}
 		warnf("file lock: %v", lockErr)
+		contract2.note("a file lock could not be taken")
 	}
 	defer releaseFileLocks(locks)
 
@@ -1821,6 +1909,13 @@ func runWithReaper(cfg config.ExecConfig) int {
 	// one that is outside it, so the command enters a domain of its own.
 	barrier := newReaperBarrier()
 
+	// The reaper shares the PID namespace with the command, so it keeps no end
+	// of the status pipe either. The child holds it until the exec, to say that
+	// the command could not be started.
+	sync := newExecSync()
+	writeStatus(statusFd, "R")
+	failed := []byte("F\n")
+
 	pid, _, errno := syscall.RawSyscall(syscall.SYS_CLONE, uintptr(syscall.SIGCHLD), 0, 0)
 	if errno != 0 {
 		// No workload runs yet, so this stderr line is the engine's own; the
@@ -1831,6 +1926,13 @@ func runWithReaper(cfg config.ExecConfig) int {
 	}
 
 	if pid == 0 {
+		if sync.r >= 0 {
+			// The end of the pipe means that the reaper has closed its copy of
+			// the status pipe.
+			var b [1]byte
+			syscall.RawSyscall(syscall.SYS_CLOSE, uintptr(sync.w), 0, 0)
+			syscall.RawSyscall(syscall.SYS_READ, uintptr(sync.r), uintptr(unsafe.Pointer(&b[0])), 1)
+		}
 		if barrier >= 0 {
 			syscall.RawSyscall(sysLandlockRestrictSelf, uintptr(barrier), 0, 0)
 		}
@@ -1848,7 +1950,19 @@ func runWithReaper(cfg config.ExecConfig) int {
 		if err != nil {
 			rawExecve(cmdPath, argv, env)
 		}
+		if statusFd >= 0 {
+			syscall.RawSyscall(syscall.SYS_WRITE, uintptr(statusFd), uintptr(unsafe.Pointer(&failed[0])), uintptr(len(failed)))
+		}
 		syscall.RawSyscall(syscall.SYS_EXIT, 1, 0, 0)
+	}
+
+	if statusFd >= 0 {
+		syscall.Close(statusFd)
+		statusFd = -1
+	}
+	if sync.r >= 0 {
+		syscall.Close(sync.r)
+		syscall.Close(sync.w)
 	}
 
 	var wstatus syscall.WaitStatus
@@ -1948,6 +2062,9 @@ func prepareExecEnv(cfg config.ExecConfig) (cmdPath string, argv []string, env [
 	// failure, so the lookup error must not propagate as a fatal error.
 	if resolved, lookErr := exec.LookPath(cfg.Cmd); lookErr == nil {
 		cmdPath = resolved
+	} else if contract2.enabled() {
+		// execve would take a bare name for a file in the working directory.
+		return "", nil, nil, noop, fmt.Errorf("finding the command: %w", lookErr)
 	} else {
 		cmdPath = cfg.Cmd
 	}
@@ -2097,7 +2214,8 @@ func closeChildFds() {
 	}
 	keep := libLoadFd
 	for fd := 3; fd < maxFd; fd++ {
-		if fd != keep {
+		// The status pipe is closed by the exec.
+		if fd != keep && fd != statusFd {
 			syscall.Close(fd)
 		}
 	}
@@ -2169,6 +2287,7 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 		if cfg.Strict {
 			return "", fmt.Errorf("cgroup v2 not available: %w", err)
 		}
+		contract2.miss("resource-limits", "no cgroup could be made")
 		warnf("cgroup v2 not available (mkdir %s: %v), skipping resource limits", cgroupPath, err)
 		return "", nil
 	}
@@ -2181,6 +2300,7 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 		if cfg.Strict {
 			return "", fmt.Errorf("cannot join the cgroup: %w", err)
 		}
+		contract2.miss("resource-limits", "the cgroup could not be joined")
 		warnf("cannot join the cgroup (%v), skipping resource limits", err)
 		return "", nil
 	}
@@ -2230,6 +2350,7 @@ func setupCgroupV2Internal(cfg config.ExecConfig) (string, error) {
 		return "", errors.Join(failures...)
 	}
 	for _, err := range failures {
+		contract2.miss("resource-limits", err.Error())
 		warnf("%v", err)
 	}
 	return cgroupPath, nil
@@ -2309,6 +2430,7 @@ func setupCgroupV1(cfg config.ExecConfig) ([]string, error) {
 		if cfg.Strict {
 			return nil, errors.New("resource limits cannot be applied: no cgroups at " + cgroupV2Root)
 		}
+		contract2.miss("resource-limits", "there are no cgroups")
 		warnf("no cgroups at %s, skipping resource limits", cgroupV2Root)
 		return nil, nil
 	}
@@ -2397,6 +2519,7 @@ func setupCgroupV1(cfg config.ExecConfig) ([]string, error) {
 			cleanupCgroupV1(cleanupPaths)
 			return nil, fmt.Errorf("cgroup v1: %w", err)
 		}
+		contract2.miss("resource-limits", "some limits could not be set")
 		warnf("some resource limits are not applied: %s", strings.ReplaceAll(err.Error(), "\n", "; "))
 	}
 	return cleanupPaths, nil
@@ -2411,7 +2534,13 @@ func writeBlkioThrottle(blkioPath, file string, devices []string, value int64) e
 	return os.WriteFile(filepath.Join(blkioPath, file), []byte(lines), 0o644)
 }
 
-func setupCgroup(cfg config.ExecConfig) (string, []string, error) {
+func setupCgroup(cfg config.ExecConfig) (path string, v1 []string, err error) {
+	defer func() {
+		// Some hosts leave no trace of why there is no cgroup.
+		if err == nil && path == "" && len(v1) == 0 && len(limitControllers(cfg)) > 0 {
+			contract2.miss("resource-limits", "no cgroup was available for the limits")
+		}
+	}()
 	cgroupV2Path, err := setupCgroupV2Internal(cfg)
 	if err != nil {
 		return "", nil, err
@@ -2570,7 +2699,9 @@ func setupFilesystem(cfg config.ExecConfig) error {
 			warnf("bind mount %s: %v", sourcePath, err)
 			continue
 		}
-		_ = remountReadOnly(target)
+		if err := remountReadOnly(target); err != nil {
+			contract2.miss("read-only-mounts", fmt.Sprintf("%s could not be made read-only: %v", path, err))
+		}
 		readTargets = append(readTargets, target)
 	}
 
@@ -2621,6 +2752,7 @@ func setupFilesystem(cfg config.ExecConfig) error {
 		} else if cfg.Strict {
 			return fmt.Errorf("bind mount %s: %w", path, err)
 		} else {
+			contract2.miss("read-only-mounts", "a registry settings file could not be made read-only")
 			warnf("bind mount %s: %v", path, err)
 		}
 	}
@@ -2633,6 +2765,7 @@ func setupFilesystem(cfg config.ExecConfig) error {
 			if cfg.Strict {
 				return fmt.Errorf("bind fd %d to %s: %w", spec.Fd, spec.Target, err)
 			}
+			contract2.note("a descriptor of bindFds could not be mounted")
 			warnf("bind fd %d to %s: %v", spec.Fd, spec.Target, err)
 		}
 	}
@@ -2798,6 +2931,7 @@ func enforceAllSubmountsReadOnly(readPaths []string) {
 	}
 	data, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {
+		contract2.miss("submount-readonly", "the mounts below the read paths are unknown")
 		return
 	}
 	// Track already-remounted paths to avoid redundant syscalls when
@@ -2816,7 +2950,9 @@ func enforceAllSubmountsReadOnly(readPaths []string) {
 		for _, rp := range readPaths {
 			if mp == rp || strings.HasPrefix(mp, rp+"/") {
 				seen[mp] = true
-				remountReadOnly(mp)
+				if err := remountReadOnly(mp); err != nil {
+					contract2.miss("submount-readonly", mp+" could not be made read-only")
+				}
 				break
 			}
 		}
@@ -2893,6 +3029,15 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 		_ = os.Chdir("/")
 		_ = syscall.Unmount(newRoot, syscall.MNT_DETACH)
 		_ = os.RemoveAll(newRoot)
+		contract2.miss("pivot-root", "pivot_root failed and the chroot that replaces it can be escaped")
+		for name, asked := range map[string]bool{
+			"private-tmp": cfg.PrivateTmp, "protect-home": cfg.ProtectHome == "tmpfs",
+			"proc-hardening": cfg.ProcHardening, "dev": cfg.SetUpDev,
+		} {
+			if asked {
+				contract2.miss(name, "not applied after the chroot fallback")
+			}
+		}
 		return nil
 	}
 
@@ -2906,6 +3051,7 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 	const procFlags = syscall.MS_NOSUID | syscall.MS_NOEXEC | syscall.MS_NODEV
 	if err := syscall.Mount("proc", "/proc", "proc", procFlags, "hidepid=2,subset=pid"); err != nil {
 		if err = syscall.Mount("proc", "/proc", "proc", procFlags, ""); err != nil {
+			contract2.note("/proc is empty, because it could not be mounted")
 			warnf("/proc is empty in the sandbox, because it could not be mounted: %v", err)
 		}
 	} else {
@@ -2923,10 +3069,14 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 	// temporary files are not shared with the host or other sandbox instances.
 	if cfg.PrivateTmp {
 		_ = syscall.Unmount("/tmp", syscall.MNT_DETACH)
-		_ = syscall.Mount("tmpfs", "/tmp", "tmpfs", syscall.MS_NODEV|syscall.MS_NOEXEC|syscall.MS_NOSUID, "size=32m")
+		if err := syscall.Mount("tmpfs", "/tmp", "tmpfs", syscall.MS_NODEV|syscall.MS_NOEXEC|syscall.MS_NOSUID, "size=32m"); err != nil {
+			contract2.miss("private-tmp", "/tmp could not be replaced: "+err.Error())
+		}
 		_ = os.MkdirAll("/var/tmp", 01777)
 		_ = syscall.Unmount("/var/tmp", syscall.MNT_DETACH)
-		_ = syscall.Mount("tmpfs", "/var/tmp", "tmpfs", syscall.MS_NODEV|syscall.MS_NOEXEC|syscall.MS_NOSUID, "size=32m")
+		if err := syscall.Mount("tmpfs", "/var/tmp", "tmpfs", syscall.MS_NODEV|syscall.MS_NOEXEC|syscall.MS_NOSUID, "size=32m"); err != nil {
+			contract2.miss("private-tmp", "/var/tmp could not be replaced: "+err.Error())
+		}
 	}
 
 	// ProtectHome tmpfs: replace $HOME with blank tmpfs so the home
@@ -2935,7 +3085,9 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 		if home := os.Getenv("HOME"); home != "" {
 			_ = os.MkdirAll(home, 01755)
 			_ = syscall.Unmount(home, syscall.MNT_DETACH)
-			_ = syscall.Mount("tmpfs", home, "tmpfs", syscall.MS_NODEV|syscall.MS_NOEXEC|syscall.MS_NOSUID, "size=16m")
+			if err := syscall.Mount("tmpfs", home, "tmpfs", syscall.MS_NODEV|syscall.MS_NOEXEC|syscall.MS_NOSUID, "size=16m"); err != nil {
+				contract2.miss("protect-home", "the home directory could not be replaced: "+err.Error())
+			}
 		}
 	}
 
@@ -2944,8 +3096,13 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 		dangerousProcs := []string{"/proc/sys", "/proc/sysrq-trigger", "/proc/irq", "/proc/bus"}
 		for _, dp := range dangerousProcs {
 			if _, err := os.Stat(dp); err == nil {
-				syscall.Mount(dp, dp, "", syscall.MS_BIND|syscall.MS_REC, "")
-				remountReadOnly(dp)
+				err := syscall.Mount(dp, dp, "", syscall.MS_BIND|syscall.MS_REC, "")
+				if err == nil {
+					err = remountReadOnly(dp)
+				}
+				if err != nil {
+					contract2.miss("proc-hardening", dp+" could not be made read-only")
+				}
 			}
 		}
 	}
@@ -2956,6 +3113,7 @@ func finalizeFilesystem(newRoot string, cfg config.ExecConfig) error {
 			if cfg.Strict {
 				return fmt.Errorf("dev setup: %w", err)
 			}
+			contract2.miss("dev", "/dev could not be set up: "+err.Error())
 			warnf("dev setup: %v", err)
 		}
 	}
@@ -3594,6 +3752,7 @@ func buildSeccompProgram(cfg config.ExecConfig) []syscall.SockFilter {
 			blockCalls = append(blockCalls, sysEXECVEAT)
 		} else {
 			blockCalls = append(blockCalls, syscall.SYS_EXECVE)
+			contract2.miss("block-exec", `blockExec "*" without blockFork leaves execveat open`)
 			warnf("blockExec='*' without blockFork: a child can still exec via the execveat syscall directly. Enable blockFork (recommended) to fully prevent subprocess execution.")
 		}
 	}
@@ -3839,6 +3998,7 @@ func applySeccomp(cfg config.ExecConfig) error {
 		if spec.Path != "" {
 			data, err := os.ReadFile(spec.Path)
 			if err != nil {
+				contract2.miss("seccomp-filters", "a filter of seccompFilters is not applied")
 				warnf("seccomp filter path %s: %v", spec.Path, err)
 				continue
 			}
@@ -3846,6 +4006,7 @@ func applySeccomp(cfg config.ExecConfig) error {
 		} else if spec.Program != "" {
 			decoded, err := decodeBase64Seccomp(spec.Program)
 			if err != nil {
+				contract2.miss("seccomp-filters", "a filter of seccompFilters is not applied")
 				warnf("seccomp filter decode: %v", err)
 				continue
 			}
@@ -3854,11 +4015,13 @@ func applySeccomp(cfg config.ExecConfig) error {
 			var err error
 			extraInsts, err = compileKafelPolicy(spec.Policy)
 			if err != nil {
+				contract2.miss("seccomp-filters", "a filter of seccompFilters is not applied")
 				warnf("seccomp policy compile: %v", err)
 				continue
 			}
 		}
 		if len(extraInsts) == 0 {
+			contract2.miss("seccomp-filters", "a filter of seccompFilters is empty or could not be read")
 			continue
 		}
 		extraProg = syscall.SockFprog{Len: uint16(len(extraInsts)), Filter: &extraInsts[0]}
@@ -3867,6 +4030,7 @@ func applySeccomp(cfg config.ExecConfig) error {
 			if cfg.Strict {
 				return fmt.Errorf("stack seccomp filter %d: %v", i, errno)
 			}
+			contract2.miss("seccomp-filters", "a filter of seccompFilters is not applied")
 			warnf("stack seccomp filter %d: %v", i, errno)
 		}
 	}
@@ -4172,12 +4336,14 @@ func execCommand(cfg config.ExecConfig) error {
 		}
 	}
 
+	writeStatus(statusFd, "R")
 	// Try execveat to allow seccomp filtering to block standard execve
 	err := execveat(-100, cmdPath, argv, env, 0)
 	if err == syscall.ENOSYS || err == syscall.EPERM || err == syscall.EACCES {
 		err = syscall.Exec(cmdPath, argv, env)
 	}
 	if err != nil {
+		writeStatus(statusFd, "F")
 		infof("execCommand failed: %v", err)
 	}
 	return err

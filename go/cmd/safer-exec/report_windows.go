@@ -98,3 +98,7 @@ func crtHandle(table []byte, fd int) (windows.Handle, error) {
 // wxc-exec in one process, and there is no inner engine to hand the channel
 // to.
 func adoptReportFd() {}
+
+// protectReportFd needs nothing more on Windows: the command gets no handle of
+// the channel.
+func protectReportFd() {}

@@ -90,6 +90,7 @@ func run(cfg config.ExecConfig) error {
 		}
 
 		if cfg.StrictFIPS && fipsVal != "1" {
+			contract2.note("strictFIPS: the host does not run in FIPS mode")
 			emitFIPSViolation("macOS host is not running in FIPS-compliant mode")
 			if cfg.Strict {
 				return fmt.Errorf("FIPS strict enforcement failed: macOS has FIPSMode disabled")
@@ -101,11 +102,18 @@ func run(cfg config.ExecConfig) error {
 
 	// Handle learning mode separately
 	if cfg.EnableLearn {
+		contract2.miss("sandbox", "a learning run allows what it records")
+		if err := publishBeforeStart(cfg); err != nil {
+			return err
+		}
 		return runLearn(cfg, signals)
 	}
 
 	// Handle dry-run mode
 	if cfg.EnableDryRun {
+		if err := publishBeforeStart(cfg); err != nil {
+			return err
+		}
 		return runDryRun(cfg, signals)
 	}
 
@@ -128,6 +136,7 @@ func run(cfg config.ExecConfig) error {
 			if cfg.Strict {
 				return fmt.Errorf("egress proxy unavailable: %w", err)
 			}
+			contract2.miss("egress-proxy", "the egress proxy could not be started")
 			warnf("egress proxy unavailable (%v); falling back to port-only egress confinement", err)
 		} else {
 			proxy = p
@@ -244,11 +253,17 @@ func run(cfg config.ExecConfig) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
+	noteNetworkGaps(cfg, proxy != nil, true)
+	if err := publishBeforeStart(cfg); err != nil {
+		return err
+	}
+
 	auditStartedAt := time.Now()
 	end, err := signals.supervise(cmd, cfg)
 	if err != nil {
 		return err
 	}
+	noteCommandEnd(end, true)
 	if end.pid == 0 {
 		return end.err()
 	}
@@ -320,10 +335,14 @@ func checkUnsupported(cfg config.ExecConfig) error {
 	note(&others, "allowChrootFallback", cfg.AllowChrootFallback)
 	note(&others, "jsonStatusFd", cfg.JsonStatusFd > 0)
 
+	for _, name := range restrictions {
+		contract2.miss(protectionNames[name], "macOS cannot apply "+name)
+	}
+
 	// allowURLRules has a warning of its own.
 	if cfg.Strict {
 		refused := restrictions
-		note(&refused, "allowURLRules", len(cfg.AllowURLRules) > 0)
+		note(&refused, "allowURLRules", len(cfg.AllowURLRules) > 0 && !contract2.accepts("url-rules"))
 		if len(refused) > 0 {
 			return fmt.Errorf("strict mode: macOS cannot apply %s", strings.Join(refused, ", "))
 		}
@@ -334,6 +353,41 @@ func checkUnsupported(cfg config.ExecConfig) error {
 	return nil
 }
 
+// protectionNames are the names in the isolation record of the settings that
+// restrict a command and that macOS cannot apply.
+var protectionNames = map[string]string{
+	"maxReadIOPS": "resource-limits", "maxWriteIOPS": "resource-limits",
+	"maxReadBps": "resource-limits", "maxWriteBps": "resource-limits",
+	"blockJIT": "block-jit", "seccompFilters": "seccomp-filters",
+	"protectSystem": "protect-system", "protectHome": "protect-home",
+	"privateTmp": "private-tmp", "procHardening": "proc-hardening",
+	"submountEnforce": "submount-readonly", "tmpOverlayPaths": "tmp-overlay",
+	"lockFiles": "lock-files", "bindFds": "bind-fds",
+}
+
+// publishBeforeStart writes the isolation record. Under contract 2 the command
+// has to be there first: sandbox-exec would end with a status of its own for
+// one that is missing.
+func publishBeforeStart(cfg config.ExecConfig) error {
+	if !contract2.enabled() {
+		return nil
+	}
+	if _, err := exec.LookPath(cfg.Cmd); err != nil {
+		return fmt.Errorf("finding the command: %w", err)
+	}
+	for _, entry := range cfg.AllowListen {
+		if _, exact := seatbeltListenAddress(entry); !exact {
+			contract2.miss("listen-address", fmt.Sprintf("macOS cannot limit listening to the address in %q", entry))
+		}
+	}
+	if len(cfg.BlockExec) > 0 && !hasWildcard(cfg.BlockExec) {
+		if _, shared := blockExecPrograms(cfg); len(shared) > 0 {
+			contract2.miss("block-exec", "blockExec cannot stop programs that share their file with other commands")
+		}
+	}
+	return publishIsolation(cfg)
+}
+
 // checkEnforceable refuses a strict run whose profile would be weaker than cfg
 // asks for.
 func checkEnforceable(cfg config.ExecConfig) error {
@@ -341,7 +395,7 @@ func checkEnforceable(cfg config.ExecConfig) error {
 		return nil
 	}
 	for _, entry := range cfg.AllowListen {
-		if _, exact := seatbeltListenAddress(entry); !exact {
+		if _, exact := seatbeltListenAddress(entry); !exact && !contract2.accepts("listen-address") {
 			return fmt.Errorf("strict mode: macOS cannot limit listening to the address in %q, only to localhost", entry)
 		}
 	}
@@ -559,6 +613,7 @@ func runLearn(cfg config.ExecConfig, signals signalWatch) error {
 	if err != nil {
 		return err
 	}
+	noteCommandEnd(end, false)
 	if end.signal != 0 {
 		return end.err()
 	}
@@ -656,6 +711,7 @@ func runDryRun(cfg config.ExecConfig, signals signalWatch) error {
 	if err != nil {
 		return fmt.Errorf("starting dry-run: %w", err)
 	}
+	noteCommandEnd(end, false)
 	if end.signal != 0 {
 		return end.err()
 	}
@@ -945,6 +1001,7 @@ func setResourceLimits(cfg config.ExecConfig) error {
 		return errors.Join(failures...)
 	}
 	for _, err := range failures {
+		contract2.miss("resource-limits", err.Error())
 		warnf("%v", err)
 	}
 	return nil

@@ -111,6 +111,7 @@ func prepareLimits(cfg config.ExecConfig) error {
 	if cfg.Strict {
 		return fmt.Errorf("resource limits cannot be applied: %w", err)
 	}
+	contract2.miss("resource-limits", err.Error())
 	warnf("resource limits cannot be fully applied: %v", err)
 	return nil
 }
@@ -239,6 +240,7 @@ func checkCgroupGrants(cfg config.ExecConfig) error {
 		if cfg.Strict {
 			return fmt.Errorf("resource limits cannot be enforced: %s", reason)
 		}
+		contract2.miss("resource-limits", "the limits can be lifted: "+reason)
 		warnf("resource limits can be lifted: %s", reason)
 		return nil
 	}
