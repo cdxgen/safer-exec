@@ -1,0 +1,21 @@
+go/cmd/safer-exec/contract2_main.go
+  s_a473f3fa4e8177::t_18f80e6f511695 116,126-139,253
+go/cmd/safer-exec/contract2_test.go
+  s_a473f3fa4e8177::t_60684d71939239 287-293
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9c649d211bac6735e9ba4d01080f3c51900159db",
+  "prompts": {},
+  "sessions": {
+    "s_a473f3fa4e8177": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a855ae9b-7763-4e23-b52c-85544dd8dd8e",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
