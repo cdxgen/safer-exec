@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -166,19 +167,26 @@ func (r *programResolver) lookupBlocked(entry string) []string {
 }
 
 // present returns the path of name in each of dirs that has it. There can be
-// hundreds, so several are asked at a time.
+// hundreds, and macOS is slow to answer, so several are asked at a time there. On
+// Linux this runs under the memory limit of the command, which the threads would
+// count against.
 func present(dirs []string, name string) []string {
-	const workers = 8
-	has := make([]bool, len(dirs))
-	var wg sync.WaitGroup
-	for w := range workers {
-		wg.Go(func() {
-			for i := w; i < len(dirs); i += workers {
-				_, err := os.Lstat(filepath.Join(dirs[i], name))
-				has[i] = err == nil
-			}
-		})
+	workers := 8
+	if runtime.GOOS == "linux" {
+		workers = 1
 	}
+	has := make([]bool, len(dirs))
+	look := func(first int) {
+		for i := first; i < len(dirs); i += workers {
+			_, err := os.Lstat(filepath.Join(dirs[i], name))
+			has[i] = err == nil
+		}
+	}
+	var wg sync.WaitGroup
+	for w := 1; w < workers; w++ {
+		wg.Go(func() { look(w) })
+	}
+	look(0)
 	wg.Wait()
 	var paths []string
 	for i, dir := range dirs {
