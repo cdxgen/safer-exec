@@ -79,3 +79,15 @@ The result object is additive: fields appear only when their mode is on (`fsDiff
 ## Versioning and distribution
 
 The npm package and the engine share a version (1.4.5 at the time of writing). Platform binaries ship as optional dependencies so a single `npm install @cdxgen/safer-exec` works on darwin, linux and windows for arm64 and amd64; standalone SEA binaries are also published on GitHub Releases with checksum files for verification. The BPF objects for amd64 and arm64 are pre-compiled and embedded in the engine so Linux crypto tracing needs no clang or kernel headers at run time.
+
+## Start-up time
+
+The table has the median time of 15 runs (11 on Windows) of a program that ends at once, in milliseconds. It was measured in December 2026 with the first engine that has contract 2, and includes the program itself. `tests/benchmark.js` measures other cases.
+
+| Platform | Program alone | Engine, network off | Engine, `proxyEgress` | npm command, network off | npm command, `proxyEgress` |
+| --- | --- | --- | --- | --- | --- |
+| macOS 15, Apple silicon | 1 | 108 | 110 | 151 | 201 |
+| Linux arm64, container, reduced isolation | below 1 | 4 | 5 | 33 | 37 |
+| Windows 11 arm64, virtual machine | 17 | 154 | 196 | 447 | 1626 |
+
+A client that starts the engine itself, under the [contract](../contract/README.md), saves the difference between the engine and the npm command: the start of Node.js (23 ms on this Mac, 111 ms in the Windows machine), reading the policy, and resolving the allowed hosts. On macOS `enableAudit` adds about 3.6 seconds and `reportDenials` about 0.6 seconds, because both read the system log. The hosts that the proxy refused are reported without either.

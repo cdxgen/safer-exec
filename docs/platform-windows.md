@@ -20,6 +20,12 @@ flowchart TB
 
 Before anything runs, `wxc-exec --probe` reports what the host can do. The `base-container` tier is the real thing: the OS's `CreateProcessSecurityEnvironment` containment, deny-by-default grants, and per-container WFP filters owned by the OS for the container's lifetime. Two AppContainer-based fallbacks exist for older builds and Windows Server: a brokered tier without ACL changes, and a tier that augments host ACLs. The engine refuses the ACL-modifying tier unless the caller explicitly consents with `windowsAllowDaclMutation`, because that tier changes host ACLs for the duration of each run. Integration tests skip themselves when no executor is present or the host lacks the BaseContainer API. Programs that load `user32.dll`, Node.js among them, need an interactive session; over SSH the checks run through a scheduled task with `/it`.
 
+## Windows Server and CI runners
+
+Windows Server has no BaseContainer API, and MXC does not list it as supported. The engine refuses to run a command there, with exit code 125 and an error, unless the caller consents to changed ACLs with `windowsAllowDaclMutation`. It never runs the command without a sandbox. A strict run is no different in this.
+
+The CI of this repository runs on both kinds of GitHub-hosted runner. On `windows-11-arm` the probe finds the `base-container` tier and the engine's tests run commands in containers. On `windows-2025`, which is Windows Server, the probe finds only the tier that changes ACLs, and those tests are skipped; what is tested there is the translation, the contract and the refusal. A project that has to sandbox commands in GitHub Actions on Windows can use `windows-11-arm`. `safer-exec diagnostics` shows which tier a machine has.
+
 ## The request
 
 The translation produces an MXC 1.0.0 request: a `process` block with the command line, working directory and an explicit environment (inheritance from MXC's default is always off, so the workload never sees the launching user's full profile environment), a `filesystem` block of read-write, read-only and denied paths, a `network` block with exactly one of three shapes (blocked: egress deny and ingress deny; proxy-only: egress deny with the proxy URL in `runtimeConfig`; direct: numeric CIDR peers with TCP port rules), a `ui` block, `telemetry` disabled, and `processContainer.captureDenials` set to enforce, learn or dry-run.
