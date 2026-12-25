@@ -1,0 +1,19 @@
+go/cmd/safer-exec/contract2_unix_test.go
+  s_a473f3fa4e8177::t_15056bf1cc76a1 225-228
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "dce761fae0ffab7b16c4fecd0bda03f2c92347c7",
+  "prompts": {},
+  "sessions": {
+    "s_a473f3fa4e8177": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a855ae9b-7763-4e23-b52c-85544dd8dd8e",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
