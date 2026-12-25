@@ -222,6 +222,10 @@ func TestContract2DryRun(t *testing.T) {
 	c := r.sh("exit 3")
 	c["enableDryRun"] = true
 	report := r.run(c)
+	// A dry run restricts with Landlock only.
+	if strings.Contains(messages(report), "could write the report file") {
+		t.Skip("this host has no Landlock, and the engine refused the run")
+	}
 	// The exit code of a dry run does not depend on the command's.
 	r.wantExit(report, contract.ByCommand, 0, 0, false)
 	wantIsolation(t, report)
