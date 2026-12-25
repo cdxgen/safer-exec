@@ -53,6 +53,8 @@ A client gives the grants that its command needs, and the engine adds what every
 
 The folders of a Node.js installation or of another runtime are not added. A client that needs them grants them.
 
+On Linux in full isolation the command is the first process of its PID namespace, and the kernel ignores the default action of a signal that such a process sends to itself. A program that aborts can then run on forever, as those of .NET do. `useReaper` keeps a process of the engine as the first one, so that the command ends as it does elsewhere. It cannot be combined with `blockFork`.
+
 ## The report
 
 A client asks for a report with `"reportFile": "<absolute path>"`: an existing, empty regular file that it made, with one name, which belongs to the engine's user and is no link. The engine refuses the run when the report file or the config file lies below a path that the command can write. Besides the write grants of the config, that covers the temporary directories that a run can write (`/tmp`, and `$TMPDIR` on macOS) unless `noDefaultTmp` is set, and on Linux the working directory and `tmpOverlayPaths`. A learning run, which restricts nothing, takes no report file. `reportFd` names a descriptor instead, as in contract 1.
