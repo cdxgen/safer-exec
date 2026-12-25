@@ -27,7 +27,8 @@ func TestContract2WindowsExitRecord(t *testing.T) {
 		r.wantExit(r.run(cmd("exit "+strconv.Itoa(code))), contract.ByCommand, code, 0, false)
 	}
 
-	c := cmd("ping -n 30 127.0.0.1 >nul")
+	// ping fails in a container without a network.
+	c := cmd("for /L %i in (1,0,2) do @rem")
 	c["timeoutMs"] = 2000
 	r.wantExit(r.run(c), contract.ByCommand, timeoutExitCode, 0, true)
 

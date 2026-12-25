@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -52,10 +53,7 @@ func TestParseRefuses(t *testing.T) {
 		`"allowURLRules":[{"host":"a","x":1}]`: "allowURLRules[0].x",
 		`"allowURLRules":{"host":"a"}`:         "allowURLRules",
 	} {
-		raw := `{"contract":2,"cmd":"/bin/true",` + text + `}`
-		if strings.Contains(text, `"cmd"`) {
-			raw = `{"contract":2,"cmd":"x",` + text + `}`
-		}
+		raw := `{"contract":2,"cmd":"x",` + text + `}`
 		c, err := Parse([]byte(raw))
 		if err == nil {
 			t.Errorf("%s: accepted %+v", text, c)
@@ -111,7 +109,12 @@ func TestApply(t *testing.T) {
 	}
 	read, hidden, listed, settings, engine := mk("read"), mk(".hidden"), mk(".listed"), mk(".npmrc"), mk("safer-exec-rt")
 	missing := filepath.Join(root, "missing")
-	for _, goos := range []string{"linux", "darwin", "openbsd", "windows"} {
+	platforms := []string{"linux", "darwin", "openbsd", "windows"}
+	if runtime.GOOS == "windows" {
+		// The rules of the others do not know a path of Windows.
+		platforms = []string{"windows"}
+	}
+	for _, goos := range platforms {
 		t.Run(goos, func(t *testing.T) {
 			c := &Config{HiddenReadPaths: []string{listed}}
 			c.Cmd = "x"
