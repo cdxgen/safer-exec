@@ -113,7 +113,7 @@ func openRefusalReport(sel contract.Selection) {
 	switch {
 	case reportActive() || (sel.ReportFile != "") == (sel.ReportFd != 0):
 	case sel.ReportFile != "" && filepath.IsAbs(sel.ReportFile):
-		if f, err := openOwned(sel.ReportFile, true); err == nil {
+		if f, err := openEmpty(sel.ReportFile); err == nil {
 			openReportStream(f)
 		}
 	case sel.ReportFd > 2:
@@ -121,6 +121,20 @@ func openRefusalReport(sel contract.Selection) {
 			openReportStream(f)
 		}
 	}
+}
+
+// openEmpty opens a report file, which the caller made and left empty, so that
+// the engine never adds to a file that holds something else.
+func openEmpty(path string) (*os.File, error) {
+	f, err := openOwned(path, true)
+	if err != nil {
+		return nil, err
+	}
+	if info, err := f.Stat(); err != nil || info.Size() != 0 {
+		f.Close()
+		return nil, errors.New("an empty file is expected")
+	}
+	return f, nil
 }
 
 // engineHost describes the run to contract.Apply.
@@ -236,13 +250,9 @@ func openRequestReport(req invocation, c *contract.Config) (*os.File, error) {
 	if c.EnableLearn {
 		return refused("a learning run does not restrict the command, which could write the report")
 	}
-	f, err := openOwned(c.ReportFile, true)
+	f, err := openEmpty(c.ReportFile)
 	if err != nil {
 		return refused("%v", err)
-	}
-	if info, err := f.Stat(); err != nil || info.Size() != 0 {
-		f.Close()
-		return refused("an empty file is expected")
 	}
 	if grant := contract.Below(c.ReportFile, writable); grant != "" {
 		f.Close()

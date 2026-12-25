@@ -284,6 +284,13 @@ func TestContract2ReportFileRefused(t *testing.T) {
 	if data, _ := os.ReadFile(r.report); string(data) != "kept\n" {
 		t.Errorf("the refused report file was changed: %q", data)
 	}
+	// Nor is it written to when the config is refused for another reason.
+	c["bogus"] = true
+	check("content of a refused config", c)
+	delete(c, "bogus")
+	if data, _ := os.ReadFile(r.report); string(data) != "kept\n" {
+		t.Errorf("the refused report file was changed: %q", data)
+	}
 
 	r.write(r.report, "")
 	c["writePaths"] = []string{r.private}
