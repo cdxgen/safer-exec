@@ -25,6 +25,12 @@ const readPaths = process.platform === 'darwin'
   ? ['/bin', '/usr', '/System', '/dev', '/private']
   : ['/bin', '/usr', '/lib', '/lib64', '/dev'];
 
+/** What a fake engine answers when it is asked for its contracts. */
+const describeAnswer = `if (process.argv[2] === '--describe') {
+  console.log(JSON.stringify({ contracts: [1, 2] }));
+  process.exit(0);
+}`;
+
 let dir;
 let fakeEngine;
 let markers = 0;
@@ -37,6 +43,7 @@ before(() => {
   writeFileSync(fakeEngine, `#!${process.execPath}
 import { spawn } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
+${describeAnswer}
 const config = JSON.parse(readFileSync(0, 'utf-8'));
 const held = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)', config.marker],
   { detached: true, stdio: ['ignore', 'inherit', 'inherit', 'inherit'] });
@@ -150,6 +157,7 @@ describe('timeout', { skip: !posix }, () => {
   it('asks the engine to stop before killing it', { skip: !['linux', 'darwin', 'openbsd'].includes(process.platform) }, async () => {
     const engine = join(dir, 'stops.mjs');
     writeFileSync(engine, `#!${process.execPath}
+${describeAnswer}
 process.on('SIGTERM', () => { process.stdout.write('cleaned up\\n'); process.exit(143); });
 setTimeout(() => {}, 20000);
 `);

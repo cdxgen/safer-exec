@@ -8,6 +8,7 @@
  */
 
 import { describe, it } from 'node:test';
+import { resolve } from 'node:path';
 import strict from 'node:assert/strict';
 import { SaferExec } from './index.js';
 
@@ -170,7 +171,7 @@ describe('SaferExec crypto tracing API', () => {
       // _buildConfig requires resolving hosts but we have none
       const { config } = await exec._buildConfig('echo', ['hello']);
       strict.equal(config.traceCrypto, true);
-      strict.equal(config.cbomOutputPath, './cbom.json');
+      strict.equal(config.cbomOutputPath, resolve('./cbom.json'));
       strict.equal(config.cryptoProbeMode, 'operations');
       // The engine starts the shared eBPF tracer on Linux itself; asking for
       // URL tracing would make macOS and Windows warn about it.

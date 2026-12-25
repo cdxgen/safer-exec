@@ -10,6 +10,7 @@
 import { describe, it } from 'node:test';
 import strict from 'node:assert/strict';
 import { SaferExec, saferExec } from './index.js';
+import { effectiveConfig, noEngine } from './effective-config.testing.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { realpathSync, writeFileSync, unlinkSync } from 'node:fs';
@@ -181,7 +182,7 @@ describe('SaferExec', () => {
       strict.equal(config.allowHidden, true);
     });
 
-    it('should filter hidden read/write paths by default', async () => {
+    it('has the engine filter hidden read/write paths by default', { skip: noEngine }, async () => {
       const { mkdirSync, rmSync } = await import('node:fs');
       const { join } = await import('node:path');
       const { tmpdir } = await import('node:os');
@@ -202,8 +203,8 @@ describe('SaferExec', () => {
         const exec = new SaferExec();
         exec.readPaths(normalRead, hiddenRead);
         exec.writePaths(normalWrite, hiddenWrite);
-        const { config } = await exec._buildConfig('echo', ['test']);
-        
+        const config = await effectiveConfig(exec, 'echo', ['test']);
+
         strict.ok(config.readPaths.includes(normalRead), 'should include normal read path');
         strict.ok(!config.readPaths.includes(hiddenRead), 'should filter out hidden read path');
         strict.ok(config.writePaths.includes(normalWrite), 'should include normal write path');
@@ -430,9 +431,8 @@ describe('SaferExec', () => {
       );
     });
 
-    it('should dynamically block sandbox execution itself in config', async () => {
-      const exec = new SaferExec();
-      const { config } = await exec._buildConfig('echo', ['test']);
+    it('has the engine block sandbox execution itself', { skip: noEngine || (process.platform === 'win32' && 'not on Windows') }, async () => {
+      const config = await effectiveConfig(new SaferExec(), 'echo', ['test']);
       strict.ok(config.blockExec.includes('safer-exec'), 'should include safer-exec');
       strict.ok(config.blockExec.includes('safer-exec-rt'), 'should include safer-exec-rt');
     });

@@ -11,6 +11,7 @@ import { describe, it } from 'node:test';
 import strict from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { SaferExec } from './index.js';
+import { effectiveConfig, noEngine } from './effective-config.testing.js';
 import { findOnWindowsPath } from './runner.js';
 import { tmpdir } from 'node:os';
 import { writeFileSync, unlinkSync, existsSync } from 'node:fs';
@@ -447,8 +448,8 @@ describe('Next Improvements API', () => {
       strict.equal(findOnWindowsPath('safer-exec-rt.exe', {}), undefined);
     });
 
-    it('does not add self-blocking blockExec entries on Windows only', async () => {
-      const { config } = await new SaferExec()._buildConfig('node', []);
+    it('does not add self-blocking blockExec entries on Windows only', { skip: noEngine }, async () => {
+      const config = await effectiveConfig(new SaferExec(), 'node', []);
       const selfBlocked = config.blockExec.includes('safer-exec-rt');
       strict.equal(selfBlocked, process.platform !== 'win32');
     });

@@ -241,33 +241,78 @@ export const REPORT_FD = 3;
 /** File descriptor of the config when stdin is the command's (stdio[4]). */
 export const CONFIG_FD = 4;
 
-/** What each engine binary answered to --features. */
-const engineFeatures = new Map();
+/** The contract under which this package talks to the engine. */
+export const ENGINE_CONTRACT = 2;
 
 /**
- * Fails unless the engine can read its config from a descriptor of its own. An
- * older engine would take the command's input for the config, so nothing is
- * sent to it before it said that it can.
+ * The limits of a platform that a strict run goes ahead with, as it did before
+ * the engine could name them.
+ */
+const ACCEPTED_REDUCTIONS = ['host-filtering', 'listen-address', 'url-rules'];
+
+/** The engine's exit code for a failure of its own. */
+const ENGINE_FAILURE_CODE = 125;
+
+/** The engines that said that they have the contract. */
+const contractEngines = new Set();
+
+/**
+ * Fails unless the engine has contract 2. An older engine ignores what it does
+ * not know in a config, and takes the command's input for the config when it
+ * cannot read that from a descriptor of its own, so nothing is sent to it.
  *
  * @param {string} binaryPath - The engine
  */
-async function requireStdinSupport(binaryPath) {
-  let features = engineFeatures.get(binaryPath);
-  if (features === undefined) {
-    features = await new Promise((resolve, reject) => {
-      const probe = spawn(binaryPath, ['--features'], {
-        stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000, windowsHide: true,
-      });
-      let out = '';
-      probe.stdout.on('data', (chunk) => { out += chunk; });
-      probe.on('error', reject);
-      probe.on('close', (code) => resolve(code === 0 ? out.split(/\s+/) : []));
+async function requireContract(binaryPath) {
+  if (contractEngines.has(binaryPath)) {
+    return;
+  }
+  const description = await new Promise((resolve, reject) => {
+    const probe = spawn(binaryPath, ['--describe'], {
+      stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000, windowsHide: true,
     });
-    engineFeatures.set(binaryPath, features);
+    let out = '';
+    probe.stdout.on('data', (chunk) => { out += chunk; });
+    probe.on('error', reject);
+    probe.on('close', (code) => {
+      try {
+        resolve(code === 0 ? JSON.parse(out) : null);
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+  if (!Array.isArray(description?.contracts) || !description.contracts.includes(ENGINE_CONTRACT)) {
+    throw new Error(`safer-exec: ${binaryPath} is older than this package: it lacks contract ${ENGINE_CONTRACT} ` +
+      'and cannot pass stdin to the command the way this package asks, so nothing was run');
   }
-  if (!features.includes('config-fd')) {
-    throw new Error(`safer-exec: ${binaryPath} cannot pass stdin to the command; it is older than this package`);
-  }
+  contractEngines.add(binaryPath);
+}
+
+/**
+ * The text of the config that is sent to the engine. Contract 2 refuses a null,
+ * so a setting that holds none is left out, and a variable without a value is
+ * empty.
+ *
+ * @param {object} config - The exec config
+ * @param {'inherit'|'pipe'|undefined} stdin - The runner's stdin option
+ * @returns {string} JSON
+ */
+export function engineConfigText(config, stdin) {
+  const env = config.env && Object.fromEntries(
+    Object.entries(config.env).map(([name, value]) => [name, value === null ? '' : value]),
+  );
+  const wire = {
+    ...config,
+    ...(env && { env }),
+    contract: ENGINE_CONTRACT,
+    reportFd: REPORT_FD,
+    acceptReduced: ACCEPTED_REDUCTIONS,
+    ...(stdin && { stdin: 'inherit' }),
+  };
+  return JSON.stringify(wire, function dropNull(_key, value) {
+    return value === null && !Array.isArray(this) ? undefined : value;
+  });
 }
 
 /**
@@ -284,7 +329,7 @@ function spawnEngine(binaryPath, config, options) {
   const target = stdin ? child.stdio[CONFIG_FD] : child.stdin;
   // An engine that ends early closes the pipes; its exit code tells why.
   target.on('error', () => {});
-  target.end(JSON.stringify({ ...config, reportFd: REPORT_FD }));
+  target.end(engineConfigText(config, stdin));
   if (stdin === 'pipe') {
     const source = options.stdinStream;
     child.stdin.on('error', () => {});
@@ -305,8 +350,9 @@ function spawnEngine(binaryPath, config, options) {
  * Reads the engine's report channel: newline-delimited JSON objects that are
  * an audit entry (`{"audit": {...}}`), a structured result
  * (`{"result": "FSDIFF", "data": ...}`) or an engine message
- * (`{"message": {"level": "warning", "text": "..."}}`). Malformed lines are
- * ignored; when a result arrives more than once the last one wins.
+ * (`{"message": {"level": "warning", "text": "..."}}`), or how the run ended
+ * (`{"exit": {...}}`). Malformed and unknown lines are ignored, as is what
+ * follows the exit record; when a result arrives more than once the last one wins.
  *
  * @param {(entry: object) => void} [onAudit] - Called for each audit entry
  * @param {{ onMessage?: (message: { level: string, text: string }) => void }} [handlers] - Optional message callback
@@ -314,7 +360,7 @@ function spawnEngine(binaryPath, config, options) {
  */
 export function createReportParser(onAudit, handlers = {}) {
   const results = { fsDiff: null, learnedPolicy: null, crypto: null, dryRun: null, profile: null, denialReport: null, messages: [] };
-  const state = { opened: false };
+  const state = { opened: false, exit: null };
   const keys = { FSDIFF: 'fsDiff', LEARNED: 'learnedPolicy', CRYPTO: 'crypto', DRYRUN: 'dryRun', DENIALS: 'denialReport' };
   let buffer = '';
   const handle = (line) => {
@@ -327,10 +373,12 @@ export function createReportParser(onAudit, handlers = {}) {
     } catch {
       return;
     }
-    if (!msg || typeof msg !== 'object') {
+    if (!msg || typeof msg !== 'object' || state.exit) {
       return;
     }
-    if (msg.report !== undefined) {
+    if (msg.exit !== undefined && typeof msg.exit === 'object' && msg.exit !== null) {
+      state.exit = msg.exit;
+    } else if (msg.report !== undefined) {
       state.opened = true;
     } else if (msg.audit !== undefined) {
       if (isValidAuditEntry(msg.audit)) {
@@ -366,6 +414,10 @@ export function createReportParser(onAudit, handlers = {}) {
     /** Whether the engine opened the channel (its first line). */
     get opened() {
       return state.opened;
+    },
+    /** How the engine said that the run ended, or null. */
+    get exit() {
+      return state.exit;
     },
   };
 }
@@ -583,6 +635,19 @@ export function engineExitCode(code, signal, timedOut) {
 }
 
 /**
+ * A failure of the engine is exit code 1 to callers of this package, and 125 in
+ * contract 2. The report tells it from a command that exits with 125.
+ *
+ * @param {number} code - The exit code of the run
+ * @param {ReturnType<typeof createReportParser>} report - The run's report
+ * @returns {number} The exit code to report
+ */
+function publicExitCode(code, report) {
+  const engineFailed = report.exit ? report.exit.by === 'engine' : !report.opened;
+  return code === ENGINE_FAILURE_CODE && engineFailed ? 1 : code;
+}
+
+/**
  * Run a command through the Go binary with the given config.
  *
  * @param {object} config - The exec config (ExecConfig)
@@ -599,9 +664,7 @@ export async function run(config, options = {}) {
   const binaryPath = requireBinaryPath(options.binaryPath);
   const timeout = options.timeout ?? 60000;
 
-  if (options.stdin) {
-    await requireStdinSupport(binaryPath);
-  }
+  await requireContract(binaryPath);
   const child = spawnEngine(binaryPath, config, options);
   trackEngine(child, config);
 
@@ -649,7 +712,7 @@ export async function run(config, options = {}) {
     ...denialFields(config, report.results.denialReport),
     stdout: Buffer.concat(chunks.stdout).toString('utf-8'),
     stderr: Buffer.concat(chunks.stderr).toString('utf-8'),
-    exitCode: status,
+    exitCode: publicExitCode(status, report),
     auditLog: options.enableAudit ? auditLog : null,
     timedOut,
     // The engine's own warnings and errors. The command can print look-alike
@@ -860,9 +923,7 @@ export async function runPipe(config, options = {}) {
   const outStream = options.stdout === null ? null : (options.stdout ?? process.stdout);
   const errStream = options.stderr === null ? null : (options.stderr ?? process.stderr);
 
-  if (options.stdin) {
-    await requireStdinSupport(binaryPath);
-  }
+  await requireContract(binaryPath);
   const child = spawnEngine(binaryPath, config, options);
   trackEngine(child, config);
 
@@ -934,7 +995,7 @@ export async function runPipe(config, options = {}) {
   const { fsDiff, learnedPolicy, crypto, dryRun, profile, messages } = report.results;
   return {
     ...denialFields(config, report.results.denialReport),
-    exitCode: code,
+    exitCode: publicExitCode(code, report),
     timedOut,
     fsDiff,
     learnedPolicy,

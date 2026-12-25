@@ -7,6 +7,7 @@
 import { describe, it } from 'node:test';
 import strict from 'node:assert/strict';
 import { isDangerousEnv, stripDangerousEnv } from './env.js';
+import { effectiveConfig, noEngine } from './effective-config.testing.js';
 import { SaferExec } from './index.js';
 
 describe('env hardening', () => {
@@ -62,12 +63,13 @@ describe('env hardening', () => {
   });
 
   describe('SaferExec env integration', () => {
-    it('does not pass loader-control vars to the config env', async () => {
+    it('has the engine remove loader-control vars', { skip: noEngine }, async () => {
       const exec = new SaferExec()
         .env('DYLD_INSERT_LIBRARIES', '/tmp/evil.dylib')
         .env('NODE_ENV', 'production');
-      const { config } = await exec._buildConfig('node', ['-v']);
+      const config = await effectiveConfig(exec, 'node', ['-v']);
       strict.ok(!('DYLD_INSERT_LIBRARIES' in config.env));
+      strict.equal(config.env.RUNNING_IN_SAFER_EXEC_SANDBOX, 'true');
       strict.equal(config.env.NODE_ENV, 'production');
     });
 
