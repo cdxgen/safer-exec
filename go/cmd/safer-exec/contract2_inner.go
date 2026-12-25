@@ -67,8 +67,16 @@ type statusPipe struct{ r, w *os.File }
 
 // newStatusPipe attaches the inner state and a status pipe to cmd, which starts
 // an inner process. It returns nil for a run under contract 1.
+//
+// The variable is set for every run, because the inner process's environment
+// holds variables of the config, and a config must not be able to pass the
+// state itself. Of two values of a variable the process gets the last.
 func newStatusPipe(cmd *exec.Cmd) (*statusPipe, error) {
+	if cmd.Env == nil {
+		cmd.Env = os.Environ()
+	}
 	if !contract2.enabled() {
+		cmd.Env = append(cmd.Env, envInner+"=")
 		return nil, nil
 	}
 	r, w, err := os.Pipe()
@@ -76,9 +84,6 @@ func newStatusPipe(cmd *exec.Cmd) (*statusPipe, error) {
 		return nil, fmt.Errorf("creating status pipe: %w", err)
 	}
 	cmd.ExtraFiles = append(cmd.ExtraFiles, w)
-	if cmd.Env == nil {
-		cmd.Env = os.Environ()
-	}
 	state := reportPath
 	contract2.mu.Lock()
 	state.Accept, state.Missing, state.Notes = contract2.accept, slices.Clone(contract2.missing), slices.Clone(contract2.notes)

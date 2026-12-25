@@ -199,3 +199,16 @@ func TestContract2EngineStopped(t *testing.T) {
 		t.Errorf("exit %d, record %+v", r.code, report.Exit)
 	}
 }
+
+func TestContract2DryRun(t *testing.T) {
+	if runtime.GOOS == "openbsd" {
+		t.Skip("OpenBSD has no dry run")
+	}
+	r := newContractRun(t)
+	c := r.sh("exit 3")
+	c["enableDryRun"] = true
+	report := r.run(c)
+	// The exit code of a dry run does not depend on the command's.
+	r.wantExit(report, contract.ByCommand, 0, 0, false)
+	wantIsolation(t, report)
+}

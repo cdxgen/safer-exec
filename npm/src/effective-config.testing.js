@@ -7,15 +7,13 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { engineConfigText, resolveBinaryPath } from './runner.js';
 
 /** Whether there is no engine to ask. */
 export const noEngine = !existsSync(resolveBinaryPath() ?? '') && 'no engine binary';
-
-const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 
 /**
  * @param {import('./index.js').SaferExec} exec - The sandbox
@@ -25,10 +23,13 @@ const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
  */
 export async function effectiveConfig(exec, cmd, args = []) {
   const { config } = await exec._buildConfig(cmd, args);
-  // Not in the temporary directory, which the command of the run can write.
-  const dir = mkdtempSync(join(packageRoot, 'effective-config-'));
+  // The engine refuses a config file that the command could write. The
+  // temporary directory is such a place only without noDefaultTmp, and on
+  // Linux so is the working directory.
+  const dir = mkdtempSync(join(tmpdir(), 'safer-exec-effective-'));
   try {
     const { reportFd: _, ...wire } = JSON.parse(engineConfigText(config));
+    wire.noDefaultTmp = true;
     const file = join(dir, 'config.json');
     writeFileSync(file, JSON.stringify(wire));
     return JSON.parse(execFileSync(resolveBinaryPath(), ['--check-config', `--config-file=${file}`],
