@@ -1,0 +1,69 @@
+go/cmd/safer-exec/contract2_test.go
+  s_a473f3fa4e8177::t_e0bcf0364794bc 1-383
+go/cmd/safer-exec/report.go
+  s_a473f3fa4e8177::t_2266de2d91c7ad 41-47,49-58
+go/cmd/safer-exec/contract2_noinner.go
+  s_a473f3fa4e8177::t_3b13708a3b291d 1-7
+go/cmd/safer-exec/engine_openbsd.go
+  s_a473f3fa4e8177::t_3c77f600f0dca0 95-97,104-107,194-197,210,212
+go/cmd/safer-exec/files_unix.go
+  s_a473f3fa4e8177::t_4c5b6b8ff8ba0c 1-52
+go/cmd/safer-exec/main.go
+  s_a473f3fa4e8177::t_c76d3804da3b89 2-4,48,146-161,164-174,179,232-234,236-237,241,245,249-258,269,271,273,275-276,278-280,330,369,406
+go/cmd/safer-exec/pidns_linux.go
+  s_a473f3fa4e8177::t_245daa02dad8c2 57,104-106,109-113,117-120,127,131-132,135
+go/cmd/safer-exec/exec_darwin.go
+  s_a473f3fa4e8177::t_0cb87a5bbf0e36 1-102
+go/cmd/safer-exec/writable_openbsd.go
+  s_a473f3fa4e8177::t_d9186598826c7d 1-61
+go/cmd/safer-exec/lifetime_linux.go
+  s_a473f3fa4e8177::t_8e8629af8e4a0e 21,28-31,46-49,55-57,59-60,73-80,117-141,159-161,200-205
+go/cmd/safer-exec/supervise_darwin.go
+  s_a473f3fa4e8177::t_34f9312c1244de 88-90,124-126
+go/cmd/safer-exec/engine_darwin.go
+  s_a473f3fa4e8177::t_5e01837d5dc86d 93,105-108,114-116,139,256-260,266,338-341,345,356-390,398,616,714,1004
+go/cmd/safer-exec/contract2.go
+  s_a473f3fa4e8177::t_92082bef237fd2 1-247
+go/cmd/safer-exec/engine_windows.go
+  s_a473f3fa4e8177::t_f3575c2301e6da 42,311,353,386-389,391,399,453,504-506,643-650,693-735
+go/cmd/safer-exec/contract2_linux.go
+  s_a473f3fa4e8177::t_459a3f38f49dcf 1-155
+go/cmd/safer-exec/files_windows.go
+  s_a473f3fa4e8177::t_6f30b40b679289 1-56
+go/cmd/safer-exec/cgroup_linux.go
+  s_a473f3fa4e8177::t_f45370f134e059 114,243
+go/cmd/safer-exec/supervise_openbsd.go
+  s_a473f3fa4e8177::t_aac520a7620a88 79-84,143-154,164,166,174,176,181,185-186,192
+go/cmd/safer-exec/contract2_inner.go
+  s_a473f3fa4e8177::t_a3bfe19471c7f0 1-181
+go/cmd/safer-exec/report_windows.go
+  s_a473f3fa4e8177::t_2cceb41d4f077c 101-104
+go/cmd/safer-exec/engine_linux.go
+  s_a473f3fa4e8177::t_ba93bf827cf725 198,209-222,230,249,257,284-287,409-410,414-415,453-457,531-532,1096-1110,1115-1119,1127-1135,1335,1395-1399,1468-1469,1545,1553,1561,1569,1578,1585-1587,1739,1796,1804,1812,1820,1829,1839-1842,1857,1912-1918,1929-1935,1953-1955,1959-1967,2065-2067,2217-2218,2290,2303,2353,2433,2522,2537-2543,2702-2704,2755,2768,2934,2953-2955,3032-3040,3054,3072-3074,3077-3079,3088-3090,3099-3105,3116,3755,4001,4009,4018,4024,4033,4339,4346
+go/cmd/safer-exec/contract2_unix_test.go
+  s_a473f3fa4e8177::t_ca30866e32cf69 1-194
+go/cmd/safer-exec/contract2_main.go
+  s_a473f3fa4e8177::t_f41e2ce24597e8 1-294
+go/cmd/safer-exec/writable_darwin.go
+  s_a473f3fa4e8177::t_d4a6fcffb8db14 1-24
+go/cmd/safer-exec/writable_windows.go
+  s_a473f3fa4e8177::t_bfc1ceefa0b458 1-11
+go/cmd/safer-exec/blockexec_linux.go
+  s_a473f3fa4e8177::t_dcae82cb9f9fb7 200
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "957dcc7b796d17157e58a4c287f0626c1aa458f3",
+  "prompts": {},
+  "sessions": {
+    "s_a473f3fa4e8177": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a855ae9b-7763-4e23-b52c-85544dd8dd8e",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
