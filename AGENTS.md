@@ -30,9 +30,12 @@ The Go engine binary is named **`safer-exec-rt`** (runtime). The name `safer-exe
 ## Directory Structure
 
 ```
+contract/                     — The engine contract: README, config schema, test cases and reports
 go/                           — Go engine (platform-specific sandboxing)
   cmd/safer-exec/             — Entry point + platform engines
     main.go                   — Reads JSON config from stdin, dispatches
+    contract2*.go             — Contract 2: --describe, --config-file, --check-config, the isolation
+                                and exit records, the status pipe of the inner processes
     report.go                 — Report channel to the Node runner (audit entries, structured results)
     proxy.go                  — Egress proxy (hostname allowlist; TLS handshake observation for traceCrypto;
                                 SNI-mismatch, embedded-URL and upload-heavy detections)
@@ -66,6 +69,7 @@ go/                           — Go engine (platform-specific sandboxing)
     engine_windows_test.go    — Windows engine tests (re-exec the test binary as engine and workload)
    internal/
     config/                   — ExecConfig JSON contract (shared by all layers)
+    contract/                 — Contract 2: strict reading of the config, what the engine adds, report records
     learner/                  — Linux strace-based behavioral learner
     learnermac/               — macOS Seatbelt trace parser (learning mode)
     fsdiff/                   — Filesystem snapshot + SHA-256 diff utilities
@@ -187,9 +191,9 @@ node npm/src/cli.js harness import --harness=codex --print
 
 ### Config Contract (`go/internal/config/config.go`)
 
-The `ExecConfig` struct is the canonical JSON contract between Node.js and Go. All configuration flows through this struct. When adding a new feature:
+The `ExecConfig` struct holds every setting of a run. The package and the engine talk under contract 2 (`contract/README.md`, `go/internal/contract`), which refuses what it does not know; contract 1, the plain `ExecConfig`, keeps the behavior it had and is not to be changed. A new feature that a client asks for by a new field keeps the number 2, because an older engine refuses the field. Anything else, such as another default or a new rule about what the engine adds, needs a new number. What a platform cannot apply has to be recorded with `contract2.miss`, so that the isolation record stays true. When adding a new feature:
 
-1. Add the field to `ExecConfig` in `config.go`
+1. Add the field to `ExecConfig` in `config.go` and to `contract/config.schema.json`, with cases in `contract/cases/`
 2. Update the Node.js `SaferExec` class in `index.js`
 3. Update the platform engines (`engine_darwin.go`, `engine_linux.go`, and the Windows translation in `internal/mxc/translate.go`)
 4. Update the CLI argument parser in `cli.js`
