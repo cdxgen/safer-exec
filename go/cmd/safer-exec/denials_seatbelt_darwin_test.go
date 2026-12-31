@@ -42,34 +42,39 @@ func TestParseSeatbeltDenials(t *testing.T) {
 	}
 }
 
+// TestReportDenials allows a few runs, because the kernel drops reports when
+// it is busy.
 func TestReportDenials(t *testing.T) {
-	refused := filepath.Join(t.TempDir(), "refused")
-	// The command hides the refusal behind exit code 0.
-	cfg := config.ExecConfig{
-		Cmd:           "/bin/sh",
-		Args:          []string{"-c", `echo x > "$1" 2>/dev/null; true`, "sh", refused},
-		ReportDenials: true,
-	}
-	code, stdout, stderr := runEngine(t, cfg)
-	_, data, found := strings.Cut(stdout, "DENIALS:")
-	if code != 0 || !found {
-		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
-	}
-	var report config.DenialReport
-	if err := json.Unmarshal([]byte(data), &report); err != nil {
-		t.Fatal(err)
-	}
-	if report.Coverage != "logged" {
-		t.Skipf("the unified log is not readable here: %s", report.Note)
-	}
-	want := resolvePath(filepath.Dir(refused)) + "/refused"
-	for _, d := range report.Denials {
-		if d.Operation == "file-write" && d.Path == want && d.Process != "" {
-			if _, err := os.Stat(refused); !os.IsNotExist(err) {
-				t.Error("the file was written")
-			}
+	var last config.DenialReport
+	for range 4 {
+		refused := filepath.Join(t.TempDir(), "refused")
+		// The command hides the refusal behind exit code 0.
+		cfg := config.ExecConfig{
+			Cmd:           "/bin/sh",
+			Args:          []string{"-c", `echo x > "$1" 2>/dev/null; true`, "sh", refused},
+			ReportDenials: true,
+		}
+		code, stdout, stderr := runEngine(t, cfg)
+		_, data, found := strings.Cut(stdout, "DENIALS:")
+		if code != 0 || !found {
+			t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+		}
+		if _, err := os.Stat(refused); !os.IsNotExist(err) {
+			t.Fatal("the file was written")
+		}
+		last = config.DenialReport{}
+		if err := json.Unmarshal([]byte(data), &last); err != nil {
+			t.Fatal(err)
+		}
+		want := resolvePath(filepath.Dir(refused)) + "/refused"
+		if slices.ContainsFunc(last.Denials, func(d config.Denial) bool {
+			return d.Operation == "file-write" && d.Path == want && d.Process != ""
+		}) {
 			return
 		}
 	}
-	t.Errorf("no refusal of %s in %+v", want, report.Denials)
+	if last.Coverage != "logged" {
+		t.Skipf("the unified log is not readable here: %s", last.Note)
+	}
+	t.Errorf("no refusal of the write in %+v", last.Denials)
 }

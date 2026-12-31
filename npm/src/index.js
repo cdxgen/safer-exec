@@ -64,6 +64,7 @@ import {
   resolveRegistrySettings,
 } from './policies/registrySettings.js';
 import { run as runBinary, runPipe as runBinaryPipe, resolveBinaryPath } from './runner.js';
+import { nodeExecutable, standalone } from './standalone.js';
 import { buildFilesystemView, resolveVisiblePathInView } from './visibility.js';
 import { npmPolicy } from './policies/npm.js';
 import { pnpmPolicy } from './policies/pnpm.js';
@@ -130,10 +131,17 @@ function absolutePath(path) {
   return path ? resolve(path) : path;
 }
 
-/** The folders of the Node.js installation, under its path and its real path. */
+/**
+ * The folders of the Node.js installation, under its path and its real path.
+ * There are none when safer-exec runs without Node.js and PATH has none.
+ */
 function nodeRuntimeDirs() {
   const dirs = new Set();
-  for (const locate of [() => process.execPath, () => realpathSync(process.execPath)]) {
+  const node = nodeExecutable();
+  if (!node) {
+    return [];
+  }
+  for (const locate of [() => node, () => realpathSync(node)]) {
     try {
       const bin = dirname(locate());
       dirs.add(bin);
@@ -2656,6 +2664,7 @@ export class SaferExec extends EventEmitter {
         settingsEnvs.push(name);
       }
     }
+    const packed = standalone();
     // The engine adds what every client needs: the working directory and the
     // system's base paths, the filtering of the environment, the block on
     // itself, and it leaves out missing and hidden grants (contract/README.md).
@@ -2668,6 +2677,10 @@ export class SaferExec extends EventEmitter {
       hiddenReadPaths: grants.hiddenReadPaths,
       settingsPaths: grants.settingsPaths,
       settingsEnvs,
+      // The files of a standalone binary lie in the temporary directory, which
+      // a run can grant for writing. A command that changed them would decide
+      // what the next run starts.
+      ...(packed && { readOnlyPaths: packed.ownPaths }),
       allowHosts,
       allowIPs: this._allowIPs,
       allowPorts,

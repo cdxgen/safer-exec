@@ -53,16 +53,17 @@ func tagDenials(profile, tag string) string {
 
 // collectSeatbeltDenials lists the refusals that carry tag. To know that the
 // log is readable and has caught up with the run, it first has a process
-// refused and waits for that report.
+// refused and waits for that report. The kernel can drop this report too, so
+// every attempt causes another one.
 func collectSeatbeltDenials(since time.Time, tag string) {
 	probe := fmt.Sprintf("(version 1)(allow default)(deny file-read-data (literal \"/private/etc/hosts\") (with message %q))", tag+denialProbeSuffix)
-	_ = exec.Command("/usr/bin/sandbox-exec", "-p", probe, "/bin/cat", "/etc/hosts").Run()
 	ctx, cancel := context.WithTimeout(context.Background(), denialLogLimit)
 	defer cancel()
 	for attempt := 0; attempt < denialLogAttempts; attempt++ {
 		if attempt > 0 {
 			time.Sleep(500 * time.Millisecond)
 		}
+		_ = exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", probe, "/bin/cat", "/etc/hosts").Run()
 		// Only the kernel's reports count: the command can log any text.
 		out, err := exec.CommandContext(ctx, "/usr/bin/log", "show", "--style", "ndjson",
 			"--start", since.Add(-time.Second).Format("2006-01-02 15:04:05"),

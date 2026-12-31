@@ -28,6 +28,7 @@
 import { parseArgs } from 'node:util';
 import { SaferExec } from './index.js';
 import { runPipe, resolveBinaryPath } from './runner.js';
+import { declareCli, standalone } from './standalone.js';
 import { openOutput, writeOutput } from './outputs.js';
 import { openSync, readFileSync, writeFileSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
@@ -52,6 +53,8 @@ function readPackageVersion() {
 }
 
 const VERSION = readPackageVersion();
+
+declareCli();
 
 /**
  * Print help text to stdout.
@@ -892,7 +895,11 @@ async function runDiagnosticsAndPrint() {
   out.push('  Platform:    ' + data.platform + ' (' + data.arch + ')');
   out.push('  Kernel:      ' + data.kernel);
   out.push('  Release:     ' + (data.release || 'N/A'));
-  out.push('  Node.js:     ' + (data.nodeVersion || process.version));
+  if (standalone()?.runtime === 'bun') {
+    out.push('  Bun:         v' + process.versions.bun);
+  } else {
+    out.push('  Node.js:     ' + (data.nodeVersion || process.version));
+  }
   out.push('');
 
   // OS Capabilities
@@ -1231,6 +1238,19 @@ function parseSimpleFlags(args) {
 }
 
 /**
+ * Exit once everything that was printed has reached its reader. Bun writes to
+ * a pipe in the background, and process.exit() alone would drop what a slow
+ * reader has not taken yet.
+ *
+ * @param {number} code
+ */
+async function exitAfterOutput(code) {
+  await Promise.all([process.stdout, process.stderr].map(
+    (stream) => new Promise((done) => stream.end(() => done()))));
+  process.exit(code);
+}
+
+/**
  * Main CLI entry point.
  */
 async function main() {
@@ -1238,10 +1258,10 @@ async function main() {
 
   // Subcommands with their own flag surface — dispatch before strict parsing
   if (argv[0] === 'hook') {
-    process.exit(await runHookSubcommand(argv.slice(1)));
+    await exitAfterOutput(await runHookSubcommand(argv.slice(1)));
   }
   if (argv[0] === 'harness') {
-    process.exit(await runHarnessSubcommand(argv.slice(1)));
+    await exitAfterOutput(await runHarnessSubcommand(argv.slice(1)));
   }
 
   const { values, positionals } = parseCliArgs();
@@ -1255,13 +1275,13 @@ async function main() {
   // Handle --help
   if (values.help) {
     printHelp();
-    process.exit(0);
+    await exitAfterOutput(0);
   }
 
   // Handle diagnostics command
   if (positionals.length === 1 && positionals[0] === 'diagnostics') {
     await runDiagnosticsAndPrint();
-    process.exit(0);
+    await exitAfterOutput(0);
   }
 
   // Handle bootstrap-apparmor command
@@ -1272,11 +1292,23 @@ async function main() {
       process.stderr.write('[safer-exec] Error: bootstrap-apparmor command requires root/sudo privileges.\n');
       process.exit(1);
     }
-    const resolvedPath = resolveBinaryPath();
+    let resolvedPath;
+    try {
+      resolvedPath = resolveBinaryPath();
+    } catch (err) {
+      process.stderr.write(`[safer-exec] Error: ${err.message}\n`);
+      process.exit(1);
+    }
     const binaryPath = (resolvedPath && resolvedPath !== 'safer-exec-rt') ? resolvedPath : '/usr/local/bin/safer-exec-rt';
     if (!existsSync(binaryPath)) {
       process.stderr.write(`[safer-exec] Warning: The binary at ${binaryPath} does not exist. Skipping AppArmor profile creation.\n`);
       process.exit(0);
+    }
+    if (standalone()) {
+      process.stderr.write(
+        `[safer-exec] Warning: the profile holds only for ${binaryPath}, where this standalone binary was unpacked. ` +
+          'Run this command and later ones with CAXA_TEMP_DIR set to a permanent directory that only root can write to.\n'
+      );
     }
     const profilePath = '/etc/apparmor.d/safer-exec';
     const profileContent = `
@@ -1353,7 +1385,7 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
       }
       writeDenials(result, outputs['denials-output-file'], false);
       process.stdout.write(JSON.stringify(result, null, 2) + '\n');
-      process.exit(result.exitCode);
+      await exitAfterOutput(result.exitCode);
     }
 
     // Normal mode: stream stdout/stderr in real-time as the command runs
@@ -1419,7 +1451,7 @@ profile safer-exec ${binaryPath} flags=(unconfined) {
       );
     }
 
-    process.exit(result.exitCode);
+    await exitAfterOutput(result.exitCode);
   } catch (err) {
     if (values.json) {
       process.stdout.write(JSON.stringify({ error: err.message }, null, 2) + '\n');

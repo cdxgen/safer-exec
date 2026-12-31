@@ -29,6 +29,7 @@ import { basename, dirname, join, win32 } from 'node:path';
 import { readFileSync, existsSync, chmodSync, realpathSync } from 'node:fs';
 import { arch, constants, platform } from 'node:os';
 import { createRequire } from 'node:module';
+import { standalone } from './standalone.js';
 
 /**
  * Validate that an object looks like an audit log entry.
@@ -63,6 +64,20 @@ const __dirname = dirname(__filename);
  * @throws {Error} If no binary can be found for the current platform
  */
 export function resolveBinaryPath() {
+  // A standalone binary uses the engine that it was packed with and looks
+  // nowhere else: the other places can belong to the project that is being
+  // scanned.
+  const packed = standalone();
+  if (packed) {
+    if (!existsSync(packed.engine)) {
+      throw new Error(
+        `safer-exec: the engine of this standalone binary is missing at ${packed.engine}. ` +
+          'Delete the directory that holds it and start safer-exec again.',
+      );
+    }
+    return packed.engine;
+  }
+
   const currentPlatform = platform();
   const currentArch = arch();
   const localArch = currentArch === 'x64' ? 'amd64' : currentArch;

@@ -78,7 +78,7 @@ The result object is additive: fields appear only when their mode is on (`fsDiff
 
 ## Versioning and distribution
 
-The npm package and the engine share a version (1.4.5 at the time of writing). Platform binaries ship as optional dependencies so a single `npm install @cdxgen/safer-exec` works on darwin, linux and windows for arm64 and amd64; standalone SEA binaries are also published on GitHub Releases with checksum files for verification. The BPF objects for amd64 and arm64 are pre-compiled and embedded in the engine so Linux crypto tracing needs no clang or kernel headers at run time.
+The npm package and the engine share a version (2.0.0 at the time of writing). Platform binaries ship as optional dependencies so a single `npm install @cdxgen/safer-exec` works on darwin, linux and windows for arm64 and amd64; standalone SEA binaries are also published on GitHub Releases with checksum files for verification. One kind packs Node.js with the CLI, the other, with the suffix `-bun`, holds the CLI compiled ahead of time by Bun and has an SBOM. Both unpack to a directory before they start; the README describes [where, and who may write to it](https://github.com/cdxgen/safer-exec#where-a-standalone-binary-unpacks). The BPF objects for amd64 and arm64 are pre-compiled and embedded in the engine so Linux crypto tracing needs no clang or kernel headers at run time.
 
 ## Start-up time
 

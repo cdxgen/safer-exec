@@ -7,6 +7,7 @@ on:
       - '.github/workflows/binary-builds.yml'
       - 'npm/**'
       - 'go/**'
+      - 'tests/standalone.test.js'
   push:
     branches:
       - main
@@ -93,7 +94,7 @@ jobs:
             -v "${{ github.workspace }}:${{ github.workspace }}" \
             -w "${{ github.workspace }}" \
             alpine:3.21 \
-            sh -c "apk add --no-cache curl xz bash libstdc++ && \
+            sh -c "apk add --no-cache binutils curl xz bash libstdc++ && \
                    NODE_ARCH=\$(if [ '${{ matrix.arch }}' = 'amd64' ]; then echo 'x64'; else echo 'arm64'; fi) && \
                    curl -fsSL -O https://unofficial-builds.nodejs.org/download/release/v24.16.0/node-v24.16.0-linux-\${NODE_ARCH}-musl.tar.xz && \
                    tar -xJf node-v24.16.0-linux-\${NODE_ARCH}-musl.tar.xz && \
@@ -128,16 +129,27 @@ jobs:
             ./${bin_name} --version
           fi
           
-           echo "Testing network sandboxing (should fail to resolve host)..."
+          echo "Testing network sandboxing (curl has to work first, and then fail to connect)..."
+          # curl: 6 is a name that does not resolve, 7 a refused connection
+          network_check='
+            curl_args="-sS -I -o /dev/null --connect-timeout 10 --retry 3 https://api.github.com"
+            "$0" -- curl $curl_args || { echo "Error: curl does not work in a sandbox with a network!"; exit 1; }
+            status=0
+            "$0" --disable-network -- curl $curl_args || status=$?
+            case "$status" in
+              6|7) echo "The sandbox blocked the request." ;;
+              *) echo "Error: curl ended with $status in a sandbox without a network!"; exit 1 ;;
+            esac'
           if [[ "${{ matrix.libc }}" == "musl" ]]; then
             docker run --rm \
               --privileged \
               -v "${{ github.workspace }}:${{ github.workspace }}" \
               -w "${{ github.workspace }}" \
+              -e network_check="$network_check" \
               alpine:3.21 \
-              sh -c "apk add --no-cache curl libstdc++ && ./${bin_name} --disable-network -- curl -I -m 2 https://api.github.com" && (echo "Error: Sandbox did not restrict network!" && exit 1) || echo "Network sandbox blocked request successfully!"
+              sh -c "apk add --no-cache curl libstdc++ && sh -c \"\$network_check\" ./${bin_name}"
           else
-            ./${bin_name} --disable-network -- curl -I -m 2 https://api.github.com && (echo "Error: Sandbox did not restrict network!" && exit 1) || echo "Network sandbox blocked request successfully!"
+            sh -c "$network_check" "./${bin_name}"
           fi
 
           if [[ "${{ matrix.os }}" == "linux" ]]; then
@@ -266,3 +278,292 @@ jobs:
           files: |
             safer-exec-${{ matrix.os }}-${{ matrix.arch }}*
             safer-exec-rt-${{ matrix.os }}-${{ matrix.arch }}*
+
+  # The CLI compiled ahead of time by Bun and packed with the engine. Bun
+  # compiles only for the host it runs on, so every platform is built, tested
+  # and described on a machine of its own. The musl legs do it in an Alpine
+  # container: the steps with `shell: on-target {0}` run there, and on the
+  # runner itself for the other legs. This job runs code of the repository and
+  # can only read it; bun-release attaches the files.
+  bun-binaries:
+    name: bun-binaries (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-amd64
+            os: darwin
+            arch: amd64
+            runner: macos-15-intel
+          - platform: darwin-arm64
+            os: darwin
+            arch: arm64
+            runner: macos-15
+          - platform: linux-amd64
+            os: linux
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - platform: linux-amd64-musl
+            os: linux
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux-arm64-musl
+            os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    env:
+      NAME: safer-exec-${{ matrix.platform }}-bun
+      PLATFORM: ${{ matrix.platform }}
+      TARGET_OS: ${{ matrix.os }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      CDXGEN: "@cdxgen/cdxgen@13.12.0"
+      # alpine:3.23, for amd64 and arm64
+      ALPINE: alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version: "1.26"
+          cache: false
+
+      - name: Use Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      # Static, so the musl legs can build it on the runner too.
+      - name: Build the Go engine
+        run: |
+          cd go
+          CGO_ENABLED=0 GOOS="$TARGET_OS" GOARCH="$TARGET_ARCH" go build \
+            -trimpath -ldflags="-s -w" -o bin/safer-exec-rt ./cmd/safer-exec/
+
+      - name: Allow unprivileged user namespaces
+        if: matrix.os == 'linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      # on-target runs the script of a step in the container or on the runner.
+      # The container has the workspace and the temporary directory at the
+      # paths they have outside. It is privileged because the engine creates
+      # namespaces in it. Node.js moves out of /usr/bin because the standalone
+      # test leaves out every system directory that has a node.
+      - name: Prepare the target
+        run: |
+          mkdir "$RUNNER_TEMP/target"
+          command="bash"
+          if [[ "$PLATFORM" == *-musl ]]; then
+            docker run --detach --init --privileged --name target \
+              -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+              -w "$GITHUB_WORKSPACE" \
+              -e CI -e NAME -e PLATFORM -e TARGET_OS -e TARGET_ARCH -e RUNNER_TEMP \
+              -e PATH=/opt/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+              "$ALPINE" sleep 3600
+            docker exec target sh -euc '
+              apk add --no-cache bash curl libstdc++ nodejs npm unzip
+              mkdir -p /opt/node/bin
+              mv /usr/bin/node /opt/node/bin/'
+            command="docker exec target bash"
+          fi
+          # shellcheck disable=SC2016
+          printf '#!/bin/sh\nexec %s -euo pipefail "$1"\n' "$command" > "$RUNNER_TEMP/target/on-target"
+          chmod +x "$RUNNER_TEMP/target/on-target"
+          echo "$RUNNER_TEMP/target" >> "$GITHUB_PATH"
+
+      - name: Build
+        shell: on-target {0}
+        run: |
+          STANDALONE_BUN="$(node .github/scripts/setup-bun.mjs "$RUNNER_TEMP/bun")"
+          export STANDALONE_BUN
+          STANDALONE_RUNTIME=bun OUTPUT_BINARY="$NAME" bash .github/scripts/build-standalone.sh
+
+      - name: Compare the binary with the Node.js CLI
+        shell: on-target {0}
+        run: SAFER_EXEC_STANDALONE="$PWD/$NAME" node --test tests/standalone.test.js
+
+      # Each check first shows that the command itself works, so that a binary
+      # that does not start cannot pass as one that blocks.
+      - name: Check the sandbox
+        shell: on-target {0}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          echo "The network is blocked"
+          request=(curl -sS -I -o /dev/null --connect-timeout 10 --retry 3 https://api.github.com)
+          "./$NAME" -- "${request[@]}" || fail "curl does not work in a sandbox with a network"
+          status=0
+          output=$("./$NAME" --disable-network -- "${request[@]}" 2>&1) || status=$?
+          echo "$output"
+          # curl: 6 is a name that does not resolve, 7 a refused connection
+          [[ "$status" == 6 || "$status" == 7 ]] || fail "curl ended with $status in a sandbox without a network"
+
+          echo "Library loads are traced"
+          output=$("./$NAME" --trace-libraries --audit -- node tests/fixtures/trace_fixture.js 2>&1)
+          echo "$output"
+          case "$PLATFORM" in
+            darwin-*) expected='file-read.*\.(dylib|framework)|\.(dylib|framework).*file-read' ;;
+            *-musl) expected='ld-musl.*lib-load' ;;
+            *) expected='libc\.so.*lib-load' ;;
+          esac
+          grep -q trace-fixture-run <<<"$output" || fail "the fixture did not run"
+          grep -Eq "$expected" <<<"$output" || fail "no library load was reported"
+
+          # The container runs as root with every capability, so this check
+          # uses an account that has none.
+          echo "HTTP tracing without the capabilities for it is a warning"
+          trace=("$PWD/$NAME" --trace-http-urls -- /bin/echo http-trace-ok)
+          if [[ "$(id -u)" == 0 ]]; then
+            output=$(HOME=/tmp su -s /bin/sh nobody -c "$(printf '%q ' "${trace[@]}")" 2>&1) || fail "the command failed: $output"
+          else
+            output=$("${trace[@]}" 2>&1) || fail "the command failed: $output"
+          fi
+          echo "$output"
+          grep -q '^http-trace-ok$' <<<"$output" || fail "the command did not run"
+          grep -q 'safer-exec: warning: http-trace:' <<<"$output" || fail "there is no warning"
+
+      - name: Unpack the binary
+        shell: on-target {0}
+        run: |
+          CAXA_TEMP_DIR="$RUNNER_TEMP/unpacked" "./$NAME" --version
+          cmp "$RUNNER_TEMP"/unpacked/apps/*/*/app/safer-exec-rt go/bin/safer-exec-rt
+
+      - name: Take over the files of the container
+        if: endsWith(matrix.platform, '-musl')
+        run: |
+          docker rm --force target
+          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/unpacked"
+
+      - name: Check that no glibc newer than 2.17 is needed
+        if: matrix.os == 'linux' && !endsWith(matrix.platform, '-musl')
+        run: |
+          set -euo pipefail
+          newest=$(objdump -T "$RUNNER_TEMP"/unpacked/apps/*/*/app/main |
+            grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1)
+          echo "Newest glibc symbol version: $newest"
+          test "$(printf '%s\n' GLIBC_2.17 "$newest" | sort -V | tail -n 1)" = GLIBC_2.17
+
+      # caxa's metadata file lists Bun, the libraries in it and the npm package.
+      # cdxgen reads no Go binary without blint, but it lists the modules of a
+      # Go module for the platform it runs on. They have to be the ones that Go
+      # recorded in the packed engine. cdxgen takes the version of the standard
+      # library from go.mod, so the one of the toolchain replaces it. The
+      # library has a CPE and no purl; cdxgen makes up an npm one for it. The
+      # plugins manifest is how cdxgen finds a native program and its SBOM in
+      # an unpacked app; it is only written to this copy.
+      - name: Write the post-build SBOM
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sbom"
+          mkdir -p "$work/metadata"
+          app=$(echo "$RUNNER_TEMP"/unpacked/apps/*/*)
+          engine="$app/app/safer-exec-rt"
+          version=$(jq -r .version npm/package.json)
+
+          npx -y "$CDXGEN" -t go --no-recurse --no-install-deps -o "$work/go.cdx.json" go
+          go version -m "$engine" | awk '$1 == "dep" { print "pkg:golang/" $2 "@" $3 }' | sort > "$work/packed"
+          jq -r '.components[].purl // empty' "$work/go.cdx.json" | sort > "$work/listed"
+          test -s "$work/packed"
+          diff "$work/packed" "$work/listed"
+
+          stdlib="v$(go version "$engine" | sed -n 's/.* go\([0-9][0-9.]*\).*/\1/p')"
+          jq --arg stdlib "$stdlib" '
+            def ref: if startswith("pkg:golang/stdlib@") then "pkg:golang/stdlib@" + $stdlib else . end;
+            (.components[] | select(.name == "stdlib")) |=
+              (.version = $stdlib)
+            | .components[]."bom-ref" |= ref
+            | .dependencies |= map(.ref |= ref | .dependsOn |= map(ref))
+          ' "$work/go.cdx.json" > "$app/engine.cdx.json"
+          cp npm/package.json "$app/package.json"
+          jq --arg version "$version" '{plugins: [{
+            name: "safer-exec-rt",
+            binaryPath: "app/safer-exec-rt",
+            sbomFile: "engine.cdx.json",
+            component: (.metadata.component | del(.properties)
+              | .version = $version | .purl += "@" + $version | ."bom-ref" += "@" + $version)
+          }]}' "$app/engine.cdx.json" > "$app/plugins-manifest.json"
+          jq --arg version "$version" '.parentComponent.version = $version' \
+            "$NAME-metadata.json" > "$work/metadata/$NAME-metadata.json"
+
+          sbom="$NAME-postbuild.cdx.json"
+          npx -y "$CDXGEN" -t caxa --lifecycle post-build --no-recurse --no-install-deps \
+            --no-include-formulation --author "Team AppThreat" --caxa-app-dir "$app" -o "$work/$sbom" "$work/metadata"
+          jq --arg stdlib "$stdlib" '
+            (.components[] | select(."bom-ref" == "pkg:golang/stdlib@" + $stdlib)) |=
+              (del(.purl, (.properties[]? | select(.name == "cdx:crypto:pqc:libraryVersionSource")))
+                | .cpe = "cpe:2.3:a:golang:go:" + $stdlib[1:] + ":*:*:*:*:*:*:*")
+          ' "$work/$sbom" > "$sbom"
+          npx -y -p "$CDXGEN" cdx-validate -i "$sbom" --strict --fail-severity critical --no-include-manual
+          # Everything that is in the file has to be listed.
+          while read -r ref; do
+            jq -e --arg ref "$ref" 'any(.components[]; ."bom-ref" | startswith($ref))' "$sbom" > /dev/null ||
+              { echo "::error::$sbom does not list $ref"; exit 1; }
+          done < <(printf '%s\n' pkg:generic/oven-sh/bun@ "pkg:npm/@cdxgen/safer-exec@$version" \
+            "pkg:golang/github.com/cdxgen/safer-exec/go@$version" "pkg:golang/stdlib@$stdlib"; cat "$work/packed")
+
+      - name: Write the checksum
+        run: |
+          if [[ "$TARGET_OS" == darwin ]]; then
+            shasum -a 256 "$NAME" > "$NAME.sha256"
+          else
+            sha256sum "$NAME" > "$NAME.sha256"
+          fi
+          cat "$NAME.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: safer-exec-bun-${{ matrix.platform }}
+          path: |
+            ${{ env.NAME }}
+            ${{ env.NAME }}.sha256
+            ${{ env.NAME }}-postbuild.cdx.json
+          if-no-files-found: error
+
+  # Runs no code of the repository, and only after every leg of bun-binaries
+  # has passed, so a release never gets a part of the set.
+  bun-release:
+    needs: bun-binaries
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write  # to attach the files to the release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: safer-exec-bun-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check that every file is there and matches its checksum
+        working-directory: dist
+        run: |
+          count=0
+          for platform in darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 linux-amd64-musl linux-arm64-musl; do
+            name="safer-exec-$platform-bun"
+            grep -Eq "^[0-9a-f]{64} [ *]$name\$" "$name.sha256"
+            sha256sum -c "$name.sha256"
+            test "$(jq -r .bomFormat "$name-postbuild.cdx.json")" = CycloneDX
+            count=$((count + 3))
+          done
+          test "$(find . -type f | wc -l)" -eq "$count"
+
+      - name: Attach the files to the release
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64  # v3.0.3
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true

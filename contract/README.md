@@ -11,7 +11,7 @@ Contract 1 is the config and report of safer-exec 1.4.5 and earlier. An engine s
 `safer-exec-rt --describe` prints one JSON object and does nothing else:
 
 ```json
-{"version":"1.4.5","contracts":[1,2],"platform":"darwin","arch":"arm64","features":["config-file","config-fd","report-file","check-config","stdin","accept-reduced","hidden-read-paths","accept-namespaces","allow-hidden-below","read-only-paths","denied-paths","proxy-ports","unix-sockets"]}
+{"version":"2.0.0","contracts":[1,2],"platform":"darwin","arch":"arm64","features":["config-file","config-fd","report-file","check-config","stdin","accept-reduced","hidden-read-paths","accept-namespaces","allow-hidden-below","read-only-paths","denied-paths","proxy-ports","unix-sockets"]}
 ```
 
 `unix-sockets` is there on Linux and macOS only.
@@ -91,7 +91,7 @@ The report has one JSON object per line. A line without its newline was not writ
 
 | Record | Meaning |
 | --- | --- |
-| `{"report":2,"engine":"1.4.5"}` | The first record. |
+| `{"report":2,"engine":"2.0.0"}` | The first record. |
 | `{"dropped":[{"path":"/x","reason":"missing"}]}` | Grants of the config that were left out. `reason` is `missing` or `hidden`. |
 | `{"isolation":{"level":"full","missing":[],"notes":[]}}` | What the command runs with. Written once, before the command starts. |
 | `{"message":{"level":"warning","text":"..."}}` | A diagnostic of the engine: `error`, `warning` or `info`. |

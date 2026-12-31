@@ -12,19 +12,10 @@
  * @module policies/npm
  */
 
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { existsSync } from 'node:fs';
+import { nodeReadPaths } from '../standalone.js';
 import { getSslPaths } from './sslhelper.js';
-
-function getNodeDir() {
-  return dirname(process.execPath);
-}
-
-function getNodeLibDir() {
-  const nodeDir = getNodeDir();
-  const libDir = nodeDir.replace(/bin$/, 'lib');
-  return join(libDir, 'node_modules');
-}
 
 export function npmPolicy() {
   const home = process.env.HOME || process.env.USERPROFILE || '';
@@ -40,8 +31,7 @@ export function npmPolicy() {
     ],
 
     readPaths: [
-      getNodeDir(),
-      getNodeLibDir(),
+      ...nodeReadPaths(),
       ...getSslPaths(),
       join(cwd, 'package.json'),
       join(cwd, 'package-lock.json'),

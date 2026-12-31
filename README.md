@@ -766,7 +766,19 @@ Run by hand without `reportFd`, the engine keeps the older protocol: `FSDIFF:`, 
 
 For environments without Node.js, or when you want to execute sandboxed commands directly using a standalone binary, pre-built Single Executable Application (SEA) binaries are published to GitHub Releases.
 
-These binaries are fully self-contained, wrapping Node.js and the statically compiled Go engine into a single executable.
+Each file holds the CLI and the statically compiled Go engine, and comes in two kinds. `safer-exec-<os>-<arch>[-musl]` packs Node.js with the sources of the CLI. `safer-exec-<os>-<arch>[-musl]-bun` holds the CLI compiled ahead of time by [Bun](https://bun.com) 1.5.0 and no Node.js. Both take the same options and use the same engine, and CI compares the Bun file with the CLI under Node.js on every platform. The `-bun` files are part of the releases from 2.0.0 on.
+
+The Bun file is smaller and starts sooner. The table shows files built from the sources of version 1.4.5 with the current packaging, on an Apple M4 Pro with macOS 15. The times are medians of alternating runs on a machine that had other work to do, so compare the columns and not the absolute values.
+
+|                                             | Node.js file | Bun file |
+| ------------------------------------------- | ------------ | -------- |
+| Size of the file                            | 29 MB        | 24 MB    |
+| Size of the unpacked directory              | 99 MB        | 67 MB    |
+| `--version`, first run, which unpacks it    | 155 ms       | 91 ms    |
+| `--version`, later runs                     | 60 ms        | 15 ms    |
+| `--disable-network -- /usr/bin/true`, later | 197 ms       | 160 ms   |
+
+The Linux files without `-musl` in the name that are compiled by Bun need glibc 2.17 or later.
 
 ### Supported Platforms and Architectures
 
@@ -786,23 +798,57 @@ You can download and verify the integrity of the standalone binaries using `curl
 OS="linux" # or "darwin"
 ARCH="amd64" # or "arm64"
 LIBC="" # or "-musl" for alpine/musl distributions
-VERSION="0.5.0"
+RUNTIME="" # or "-bun" for the file compiled by Bun, from 2.0.0 on
+VERSION="2.0.0"
+
+NAME="safer-exec-${OS}-${ARCH}${LIBC}${RUNTIME}"
 
 # Download binary and checksum files
-curl -L -O "https://github.com/cdxgen/safer-exec/releases/download/v${VERSION}/safer-exec-${OS}-${ARCH}${LIBC}"
-curl -L -O "https://github.com/cdxgen/safer-exec/releases/download/v${VERSION}/safer-exec-${OS}-${ARCH}${LIBC}.sha256"
+curl -L -O "https://github.com/cdxgen/safer-exec/releases/download/v${VERSION}/$NAME"
+curl -L -O "https://github.com/cdxgen/safer-exec/releases/download/v${VERSION}/$NAME.sha256"
 
 # Verify checksum
 if [[ "$OS" == "darwin" ]]; then
-  shasum -a 256 -c "safer-exec-${OS}-${ARCH}${LIBC}.sha256"
+  shasum -a 256 -c "$NAME.sha256"
 else
-  sha256sum -c "safer-exec-${OS}-${ARCH}${LIBC}.sha256"
+  sha256sum -c "$NAME.sha256"
 fi
 
 # Make binary executable and run
-chmod +x "safer-exec-${OS}-${ARCH}${LIBC}"
-./safer-exec-${OS}-${ARCH}${LIBC} --version
+chmod +x "$NAME"
+"./$NAME" --version
 ```
+
+Each `-bun` file also has a CycloneDX SBOM in the release, `safer-exec-<os>-<arch>[-musl]-bun-postbuild.cdx.json`. It is made from the finished file and lists Bun with the libraries built into it, the npm package, and the engine with its Go modules and the version of the Go standard library.
+
+On Alpine Linux both kinds of file need the C++ library of the distribution: `apk add libstdc++`.
+
+### Where a Standalone Binary Unpacks
+
+Before the CLI starts, a standalone binary of either kind unpacks itself to `caxa` in the temporary directory, for example `/tmp/caxa`. Later runs start what is there and do not compare it with the file again, so whoever can write to this directory decides what the next run executes.
+
+> **Releases up to 1.4.5 are affected by [GHSA-w95w-rhvj-hvh5](https://github.com/cdxgen/caxa/security/advisories/GHSA-w95w-rhvj-hvh5).** On a Linux machine that several users share, another local user can put a program into `/tmp/caxa` before the first run of a standalone binary, which then starts it. Use a later release, or set `CAXA_TEMP_DIR` to a private directory as shown below. The npm package is not affected.
+
+Later releases use the default directory only when it is a real directory that belongs to the current user or to root and that nobody else can write to. If `caxa` does not qualify, the binary uses `caxa-<uid>` next to it under the same rules, and if that does not qualify either, it stops with a message that names the directory. Delete such a directory instead of changing its mode, because the files in it may come from someone else.
+
+`CAXA_TEMP_DIR` names another directory. It is used without these checks, so choose one that only the user who runs safer-exec can write to, and set it for every run:
+
+```bash
+install -d -m 700 "$HOME/.cache/safer-exec"
+export CAXA_TEMP_DIR="$HOME/.cache/safer-exec"
+```
+
+The sandboxed command must not be able to change the unpacked files either. safer-exec makes them and the binary read-only for the command, also when a write path covers them. `--learn` restricts nothing, so use it only with commands you trust. Linux in [reduced isolation](#full-isolation-on-ubuntu-2404) cannot take a part out of a write path, so do not grant `/tmp`, or another directory above the unpacked files, for writing there.
+
+An AppArmor profile names the path of the engine, and `sudo safer-exec bootstrap-apparmor` run from a standalone binary uses the path in the unpacked directory. Set `CAXA_TEMP_DIR` to a permanent directory that only root can write to for this command and all later runs, and run the command again after an update, because each version unpacks to a directory of its own. Old versions are not removed.
+
+### Differences of the Bun Files
+
+- The policies for package managers let the command read the Node.js installation. The Bun file has none of its own, so it takes the first `node` in an absolute directory on `PATH`. A shim of a version manager that is a link to another program does not count. Without Node.js on `PATH` the policies work, but grant no such directory.
+- `safer-exec diagnostics` prints the version of Bun in place of that of Node.js.
+- With `BUN_BE_BUN=1` in its environment the program does not run as safer-exec. It has no Bun command line either, so it ends with an error and starts no command. Unset the variable if another tool has set it.
+
+Agent hooks that `safer-exec harness install` writes from a standalone binary of either kind call the binary by its path. Put it in its permanent place first, and install the hooks again after moving it.
 
 ## Prerequisites
 

@@ -20,7 +20,6 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   FETCH_TOOLS,
   READ_TOOLS,
@@ -32,8 +31,7 @@ import {
   resolveActivityPath,
 } from './harnesses/rules.js';
 import { HARNESSES as HARNESS_ADAPTERS } from './harnesses/index.js';
-
-const CLI_PATH = fileURLToPath(new URL('./cli.js', import.meta.url));
+import { cliCommand } from './standalone.js';
 
 /** Map any harness's event name to the canonical one. */
 const EVENT_ALIASES = {
@@ -332,10 +330,7 @@ export function harnessSupportsUpdatedInput(harnessId) {
 export function buildWrapCommand(command, opts = {}) {
   const policyFile = opts.policyFile || '';
   const auditLog = opts.auditLog || '';
-  const parts = [
-    shQuote(process.execPath),
-    shQuote(CLI_PATH),
-  ];
+  const parts = cliCommand().map(shQuote);
   if (policyFile) parts.push(`--policy-file=${shQuote(policyFile)}`);
   parts.push('--diff', '--audit', '--trace-exec');
   if (auditLog) parts.push(`--audit-output-file=${shQuote(auditLog)}`);

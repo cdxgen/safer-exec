@@ -29,6 +29,8 @@ safer-exec harness uninstall --harness=claude-code
 
 Installation is idempotent. Existing hook groups are preserved; only groups whose command matches the safer-exec CLI and a `hook pre|post` invocation are replaced. A one-time backup of each settings file is written next to it with a `.safer-exec.bak` suffix before the first modification. The converted permissions land in the hook config directory as `harness-policy.json` unless an explicit `--policy-file` is given, and an explicit user policy always wins over an import.
 
+The hook commands name the program that ran the installation: Node.js with the path of `cli.js` for the npm package, or the path of the file for a [standalone binary](https://github.com/cdxgen/safer-exec#standalone-sea-binaries). Put a standalone binary in its permanent place before you install the hooks, and install them again after moving it. The harness starts the hooks with its own environment, so a `CAXA_TEMP_DIR` that the binary needs has to be set there too.
+
 ## Payload normalization
 
 Every harness has its own hook payload dialect. The engine accepts all of them and normalizes to one shape. Event aliases such as `BeforeTool`, `pre-tool-use` and `preToolUse` collapse to the canonical `PreToolUse` and `PostToolUse`. The tool name is read from `tool_name`, `toolName` or `tool`; the input from `tool_input`, `toolInput`, the double-encoded `toolArgs` string Copilot sends, or `toolInputString`. When the payload carries no harness identifier, a heuristic infers it from the event spelling and the shape of the fields. The normalized record carries `harness`, `event`, `sessionId`, `toolUseId`, `cwd`, `permissionMode`, `toolName`, `toolInput` and the raw payload.

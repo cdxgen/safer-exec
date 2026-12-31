@@ -5,6 +5,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { platform, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -25,6 +26,56 @@ function folder(t) {
   return dir;
 }
 
+/** Whether the log of macOS shows a refusal, asked without the engine. */
+function logWorks() {
+  const tag = `safer-exec-test-${randomUUID()}`;
+  const profile = `(version 1)(allow default)(deny file-read-data (literal "/private/etc/hosts") (with message "${tag}"))`;
+  spawnSync('/usr/bin/sandbox-exec', ['-p', profile, '/bin/cat', '/etc/hosts']);
+  const { stdout } = spawnSync('/usr/bin/log',
+    ['show', '--last', '1m', '--predicate', `processID == 0 AND eventMessage CONTAINS "${tag}"`], { encoding: 'utf-8' });
+  return Boolean(stdout?.includes('Sandbox: cat'));
+}
+
+/**
+ * Get a report that shows the refusal of a write. The kernel of macOS drops
+ * reports when it is busy, and then the engine says that it cannot tell or
+ * the list lacks the entry, so a few runs are allowed there. The test fails
+ * when none has the refusal although the log works, and is skipped when the
+ * log does not work either.
+ *
+ * @param {Object} t - The test context
+ * @param {(file: string) => Object|Promise<Object>} attempt - Has the write
+ *   to `file` refused and returns the report, with its `denials`
+ * @returns {Promise<Object|undefined>} The entry, or undefined when the test
+ *   is skipped or the platform has no such report
+ */
+async function refusedWrite(t, attempt) {
+  const seen = [];
+  for (let run = 0; run < (platform() === 'darwin' ? 4 : 1); run++) {
+    const file = join(folder(t), 'refused');
+    const { coverage, note, denials } = await attempt(file);
+    assert.ok(!existsSync(file));
+    if (coverage === 'none') {
+      assert.equal(denials, null);
+      assert.ok(note);
+    } else {
+      assert.equal(coverage, 'logged', note);
+    }
+    const entry = denials?.find((d) => d.path === file);
+    if (entry) {
+      return entry;
+    }
+    seen.push({ coverage, note, denials });
+  }
+  if (platform() !== 'darwin') {
+    assert.equal(seen[0].coverage, 'none', JSON.stringify(seen));
+    return undefined;
+  }
+  assert.ok(!logWorks(), JSON.stringify(seen));
+  t.skip('the log of this Mac shows no refusals');
+  return undefined;
+}
+
 const sandbox = () => new SaferExec().readPaths('/usr', '/bin', '/lib', '/lib64').reportDenials();
 
 describe('reportDenials', () => {
@@ -40,22 +91,16 @@ describe('reportDenials', () => {
   });
 
   it('says whether it can tell', { skip }, async (t) => {
-    const file = join(folder(t), 'refused');
-    const result = await sandbox().run('/bin/sh', hidden(file));
-    assert.equal(result.exitCode, 0, result.stderr);
-    assert.ok(!existsSync(file));
-    const { coverage, note } = result.denialReport;
-    if (coverage === 'none') {
-      assert.equal(result.denials, null);
-      assert.ok(note);
-      return;
+    const entry = await refusedWrite(t, async (file) => {
+      const result = await sandbox().run('/bin/sh', hidden(file));
+      assert.equal(result.exitCode, 0, result.stderr);
+      return { ...result.denialReport, denials: result.denials };
+    });
+    if (entry) {
+      assert.equal(entry.operation, 'file-write');
+      assert.equal(entry.confidence, 'reported');
+      assert.ok(entry.process);
     }
-    assert.equal(coverage, 'logged', note);
-    const entry = result.denials.find((d) => d.path === file);
-    assert.ok(entry, JSON.stringify(result.denials));
-    assert.equal(entry.operation, 'file-write');
-    assert.equal(entry.confidence, 'reported');
-    assert.ok(entry.process);
   });
 
   it('lists what the egress proxy refused', { skip }, async () => {
@@ -70,7 +115,9 @@ describe('reportDenials', () => {
       .allowHidden().allowHosts('allowed.invalid').proxyEgress().reportDenials()
       .run(process.execPath, ['-e', ask]);
     assert.equal(result.exitCode, 0, result.stderr);
-    assert.notEqual(result.denialReport.coverage, 'none');
+    // The proxy reports to the engine itself, so its entries are there even
+    // when the refusals of the sandbox cannot be told.
+    assert.ok(result.denials, JSON.stringify(result.denialReport));
     const entry = result.denials.find((d) => d.source === 'egress-proxy');
     assert.ok(entry, JSON.stringify(result));
     assert.deepEqual([entry.operation, entry.host, entry.port], ['network-connect', 'refused.invalid', 443]);
@@ -92,15 +139,14 @@ describe('reportDenials', () => {
     assert.ok(JSON.parse(readFileSync(out, 'utf-8')).coverage);
   });
 
-  it('writes the report to a file from the CLI', { skip }, (t) => {
-    const dir = folder(t);
-    const out = join(dir, 'denials.json');
-    const run = spawnSync(process.execPath,
-      [cli, `--denials-output-file=${out}`, '--', '/bin/sh', ...hidden(join(dir, 'refused'))], { encoding: 'utf-8' });
-    assert.equal(run.status, 0, run.stderr);
-    const report = JSON.parse(readFileSync(out, 'utf-8'));
-    assert.equal(report.coverage, platform() === 'darwin' ? 'logged' : 'none', report.note);
-    assert.equal(report.denials === null, report.coverage === 'none');
+  it('writes the report to a file from the CLI', { skip }, async (t) => {
+    await refusedWrite(t, (file) => {
+      const out = join(dirname(file), 'denials.json');
+      const run = spawnSync(process.execPath,
+        [cli, `--denials-output-file=${out}`, '--', '/bin/sh', ...hidden(file)], { encoding: 'utf-8' });
+      assert.equal(run.status, 0, run.stderr);
+      return JSON.parse(readFileSync(out, 'utf-8'));
+    });
   });
 
   it('does not follow a link that the command puts in place of the report', { skip }, (t) => {
