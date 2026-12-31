@@ -17,7 +17,9 @@ Node.js (policy + DNS) --[JSON on stdin]--> Go binary --[sandbox]--> target comm
                                                     stdout/stderr back to Node.js
 ```
 
-The Go engine binary is named **`safer-exec-rt`** (runtime). The name `safer-exec` (without `-rt`) is reserved for the standalone caxa-bundled executable distributed on GitHub Releases.
+The Go engine binary is named **`safer-exec-rt`** (runtime). The name `safer-exec` (without `-rt`) is reserved for the standalone caxa-bundled executables distributed on GitHub Releases.
+
+`.github/scripts/build-standalone.sh` builds two kinds of them. The default packs Node.js with `npm/src`. `STANDALONE_RUNTIME=bun` compiles `npm/src/cli.js` ahead of time with the Bun that `.github/scripts/bun.json` pins, and `binary-builds.yml` publishes that file with the suffix `-bun`. In a compiled CLI `process.execPath` is the CLI and not Node.js, `import.meta.url` is in a virtual file system, and the engine lies next to the program in the directory that caxa unpacks to. Code that needs any of these uses `npm/src/standalone.js`.
 
 **macOS**: Generates Seatbelt profiles → applies RLIMIT quotas → runs via `sandbox-exec`
 
@@ -94,6 +96,8 @@ npm/
     index.js                  — SaferExec class (fluent API, public interface)
     cli.js                    — CLI entry point (shebang, argument parsing, hook/harness subcommands)
     runner.js                 — Go binary spawner, I/O piping, output parsing
+    standalone.js             : What differs in a standalone binary: engine path, own files,
+                                command for hooks, Node.js on PATH
     net.js                    — DNS resolution (hostname → IP)
     hooks.js                  — Agentic-harness hook engine (payload normalization,
                                 activity audit JSONL, enforce decisions, Bash wrapping)
@@ -114,6 +118,7 @@ tests/
   security.test.js            — Boundary tests (isolation, env leakage, limits)
   exhaustion.test.js          — Resource exhaustion tests (memory bombs, fork bombs)
   hooks.test.js               — Harness hook integration (install → audit/enforce/wrap → uninstall)
+  standalone.test.js          : Compares a binary compiled by Bun with the Node.js CLI
   benchmark.js                — Performance benchmarks vs child_process.exec
 ```
 
@@ -164,6 +169,11 @@ npm run test:security     # Security boundary tests (tests/security.test.js)
 npm run test:exhaustion   # Resource exhaustion tests (tests/exhaustion.test.js)
 npm run test:benchmark    # Performance benchmarks (tests/benchmark.js)
 npm run test:all          # All tests
+
+# A standalone binary compiled by Bun (run from the repository root)
+STANDALONE_RUNTIME=bun STANDALONE_BUN="$(node .github/scripts/setup-bun.mjs /tmp/bun)" \
+  OUTPUT_BINARY=safer-exec-bun bash .github/scripts/build-standalone.sh
+SAFER_EXEC_STANDALONE=safer-exec-bun node --test tests/standalone.test.js
 
 # Go tests (run from go/)
 cd go

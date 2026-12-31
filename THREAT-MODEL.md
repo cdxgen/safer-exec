@@ -727,6 +727,16 @@ In reduced isolation `/proc` is the host's. The only grant is the command's own 
 
 ---
 
+### 3.26 Unpacked Files of a Standalone Binary
+
+**Threat:** A standalone binary unpacks the CLI and the engine to `CAXA_TEMP_DIR`, by default `caxa` in the temporary directory, and later runs start what is there. Someone who can write to that directory replaces the CLI or the engine, and the next run executes the replacement outside of any sandbox.
+
+**How isolation works:** The default directory is used only when it is a real directory that belongs to the current user or to root and that only its owner can write to. Otherwise `caxa-<uid>` next to it is used under the same rules, or the program stops. The CLI adds its unpacked directory, the lock directory that decides which copy is used, and the binary itself to the read-only paths of every run except one with `--learn`, which restricts nothing, so a write path that covers them does not let the command change them. It uses only the engine that it was packed with, and fails when that is missing.
+
+**Residual risk:** The standalone binaries of releases up to 1.4.5 do not make these checks, so on a shared Linux machine another user can create `/tmp/caxa` first (GHSA-w95w-rhvj-hvh5); there `CAXA_TEMP_DIR` has to name a private directory. The content of files that are already unpacked is not checked in any release. Reduced isolation on Linux cannot take a part out of a write path; a grant of the temporary directory there includes the unpacked files. The caller's environment is trusted: a directory that `CAXA_TEMP_DIR` names is used without checks. `BUN_BE_BUN=1` makes a binary compiled by Bun end with an error before it starts a command.
+
+---
+
 ## 4. Platform-Aware Policies
 
 Policies are resolved at runtime based on the operating system. The following platform differences affect policy behavior:
@@ -763,7 +773,7 @@ This section analyzes advanced threat vectors, escape techniques, and how `safer
 
 ## 5. Assumptions
 
-1. The Go binary itself is not tampered with. It is statically compiled and shipped with the npm package.
+1. The Go binary itself is not tampered with. It is statically compiled and shipped with the npm package and in the standalone binaries, whose unpacked copy only the user or root can write to (§3.26).
 2. The host OS provides working namespace, mount, and cgroup v2 support on Linux.
 3. The host OS provides `sandbox-exec` on macOS.
 4. On Windows, the host provides the BaseContainer API and the MXC executor shipped with the platform package is not tampered with. A caller who consents to MXC's ACL-modifying fallback tier (`windowsAllowDaclMutation`) accepts that host ACLs change for the duration of each run.

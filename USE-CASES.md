@@ -271,6 +271,10 @@ steps:
 
 Using the standalone binary ensures that even if Node.js or other tools are not yet configured on the runner, process sandboxing works out of the box.
 
+Releases after 1.4.5 also have a smaller file, `safer-exec-linux-amd64-bun`, that is compiled by Bun and starts sooner. See [Standalone SEA Binaries](README.md#standalone-sea-binaries) for the differences.
+
+With a standalone binary of version 1.4.5 or earlier on a Linux runner that several users share, set `CAXA_TEMP_DIR` to a directory that only the job can write to. The README explains [why](README.md#where-a-standalone-binary-unpacks).
+
 ---
 
 ## Dynamic Library Tracing for SBOM Generation
