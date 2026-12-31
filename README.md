@@ -766,7 +766,7 @@ Run by hand without `reportFd`, the engine keeps the older protocol: `FSDIFF:`, 
 
 For environments without Node.js, or when you want to execute sandboxed commands directly using a standalone binary, pre-built Single Executable Application (SEA) binaries are published to GitHub Releases.
 
-Each file holds the CLI and the statically compiled Go engine, and comes in two kinds. `safer-exec-<os>-<arch>[-musl]` packs Node.js with the sources of the CLI. `safer-exec-<os>-<arch>[-musl]-bun` holds the CLI compiled ahead of time by [Bun](https://bun.com) 1.5.0 and no Node.js. Both take the same options and use the same engine, and CI compares the Bun file with the CLI under Node.js on every platform. The `-bun` files are part of the releases after 1.4.5.
+Each file holds the CLI and the statically compiled Go engine, and comes in two kinds. `safer-exec-<os>-<arch>[-musl]` packs Node.js with the sources of the CLI. `safer-exec-<os>-<arch>[-musl]-bun` holds the CLI compiled ahead of time by [Bun](https://bun.com) 1.5.0 and no Node.js. Both take the same options and use the same engine, and CI compares the Bun file with the CLI under Node.js on every platform. The `-bun` files are part of the releases from 2.0.0 on.
 
 The Bun file is smaller and starts sooner. The table shows files built from the sources of version 1.4.5 with the current packaging, on an Apple M4 Pro with macOS 15. The times are medians of alternating runs on a machine that had other work to do, so compare the columns and not the absolute values.
 
@@ -798,8 +798,8 @@ You can download and verify the integrity of the standalone binaries using `curl
 OS="linux" # or "darwin"
 ARCH="amd64" # or "arm64"
 LIBC="" # or "-musl" for alpine/musl distributions
-RUNTIME="" # or "-bun" for the file compiled by Bun, after 1.4.5
-VERSION="0.5.0"
+RUNTIME="" # or "-bun" for the file compiled by Bun, from 2.0.0 on
+VERSION="2.0.0"
 
 NAME="safer-exec-${OS}-${ARCH}${LIBC}${RUNTIME}"
 
