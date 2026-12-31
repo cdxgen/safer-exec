@@ -8,19 +8,10 @@
  * @module policies/poku
  */
 
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
+import { nodeReadPaths } from '../standalone.js';
 import { getSslPaths } from './sslhelper.js';
 import { getPnpmPaths } from './pnpm.js';
-
-function getNodeDir() {
-  return dirname(process.execPath);
-}
-
-function getNodeLibDir() {
-  const nodeDir = getNodeDir();
-  const libDir = nodeDir.replace(/bin$/, 'lib');
-  return join(libDir, 'node_modules');
-}
 
 /**
  * Return the Poku policy configuration.
@@ -39,8 +30,7 @@ export function pokuPolicy() {
 
     // 2. READ PATHS
     readPaths: [
-      getNodeDir(),
-      getNodeLibDir(),
+      ...nodeReadPaths(),
       ...getSslPaths(),
       join(cwd, 'package.json'),
       join(cwd, 'pnpm-lock.yaml'),

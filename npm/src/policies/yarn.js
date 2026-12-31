@@ -7,18 +7,9 @@
  * @module policies/yarn
  */
 
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
+import { nodeReadPaths } from '../standalone.js';
 import { getSslPaths } from './sslhelper.js';
-
-function getNodeDir() {
-  return dirname(process.execPath);
-}
-
-function getNodeLibDir() {
-  const nodeDir = getNodeDir();
-  const libDir = nodeDir.replace(/bin$/, 'lib');
-  return join(libDir, 'node_modules');
-}
 
 /**
  * Return the Yarn ecosystem policy object.
@@ -39,8 +30,7 @@ export function yarnPolicy() {
     ],
 
     readPaths: [
-      getNodeDir(),
-      getNodeLibDir(),
+      ...nodeReadPaths(),
       ...getSslPaths(),
       join(cwd, 'package.json'),
       join(cwd, 'yarn.lock'),

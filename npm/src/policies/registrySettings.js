@@ -22,6 +22,7 @@
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 import { isDangerousEnv } from '../env.js';
+import { nodeExecutable } from '../standalone.js';
 
 /** Characters that can never appear in a JVM option that is passed on. */
 const JVM_UNSAFE = /[\s"'`$;&<>]/;
@@ -602,7 +603,7 @@ const LOOPBACK = /^(?:localhost|.*\.localhost|127\.\d+\.\d+\.\d+|::1)$/i;
  * @param {string} [context.home] - The caller's home directory.
  * @param {string} [context.cwd] - The directory the tool runs in.
  * @param {string} [context.platform] - A `process.platform` value.
- * @param {string} [context.execPath] - The Node.js executable.
+ * @param {string} [context.execPath] - The Node.js executable, if there is one.
  * @param {string[]} [context.writePaths] - Paths the workload may write.
  * @returns {{
  *   env: Object<string,string>,
@@ -621,7 +622,7 @@ export function resolveRegistrySettings(families, context = {}) {
     env = process.env,
     platform = process.platform,
     cwd = process.cwd(),
-    execPath = process.execPath,
+    execPath = nodeExecutable(),
     writePaths = [],
   } = context;
   const path = platform === 'win32' ? win32 : posix;

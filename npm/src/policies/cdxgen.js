@@ -8,23 +8,20 @@
  * @module policies/cdxgen
  */
 
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { realpathSync } from 'node:fs';
+import { nodeExecutable, nodeReadPaths } from '../standalone.js';
 import { getSslPaths } from './sslhelper.js';
 import { getPnpmPaths } from './pnpm.js';
 
-function getNodeDir() {
+/** The folders of the Node.js installation, with the links resolved. */
+function getNodePaths() {
+  const node = nodeExecutable();
   try {
-    return dirname(realpathSync(process.execPath));
+    return nodeReadPaths(node && realpathSync(node));
   } catch {
-    return dirname(process.execPath);
+    return nodeReadPaths(node);
   }
-}
-
-function getNodeLibDir() {
-  const nodeDir = getNodeDir();
-  const libDir = nodeDir.replace(/bin$/, 'lib');
-  return join(libDir, 'node_modules');
 }
 
 /**
@@ -55,8 +52,7 @@ export function cdxgenPolicy() {
 
     // 2. READ PATHS
     readPaths: [
-      getNodeDir(),
-      getNodeLibDir(),
+      ...getNodePaths(),
       ...getSslPaths(),
       cwd,
       join(home, 'go', 'pkg', 'mod'),
