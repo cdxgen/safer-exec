@@ -1,0 +1,57 @@
+README.md
+  s_e9399d418be8b3::t_913e0498d7fcd4 769,801-802
+USE-CASES.md
+  s_e9399d418be8b3::t_f348b0e1711e54 274
+contract/README.md
+  s_e9399d418be8b3::t_5151bdb207370f 14,94
+contract/reports/after-exit.jsonl
+  s_e9399d418be8b3::t_a31496d70132e1 1
+contract/reports/cut-off.jsonl
+  s_e9399d418be8b3::t_670cbfca36abd2 1
+contract/reports/no-exit.jsonl
+  s_e9399d418be8b3::t_d841bb85ec5437 1
+contract/reports/no-isolation.jsonl
+  s_e9399d418be8b3::t_d515f7ec7521bb 1
+contract/reports/not-found.jsonl
+  s_e9399d418be8b3::t_97ede16d4b6485 1
+contract/reports/own-125.jsonl
+  s_e9399d418be8b3::t_359c15fe6e9f10 1
+contract/reports/reduced-dropped.jsonl
+  s_e9399d418be8b3::t_0a1ebdfbf819bc 1
+contract/reports/refused-config.jsonl
+  s_e9399d418be8b3::t_095a96c9523c6f 1
+contract/reports/signal.jsonl
+  s_e9399d418be8b3::t_dc4afdfa8dcd55 1
+contract/reports/success.jsonl
+  s_e9399d418be8b3::t_151d3378172940 1
+contract/reports/timeout.jsonl
+  s_e9399d418be8b3::t_a9d3156ef30192 1
+contract/reports/two-isolations.jsonl
+  s_e9399d418be8b3::t_ce9c8cb9f15795 1
+contract/reports/unknown-record.jsonl
+  s_e9399d418be8b3::t_54b2689289a9d2 1
+docs/architecture.md
+  s_e9399d418be8b3::t_380fb433adc07e 81
+go/cmd/safer-exec/main.go
+  s_e9399d418be8b3::t_53b67b844d112e 52
+npm/package-lock.json
+  s_e9399d418be8b3::t_9597952f1670d5 3,9,18-23
+npm/package.json
+  s_e9399d418be8b3::t_a0dc204b04d08e 3,54-59
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "bb40801b070d47f47bafbb8e42cf6d49cac88d5b",
+  "prompts": {},
+  "sessions": {
+    "s_e9399d418be8b3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b93c261f-e57e-4291-b7a9-40f9a61003f5",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
