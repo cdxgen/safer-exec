@@ -1,0 +1,33 @@
+.github/scripts/build-standalone.sh
+  s_3c0da6deeee34e::t_8c917e3d9404a3 4-31,66-68,74-110,113-114,116
+.github/scripts/bun.json
+  s_3c0da6deeee34e::t_c2be38ac72bce7 1-11
+.github/scripts/licenses/bun-v1.5.0.txt
+  s_3c0da6deeee34e::t_b714fe61ba9b21 1-129
+.github/scripts/licenses/engine.txt
+  s_3c0da6deeee34e::t_7a602fcb39d35a 1-61
+.github/scripts/setup-bun.mjs
+  s_3c0da6deeee34e::t_9da6c7c27a7fc8 1-51
+.github/workflows/actions.lock
+  s_3c0da6deeee34e::t_948ebfb91366ab 8
+.github/workflows/binary-builds.yml
+  s_3c0da6deeee34e::t_ddfed92fd2db9b 10,97,132-142,148,150,152,281-569
+tests/standalone.test.js
+  s_3c0da6deeee34e::t_caead05fa741df 1-499
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0034c3bd7875fc0afd5aa3ab245bc8300bc00732",
+  "prompts": {},
+  "sessions": {
+    "s_3c0da6deeee34e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "cb1cdef2-917a-40e2-9038-9305392fa1f6",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Team AppThreat <cloud@appthreat.com>"
+    }
+  }
+}
